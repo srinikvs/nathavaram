@@ -30,9 +30,11 @@ import java.time.Instant
 private class FakeSyncApi : SyncApi {
     val pushRequests = mutableListOf<PushRequest>()
     val pullSince = mutableListOf<Long>()
+    val requestedIds = mutableListOf<List<Long>?>()
     val pages = mutableListOf<PullResponse>()
     var onPush: (PushRequest) -> PushResponse = { PushResponse(SERVER_TIME, 1, emptyList()) }
     var myRequests: ChangeRequestPageDto = ChangeRequestPageDto()
+    var onMyRequests: ((List<Long>?) -> ChangeRequestPageDto)? = null
 
     override suspend fun push(request: PushRequest): PushResponse {
         pushRequests += request
@@ -44,7 +46,14 @@ private class FakeSyncApi : SyncApi {
         return if (pages.isEmpty()) PullResponse(SERVER_TIME, since, since, false, emptyList()) else pages.removeAt(0)
     }
 
-    override suspend fun myChangeRequests(page: Int, pageSize: Int): ChangeRequestPageDto = myRequests
+    override suspend fun myChangeRequests(
+        page: Int,
+        pageSize: Int,
+        ids: List<Long>?,
+    ): ChangeRequestPageDto {
+        requestedIds += ids
+        return onMyRequests?.invoke(ids) ?: myRequests
+    }
 
     companion object {
         const val SERVER_TIME = "2026-11-11T12:00:00.000000Z"
@@ -117,6 +126,53 @@ class SyncEngineTest {
         assertFalse(afterReject.dirty)
         assertEquals("ServerOld", afterReject.firstName)
         assertEquals("Rejected: Wrong party", db.conflictDao().get(VOTER_1)!!.message)
+    }
+
+    @Test
+    fun `pending refresh queries by the local request ids`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "LocalEdit", dirty = false, revision = 2)
+                .copy(pendingChangeRequestId = 501L, pendingApprovalStatus = ResultStatus.PENDING_APPROVAL),
+        )
+        api.onMyRequests = { ids ->
+            assertEquals(listOf(501L), ids)
+            ChangeRequestPageDto(items = listOf(ChangeRequestDto(501L, "pending")))
+        }
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        engine().run()
+        assertEquals(listOf(listOf(501L)), api.requestedIds)
+        assertEquals(501L, dao.get(VOTER_1)!!.pendingChangeRequestId)
+    }
+
+    @Test
+    fun `hard-delete cancel tombsstones the local row`() = runBlocking {
+        val dao = db.voterDao()
+        val snapshot = SyncJson.json.encodeToString(
+            VoterDto.serializer(),
+            Fixtures.dto(firstName = "Scrubme", mobile = "9000000066", revision = 3),
+        )
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "LocalEdit", dirty = false, revision = 2, mobile = "9000000099")
+                .copy(
+                    pendingChangeRequestId = 77L,
+                    pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                    pendingServerJson = snapshot,
+                ),
+        )
+        api.myRequests = ChangeRequestPageDto(
+            items = listOf(
+                ChangeRequestDto(77L, "cancelled", reviewNote = SyncMerge.HARD_DELETE_CANCEL_NOTE),
+            ),
+        )
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 3, emptyList()) }
+        engine().run()
+        val stored = dao.get(VOTER_1)!!
+        assertNotNull(stored.deletedAt)
+        assertEquals("", stored.firstName)
+        assertNull(stored.mobile)
+        assertNull(stored.pendingChangeRequestId)
+        assertNull(stored.pendingServerJson)
     }
 
     @Test

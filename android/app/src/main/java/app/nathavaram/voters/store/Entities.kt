@@ -49,7 +49,11 @@ data class VoterEntity(
      */
     @ColumnInfo(name = "pending_change_request_id") val pendingChangeRequestId: Long? = null,
     @ColumnInfo(name = "pending_approval_status") val pendingApprovalStatus: String? = null,
-    /** Server voter snapshot at queue time; used to restore the row after Reject / Cancel. */
+    /**
+     * Latest server voter snapshot while a request is pending (refreshed on each pull).
+     * Used to restore after Reject / Cancel. This is a second at-rest copy of voter fields;
+     * the Room database is excluded from Android backup (`allowBackup=false`).
+     */
     @ColumnInfo(name = "pending_server_json") val pendingServerJson: String? = null,
 )
 

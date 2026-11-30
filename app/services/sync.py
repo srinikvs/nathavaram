@@ -22,14 +22,13 @@ Conflict policy (also documented in docs/SYNC.md):
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
-
-logger = logging.getLogger("nathavaram.sync")
 
 from app.constants import DATA_FIELDS, SYNC_BATCH_LIMIT
 from app.errors import ServiceError
@@ -60,6 +59,8 @@ from app.services.voters import (
     voter_to_public,
 )
 from app.validation import canonical_voter_id, check_client_timestamp, dump_dt, parse_dt
+
+logger = logging.getLogger("nathavaram.sync")
 
 RESTORE_FORBIDDEN_MESSAGE = (
     "Your role cannot restore deleted voters; ask a manager or admin to restore this voter."
@@ -160,11 +161,12 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
         )
     except SQLAlchemyError as exc:
         # Database faults are not validation errors; the client should retry.
-        logger.exception(
-            "Sync server_error device_id=%s voter_key=%s exc_type=%s",
-            device_id,
-            key or "?",
+        # Never log row values, voter ids, or exception messages (may embed SQL params).
+        correlation_id = uuid.uuid4().hex
+        logger.error(
+            "Sync server_error operation=push_change exc_type=%s correlation_id=%s",
             type(exc).__name__,
+            correlation_id,
         )
         return SyncResult(
             voter_id=key or normalize_voter_id(change.voter_id),

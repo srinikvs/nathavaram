@@ -72,13 +72,19 @@ class HttpApi(
         }
     }
 
-    override suspend fun myChangeRequests(page: Int, pageSize: Int): ChangeRequestPageDto {
-        val url = url("api/change-requests").newBuilder()
+    override suspend fun myChangeRequests(
+        page: Int,
+        pageSize: Int,
+        ids: List<Long>?,
+    ): ChangeRequestPageDto {
+        val builder = url("api/change-requests").newBuilder()
             .addQueryParameter("mine", "true")
             .addQueryParameter("page", page.toString())
             .addQueryParameter("page_size", pageSize.toString())
-            .build()
-        return execute(authed(Request.Builder().url(url).get()), sentBearer = true) {
+        if (ids != null) {
+            for (id in ids) builder.addQueryParameter("ids", id.toString())
+        }
+        return execute(authed(Request.Builder().url(builder.build()).get()), sentBearer = true) {
             SyncJson.json.decodeFromString(ChangeRequestPageDto.serializer(), it)
         }
     }

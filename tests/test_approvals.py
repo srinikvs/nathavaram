@@ -288,7 +288,6 @@ def test_web_user_submit_and_manager_approvals_pages(ctx):
     approvals = ctx.client.get("/approvals")
     assert approvals.status_code == 200
     assert "Pending Approval" in approvals.text
-    assert f'href="/approvals/' in approvals.text or "#1" in approvals.text or "ZZZ" in approvals.text
     # Open first pending detail
     from app import database
     from app.models import VoterChangeRequest
@@ -300,6 +299,7 @@ def test_web_user_submit_and_manager_approvals_pages(ctx):
         rid = req.id
     finally:
         db.close()
+    assert f'href="/approvals/{rid}"' in approvals.text
     detail = ctx.client.get(f"/approvals/{rid}")
     assert detail.status_code == 200
     assert "Manager / Super Admin" in detail.text
@@ -636,54 +636,40 @@ def test_approve_scrubbed_request_returns_410(ctx):
 def test_sync_pending_exists_keeps_batch_going(ctx):
     from datetime import datetime, timedelta, timezone
 
+    from app.constants import DATA_FIELDS
+
     user = make_user(ctx, USER, USER_PW, role="user")
     voter = _admin_create(ctx, voter_id="ZZZ1000072", party="TDP")
+    other = _admin_create(ctx, voter_id="ZZZ1000075", party="TDP", first_name="Other")
     first = ctx.client.patch(
         f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
     )
     assert first.status_code == 200
     later = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+
+    def _change(row, **overrides):
+        payload = {k: row[k] for k in DATA_FIELDS}
+        payload.update(overrides)
+        payload["updated_at"] = later
+        payload["deleted"] = False
+        payload["base_revision"] = row["revision"]
+        return payload
+
     body = {
         "device_id": "lab-phone-pending-exists",
         "changes": [
-            {
-                **{
-                    k: voter[k]
-                    for k in voter
-                    if k
-                    in {
-                        "booth",
-                        "booth_s_no",
-                        "ward",
-                        "ward_s_no",
-                        "voter_id",
-                        "first_name",
-                        "last_name",
-                        "relative_name",
-                        "house_no",
-                        "age",
-                        "street",
-                        "mobile",
-                        "caste",
-                        "village",
-                        "panchayath",
-                        "mandal",
-                        "current_city",
-                        "is_local",
-                        "party",
-                        "constituency",
-                    }
-                },
-                "party": "INC",
-                "updated_at": later,
-                "deleted": False,
-                "base_revision": voter["revision"],
-            }
+            _change(voter, party="INC"),
+            _change(other, party="BJP"),
         ],
     }
     pushed = ctx.client.post("/api/sync/push", headers=user, json=body)
     assert pushed.status_code == 200, pushed.text
-    assert pushed.json()["results"][0]["status"] == "pending_exists"
+    results = {r["voter_id"]: r for r in pushed.json()["results"]}
+    assert results["ZZZ1000072"]["status"] == "pending_exists"
+    assert results["ZZZ1000075"]["status"] == "pending_approval"
+    # Pending voter unchanged; second voter's request queued without applying.
+    assert ctx.client.get(f"/api/voters/ZZZ1000072", headers=ctx.auth).json()["party"] == "TDP"
+    assert ctx.client.get(f"/api/voters/ZZZ1000075", headers=ctx.auth).json()["party"] == "TDP"
 
 
 def test_web_unknown_status_filter_is_400_not_500(ctx):
@@ -751,6 +737,7 @@ def test_retention_scrubs_old_decided_payloads(ctx):
         assert '"_scrubbed"' in row.payload_json
         assert "9000000073" not in row.payload_json
         assert "BJP" not in row.payload_json
+        assert row.review_note is None
     finally:
         db.close()
 
@@ -781,3 +768,143 @@ def test_update_onto_soft_deleted_is_stale_409(ctx):
         json={"review_note": "Voter was deleted"},
     )
     assert rejected.status_code == 200
+
+
+def test_sync_server_error_logs_have_no_pii(ctx):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+
+    from sqlalchemy.exc import OperationalError
+
+    from app.constants import DATA_FIELDS
+    from app.services import sync as sync_svc
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    voter = _admin_create(
+        ctx, voter_id="ZZZ1000080", first_name="SecretName", mobile="9000000080", caste="SecretCaste", party="TDP"
+    )
+    later = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+    change = {k: voter[k] for k in DATA_FIELDS}
+    change.update({"party": "BJP", "updated_at": later, "deleted": False, "base_revision": voter["revision"]})
+
+    def boom(db, ch, device_id, u):
+        raise OperationalError(
+            "SELECT … [parameters: ('SecretName', '9000000080', 'SecretCaste')]",
+            {"mobile": "9000000080", "first_name": "SecretName", "voter_id": "ZZZ1000080"},
+            Exception("db"),
+        )
+
+    captured: list[tuple[str, tuple]] = []
+
+    def capture_error(msg, *args, **kwargs):
+        captured.append((msg, args))
+
+    with patch.object(sync_svc, "_apply_one", side_effect=boom):
+        with patch.object(sync_svc.logger, "error", side_effect=capture_error):
+            body = {"device_id": "lab-phone-server-error", "changes": [change]}
+            pushed = ctx.client.post("/api/sync/push", headers=user, json=body)
+    assert pushed.status_code == 200, pushed.text
+    assert pushed.json()["results"][0]["status"] == "server_error"
+    assert captured, "expected a sync server_error log entry"
+    msg, args = captured[0]
+    rendered = msg % args if args else msg
+    assert "exc_type=%s" in msg and "correlation_id=%s" in msg and "operation=push_change" in msg
+    assert args[0] == "OperationalError"
+    assert isinstance(args[1], str) and len(args[1]) >= 16
+    for needle in ("SecretName", "9000000080", "SecretCaste", "ZZZ1000080", "voter_key", "Traceback", "parameters"):
+        assert needle not in rendered, needle
+        assert all(needle not in str(a) for a in args), needle
+
+
+def test_sync_race_integrity_error_returns_pending_exists(ctx):
+    """Simulate the one-pending-per-voter race: ensure_no_pending is a no-op, unique index fires."""
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+
+    from app.constants import DATA_FIELDS
+    from app.services import approvals as approval_svc
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    voter = _admin_create(ctx, voter_id="ZZZ1000081", party="TDP")
+    assert (
+        ctx.client.patch(
+            f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+        ).status_code
+        == 200
+    )
+    later = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+    change = {k: voter[k] for k in DATA_FIELDS}
+    change.update({"party": "INC", "updated_at": later, "deleted": False, "base_revision": voter["revision"]})
+    with patch.object(approval_svc, "ensure_no_pending", return_value=None):
+        pushed = ctx.client.post(
+            "/api/sync/push",
+            headers=user,
+            json={"device_id": "lab-phone-race", "changes": [change]},
+        )
+    assert pushed.status_code == 200, pushed.text
+    assert pushed.json()["results"][0]["status"] == "pending_exists"
+    assert ctx.client.get(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).json()["party"] == "TDP"
+
+
+def test_change_requests_ids_filter(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    a = _admin_create(ctx, voter_id="ZZZ1000082")
+    b = _admin_create(ctx, voter_id="ZZZ1000083")
+    ra = ctx.client.patch(f"/api/voters/{a['voter_id']}", headers=user, json={"party": "BJP"}).json()
+    rb = ctx.client.patch(f"/api/voters/{b['voter_id']}", headers=user, json={"party": "INC"}).json()
+    filtered = ctx.client.get(
+        f"/api/change-requests?mine=true&ids={ra['id']}&ids={rb['id']}",
+        headers=user,
+    )
+    assert filtered.status_code == 200, filtered.text
+    ids = {item["id"] for item in filtered.json()["items"]}
+    assert ids == {ra["id"], rb["id"]}
+    one = ctx.client.get(f"/api/change-requests?mine=true&ids={ra['id']}", headers=user)
+    assert {item["id"] for item in one.json()["items"]} == {ra["id"]}
+
+
+def test_change_requests_huge_page_is_capped_not_500(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    # Above MAX_LIST_PAGE → FastAPI 422; web parser clamps so the page still renders.
+    huge = ctx.client.get("/api/change-requests?mine=true&page=10001", headers=user)
+    assert huge.status_code == 422
+    _web_login(ctx, USER, USER_PW)
+    web = ctx.client.get("/my-requests?page=10001")
+    assert web.status_code == 200
+
+
+def test_retention_scrubs_review_note(ctx):
+    from datetime import datetime, timedelta, timezone
+
+    from app import database
+    from app.models import VoterChangeRequest
+    from app.services.approvals import scrub_expired_decided_requests
+    from app.validation import dump_dt
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000084", mobile="9000000084")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{pending['id']}/reject",
+            headers=manager,
+            json={"review_note": "Called 9000000084 about SecretName"},
+        ).status_code
+        == 200
+    )
+    db = database.SessionLocal()
+    try:
+        row = db.get(VoterChangeRequest, pending["id"])
+        old = dump_dt(datetime.now(timezone.utc) - timedelta(days=200))
+        row.reviewed_at = old
+        row.submitted_at = old
+        db.commit()
+        scrub_expired_decided_requests(db, retention_days=180)
+        db.refresh(row)
+        assert row.review_note is None
+        assert '"_scrubbed"' in row.payload_json
+    finally:
+        db.close()

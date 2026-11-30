@@ -65,20 +65,29 @@ def create_app() -> FastAPI:
             """Periodic scrub of decided change-request PII (no voter field values in logs)."""
             from app.services.approvals import scrub_expired_decided_requests
 
+            def _run_scrub() -> None:
+                if database.SessionLocal is None:
+                    return
+                session = database.SessionLocal()
+                try:
+                    scrub_expired_decided_requests(session, settings.request_retention_days)
+                finally:
+                    session.close()
+
             while not retention_stop.is_set():
                 try:
                     await asyncio.wait_for(retention_stop.wait(), timeout=24 * 3600)
                     break
                 except asyncio.TimeoutError:
-                    if database.SessionLocal is None:
-                        continue
-                    session = database.SessionLocal()
                     try:
-                        scrub_expired_decided_requests(session, settings.request_retention_days)
-                    except Exception:
-                        logger.exception("Change-request retention scrub failed")
-                    finally:
-                        session.close()
+                        # Keep the event loop free during a large scrub.
+                        await asyncio.to_thread(_run_scrub)
+                    except Exception as exc:
+                        logger.error(
+                            "Change-request retention scrub failed operation=retention_scrub "
+                            "exc_type=%s",
+                            type(exc).__name__,
+                        )
 
         retention_task = asyncio.create_task(retention_loop())
         app.state.campaign_scheduler_stop = stop_event
@@ -89,11 +98,17 @@ def create_app() -> FastAPI:
             retention_stop.set()
             try:
                 await asyncio.wait_for(retention_task, timeout=2)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                retention_task.cancel()
+                try:
+                    await retention_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             except Exception:
                 retention_task.cancel()
                 try:
                     await retention_task
-                except Exception:
+                except (asyncio.CancelledError, Exception):
                     pass
             stop_event.set()
             try:

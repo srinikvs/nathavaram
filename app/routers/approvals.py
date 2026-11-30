@@ -29,16 +29,30 @@ def _public(
 def list_change_requests(
     status: str | None = Query(default=None),
     mine: bool = Query(default=False),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=approval_svc.MAX_LIST_PAGE),
     page_size: int = Query(default=50, ge=1, le=100),
+    ids: list[int] | None = Query(
+        default=None,
+        description="Optional change-request ids to fetch (Android pending refresh). Max 100.",
+    ),
     db: Session = Depends(get_db),
     user: User = Depends(require_user),
 ) -> ChangeRequestPage:
-    """Managers/admins see all (filterable). Users always see only their own."""
+    """Managers/admins see all (filterable). Users always see only their own.
+
+    Pass ``ids`` to fetch status for specific request ids the client already holds
+    (avoids paging past the newest 100).
+    """
     mine_only = mine or not can_approve_voter_changes(user)
     try:
         rows, total = approval_svc.list_requests(
-            db, user, status=status, mine_only=mine_only, page=page, page_size=page_size
+            db,
+            user,
+            status=status,
+            mine_only=mine_only,
+            page=page,
+            page_size=page_size,
+            ids=ids,
         )
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

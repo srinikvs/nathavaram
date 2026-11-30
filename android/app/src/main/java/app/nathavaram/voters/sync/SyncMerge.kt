@@ -15,9 +15,24 @@ enum class PushKind {
     UNKNOWN,
 }
 
+/** Outcome of settling a change-request decision (not a push result). */
+enum class RequestDecisionKind {
+    APPROVED,
+    RESTORED,
+    DRAFT_KEPT,
+    HARD_DELETED,
+}
+
 /** What to write after one push result. Pure data, so the rules can be unit tested. */
 data class PushDecision(
     val kind: PushKind,
+    val store: List<VoterEntity> = emptyList(),
+    val conflict: ConflictEntity? = null,
+)
+
+/** What to write after a reject/cancel/approve settlement. */
+data class RequestDecision(
+    val kind: RequestDecisionKind,
     val store: List<VoterEntity> = emptyList(),
     val conflict: ConflictEntity? = null,
 )
@@ -27,6 +42,9 @@ data class PullDecision(val entity: VoterEntity, val keptLocal: Boolean)
 
 /** The conflict/merge rules from docs/SYNC.md, free of I/O. */
 object SyncMerge {
+
+    /** Server review note written when hard-delete cancels a pending request. */
+    const val HARD_DELETE_CANCEL_NOTE = "Cancelled: voter permanently deleted"
 
     fun toPushChange(e: VoterEntity): PushChange = PushChange(
         voterId = e.voterId,
@@ -54,9 +72,9 @@ object SyncMerge {
         deletedAt = e.deletedAt, sourceId = e.sourceId,
     )
 
-    /** A clean local row from a server record. A deleted record becomes a stripped tombstone. */
+    /** A clean local row from a server record. Soft/hard deletes become stripped tombstones. */
     fun fromDto(dto: VoterDto): VoterEntity =
-        if (dto.deletedAt != null) tombstone(dto) else VoterEntity(
+        if (dto.deletedAt != null || dto.hardDeletedAt != null) tombstone(dto) else VoterEntity(
             voterId = dto.voterId,
             booth = dto.booth, boothSNo = dto.boothSNo, ward = dto.ward, wardSNo = dto.wardSNo,
             firstName = dto.firstName, lastName = dto.lastName, relativeName = dto.relativeName,
@@ -74,7 +92,7 @@ object SyncMerge {
         createdAt = dto.createdAt,
         updatedAt = dto.updatedAt,
         revision = dto.revision,
-        deletedAt = dto.deletedAt,
+        deletedAt = dto.deletedAt ?: dto.hardDeletedAt,
         sourceId = dto.sourceId,
         dirty = false,
         pendingChangeRequestId = null,
@@ -84,17 +102,20 @@ object SyncMerge {
 
     /**
      * Dirty newer locals stay. Rows waiting on Pending Approval keep their local edit until the
-     * change request reaches a terminal status (handled in SyncEngine), even if another edit
-     * bumps the server revision.
+     * change request reaches a terminal status, but refresh [pendingServerJson] with the latest
+     * pulled server row so Reject restores current state (not the submit-time snapshot).
      */
     fun applyPulled(local: VoterEntity?, dto: VoterDto): PullDecision {
         if (local != null && local.dirty && Timestamps.isNewer(local.updatedAt, dto.updatedAt)) {
             return PullDecision(local.copy(revision = maxOf(local.revision, dto.revision)), keptLocal = true)
         }
         if (local != null && local.pendingApprovalStatus != null) {
-            // Keep pending markers and the local edit; only bump revision when useful for base_revision.
+            val serverJson = SyncJson.json.encodeToString(VoterDto.serializer(), dto)
             return PullDecision(
-                local.copy(revision = maxOf(local.revision, dto.revision)),
+                local.copy(
+                    revision = maxOf(local.revision, dto.revision),
+                    pendingServerJson = serverJson,
+                ),
                 keptLocal = true,
             )
         }
@@ -135,6 +156,23 @@ object SyncMerge {
         result: PushResult,
     ): PushDecision {
         val current = local ?: pushed
+        // Only ack this draft when the local row still matches what we pushed.
+        if (local != null && local.updatedAt != pushed.updatedAt) {
+            return PushDecision(
+                PushKind.PENDING_EXISTS,
+                store = listOf(
+                    local.copy(
+                        dirty = true,
+                        revision = maxOf(local.revision, result.serverRevision ?: local.revision),
+                        pendingChangeRequestId = result.changeRequestId ?: local.pendingChangeRequestId,
+                        pendingApprovalStatus = local.pendingApprovalStatus ?: ResultStatus.PENDING_APPROVAL,
+                        pendingServerJson = result.serverRecord?.let {
+                            SyncJson.json.encodeToString(VoterDto.serializer(), it)
+                        } ?: local.pendingServerJson,
+                    ),
+                ),
+            )
+        }
         val serverJson = result.serverRecord?.let {
             SyncJson.json.encodeToString(VoterDto.serializer(), it)
         }
@@ -175,7 +213,8 @@ object SyncMerge {
     }
 
     /**
-     * After Reject/Cancel with no newer local draft: restore the server snapshot and clear pending.
+     * After Reject/Cancel with no newer local draft: restore the latest server snapshot
+     * (kept fresh on each pull). Hard-delete cancels become a tombstone — never resurrect PII.
      * If [dirty] is already true (a second offline edit), only clear pending markers.
      */
     fun afterRequestDecided(
@@ -183,19 +222,19 @@ object SyncMerge {
         status: String,
         reviewNote: String?,
         now: String,
-    ): PushDecision {
+    ): RequestDecision {
         val cleared = local.copy(
             pendingChangeRequestId = null,
             pendingApprovalStatus = null,
             pendingServerJson = null,
         )
         if (status == "approved") {
-            return PushDecision(PushKind.APPLIED, store = listOf(cleared))
+            return RequestDecision(RequestDecisionKind.APPROVED, store = listOf(cleared))
         }
         if (local.dirty) {
             // Preserve the second offline draft; do not restore over it.
-            return PushDecision(
-                PushKind.PENDING_EXISTS,
+            return RequestDecision(
+                RequestDecisionKind.DRAFT_KEPT,
                 store = listOf(cleared.copy(dirty = true)),
                 conflict = ConflictEntity(
                     voterId = local.voterId,
@@ -207,14 +246,48 @@ object SyncMerge {
                 ),
             )
         }
+        if (isHardDeleteCancel(status, reviewNote, local.pendingServerJson)) {
+            val dto = decodeServer(local.pendingServerJson)
+            val marker = tombstone(
+                VoterDto(
+                    voterId = local.voterId,
+                    firstName = "",
+                    createdAt = dto?.createdAt ?: local.createdAt,
+                    updatedAt = dto?.updatedAt ?: now,
+                    revision = dto?.revision ?: local.revision,
+                    deletedAt = dto?.deletedAt ?: now,
+                    hardDeletedAt = dto?.hardDeletedAt ?: now,
+                    sourceId = dto?.sourceId,
+                ),
+            )
+            return RequestDecision(
+                RequestDecisionKind.HARD_DELETED,
+                store = listOf(marker),
+                conflict = ConflictEntity(
+                    voterId = local.voterId,
+                    kind = status,
+                    message = rejectMessage(status, reviewNote),
+                    detectedAt = now,
+                    localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(local)),
+                    serverJson = null,
+                ),
+            )
+        }
         val restored = local.pendingServerJson?.let { raw ->
             runCatching {
                 fromDto(SyncJson.json.decodeFromString(VoterDto.serializer(), raw))
             }.getOrNull()
         } ?: cleared.copy(dirty = false)
-        return PushDecision(
-            PushKind.FORBIDDEN,
-            store = listOf(restored.copy(dirty = false, pendingChangeRequestId = null, pendingApprovalStatus = null, pendingServerJson = null)),
+        return RequestDecision(
+            RequestDecisionKind.RESTORED,
+            store = listOf(
+                restored.copy(
+                    dirty = false,
+                    pendingChangeRequestId = null,
+                    pendingApprovalStatus = null,
+                    pendingServerJson = null,
+                ),
+            ),
             conflict = ConflictEntity(
                 voterId = local.voterId,
                 kind = status,
@@ -225,6 +298,21 @@ object SyncMerge {
             ),
         )
     }
+
+    fun isHardDeleteCancel(status: String, reviewNote: String?, pendingServerJson: String?): Boolean {
+        if (status != "cancelled") return false
+        val note = reviewNote?.trim().orEmpty()
+        if (note == HARD_DELETE_CANCEL_NOTE || note.contains("permanently deleted", ignoreCase = true)) {
+            return true
+        }
+        val dto = decodeServer(pendingServerJson) ?: return false
+        return dto.hardDeletedAt != null
+    }
+
+    private fun decodeServer(raw: String?): VoterDto? =
+        raw?.let {
+            runCatching { SyncJson.json.decodeFromString(VoterDto.serializer(), it) }.getOrNull()
+        }
 
     private fun rejectMessage(status: String, reviewNote: String?): String {
         val reason = reviewNote?.trim().orEmpty()
@@ -243,6 +331,19 @@ object SyncMerge {
         result: PushResult,
         now: String,
     ): PushDecision {
+        // Only clear/overwrite when the ack matches the draft we pushed (updatedAt = local change id).
+        if (local != null && local.dirty && local.updatedAt != pushed.updatedAt) {
+            return PushDecision(
+                PushKind.PENDING_EXISTS,
+                store = listOf(
+                    local.copy(
+                        dirty = true,
+                        revision = maxOf(local.revision, result.serverRevision ?: local.revision),
+                    ),
+                ),
+                conflict = conflictNote(pushed.voterId, status, result, local, result.serverRecord, now),
+            )
+        }
         val record = result.serverRecord
         val note = conflictNote(pushed.voterId, status, result, local ?: pushed, record, now)
         return if (record == null) PushDecision(kind, conflict = note)

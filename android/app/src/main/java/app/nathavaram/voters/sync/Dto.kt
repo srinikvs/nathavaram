@@ -61,6 +61,7 @@ data class VoterDto(
     @SerialName("updated_at") val updatedAt: String = "",
     val revision: Long = 0,
     @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("hard_deleted_at") val hardDeletedAt: String? = null,
     @SerialName("source_id") val sourceId: String? = null,
 )
 

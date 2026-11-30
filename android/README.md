@@ -48,8 +48,8 @@ Sync behavior:
 - Every result is applied on its own, so one `conflict` never drops the rest of the batch.
 - `applied`: the row is replaced by `server_record` and the dirty flag is cleared. If the operator edited the row again while the push was in flight, the newer edit stays dirty.
 - `conflict` / `forbidden`: the server row replaces the local one and an entry appears under **Review** with the differing fields. (`voter_id_conflict` no longer exists: the same `voter_id` is the same record, so two devices that add it offline merge by last-write-wins.)
-- `pending_approval`: the local edit is kept, dirty is cleared, and pending request id/status plus a server snapshot are stored so search shows **Pending approval**. Reject/Cancel restores the server snapshot (no auto-resubmit) and shows the reason once under Review; a newer dirty draft is preserved.
-- `pending_exists`: another request is already pending; the local draft stays dirty for later resubmit.
+- `pending_approval`: the local edit is kept, dirty is cleared, and pending request id/status plus a server snapshot are stored so search shows **Pending approval**. Each pull refreshes that snapshot to the **current** server row. Reject/Cancel restores that current snapshot (no auto-resubmit) and shows the reason once under Review; a newer dirty draft is preserved. Hard-delete cancels become a local tombstone (no PII resurrection). Pending status is refreshed by querying the specific request ids this phone holds (`ids=` on `/api/change-requests`).
+- `pending_exists` / concurrent conflict: another request is already pending, or a push ack does not match the local draft's `updated_at`; the local draft stays dirty for later resubmit (never silently overwritten).
 - `server_error`: temporary fault; the row stays dirty for retry.
 - `validation_error`: the row stays dirty, with the server message under **Review**. Saving the record again clears the note.
 - Pull runs until `has_more` is false. Tombstones are stored stripped (only the `voter_id` key is kept) and hidden from search; a newer record for the same `voter_id` revives it. A dirty local row newer than the pulled one is not overwritten; its revision moves up to the one just seen so its next push is not rejected as stale.
@@ -63,7 +63,7 @@ Sync behavior:
 
 ## Privacy
 
-No `Log.*` calls are used anywhere. The token, password and voter fields are never logged, and API errors carry fixed messages, never response bodies. `allowBackup` is off. Tests use synthetic data only (fake names, `90000000xx` mobiles, `ZZZ00000xx` voter ids).
+No `Log.*` calls are used anywhere. The token, password and voter fields are never logged, and API errors carry fixed messages, never response bodies. `allowBackup` is off (so the Room DB, including `pending_server_json` snapshots while a request is pending, is not included in Android backup). Tests use synthetic data only (fake names, `90000000xx` mobiles, `ZZZ00000xx` voter ids).
 
 ## Not done
 

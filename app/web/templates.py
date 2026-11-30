@@ -58,7 +58,15 @@ def _nav_badges(user) -> dict[str, int]:
         finally:
             db.close()
     except SQLAlchemyError:
-        # Narrow catch: badge failure must not hide the page, and must not swallow unrelated bugs.
+        return {}
+    except Exception as exc:
+        # Badge must never 500 a page (ImportError, unexpected bugs, …).
+        import logging
+
+        logging.getLogger("nathavaram.web").error(
+            "nav badge failed operation=pending_count exc_type=%s",
+            type(exc).__name__,
+        )
         return {}
     return {"pending_approvals": count} if count else {}
 

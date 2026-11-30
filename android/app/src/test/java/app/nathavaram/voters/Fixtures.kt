@@ -42,11 +42,14 @@ object Fixtures {
         revision: Long = 5,
         party: String? = null,
         deletedAt: String? = null,
+        mobile: String? = "9000000001",
+        hardDeletedAt: String? = null,
     ) = VoterDto(
         voterId = voterId, firstName = firstName, lastName = lastName,
-        houseNo = "12-A", street = "Main Street", age = 42, party = party, mobile = "9000000001",
+        houseNo = "12-A", street = "Main Street", age = 42, party = party, mobile = mobile,
         createdAt = T1, updatedAt = updatedAt,
-        revision = revision, deletedAt = deletedAt, sourceId = "android-test",
+        revision = revision, deletedAt = deletedAt, hardDeletedAt = hardDeletedAt,
+        sourceId = "android-test",
     )
 
     /** What the server sends for a deleted row: personal fields stripped, the key kept. */

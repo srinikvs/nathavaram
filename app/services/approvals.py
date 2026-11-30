@@ -211,6 +211,8 @@ def scrub_expired_decided_requests(db: Session, retention_days: int) -> int:
             continue
         row.payload_json = scrubbed
         row.snapshot_json = scrubbed
+        # Free-text review notes can hold names/mobiles; clear with the payloads.
+        row.review_note = None
         count += 1
     if count:
         db.commit()
@@ -274,11 +276,11 @@ def _add_request(
         else:
             db.flush()
     except IntegrityError as exc:
+        # One-pending-per-voter race (unique index): always surface as pending_exists.
+        # Raising ServiceError lets the sync savepoint roll back and keeps the client draft.
         if commit:
             db.rollback()
-            raise ServiceError(PENDING_EXISTS_MESSAGE, 409, PENDING_EXISTS_FIELD) from exc
-        # Nested sync savepoint must roll back; re-raise so _apply_guarded handles it.
-        raise
+        raise ServiceError(PENDING_EXISTS_MESSAGE, 409, PENDING_EXISTS_FIELD) from exc
     return row
 
 
@@ -656,6 +658,9 @@ def requests_to_public(
     return [request_to_public(db, row, viewer=viewer, usernames=names) for row in rows]
 
 
+MAX_LIST_PAGE = 10_000
+
+
 def list_requests(
     db: Session,
     user: User,
@@ -664,6 +669,7 @@ def list_requests(
     mine_only: bool = False,
     page: int = 1,
     page_size: int = 50,
+    ids: list[int] | None = None,
 ) -> tuple[list[VoterChangeRequest], int]:
     stmt = select(VoterChangeRequest)
     if mine_only or not can_approve_changes(user):
@@ -672,8 +678,14 @@ def list_requests(
         if status not in STATUSES:
             raise ServiceError("Unknown status filter", 400, "status")
         stmt = stmt.where(VoterChangeRequest.status == status)
+    if ids is not None:
+        # Cap how many ids a client may ask for in one call (Android pending refresh).
+        cleaned = sorted({int(i) for i in ids if int(i) > 0})[:100]
+        if not cleaned:
+            return [], 0
+        stmt = stmt.where(VoterChangeRequest.id.in_(cleaned))
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    page = max(1, page)
+    page = min(max(1, page), MAX_LIST_PAGE)
     page_size = min(max(1, page_size), 100)
     rows = list(
         db.scalars(

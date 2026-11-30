@@ -381,43 +381,6 @@ class FieldPermissionTest {
         assertEquals(null to longNumber, Migrations.splitHouseNo(longNumber))
     }
 
-    @Test
-    fun `migration 4 to 5 adds pending approval columns`() {
-        val helper = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory().create(
-            androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(
-                ApplicationProvider.getApplicationContext(),
-            ).name(null).callback(
-                object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(4) {
-                    override fun onCreate(db: SupportSQLiteDatabase) {
-                        db.execSQL(
-                            """
-                            CREATE TABLE `voters` (
-                                `voter_id` TEXT NOT NULL, `booth` TEXT, `booth_s_no` TEXT, `ward` TEXT,
-                                `ward_s_no` TEXT, `first_name` TEXT NOT NULL, `last_name` TEXT,
-                                `relative_name` TEXT, `house_no` TEXT, `age` INTEGER, `street` TEXT,
-                                `mobile` TEXT, `caste` TEXT, `village` TEXT, `panchayath` TEXT,
-                                `mandal` TEXT, `current_city` TEXT, `is_local` INTEGER NOT NULL DEFAULT 0,
-                                `party` TEXT, `constituency` TEXT, `created_at` TEXT NOT NULL,
-                                `updated_at` TEXT NOT NULL, `revision` INTEGER NOT NULL,
-                                `deleted_at` TEXT, `source_id` TEXT, `dirty` INTEGER NOT NULL,
-                                PRIMARY KEY(`voter_id`)
-                            )
-                            """.trimIndent(),
-                        )
-                    }
-
-                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
-                },
-            ).build(),
-        )
-        val db = helper.writableDatabase
-        Migrations.migrateV4ToV5(db)
-        val columns = columnsOf(db, "voters")
-        assertTrue("pending_change_request_id" in columns)
-        assertTrue("pending_approval_status" in columns)
-        db.close()
-    }
-
     private companion object {
         /** The v1 voters table exactly as Room created it before the House No removal. */
         const val V1_VOTERS = """

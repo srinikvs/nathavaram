@@ -103,7 +103,7 @@ def _steps(status: str) -> list[dict]:
 def _parse_page(request: Request) -> int:
     raw = request.query_params.get("page") or "1"
     try:
-        return max(1, int(raw))
+        return min(max(1, int(raw)), approval_svc.MAX_LIST_PAGE)
     except ValueError:
         return 1
 
@@ -150,6 +150,12 @@ def _list_page(
             status_code=400,
         )
     try:
+        # Count first so an out-of-range page is clamped before the data query.
+        _, total = approval_svc.list_requests(
+            db, user, status=status or None, mine_only=mine_only, page=1, page_size=PAGE_SIZE
+        )
+        page_count = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE) if total else 1
+        page = min(page, page_count)
         rows, total = approval_svc.list_requests(
             db, user, status=status or None, mine_only=mine_only, page=page, page_size=PAGE_SIZE
         )
@@ -187,7 +193,6 @@ def _list_page(
         public["action_label"] = _action_label(str(public["action"]))
         items.append(public)
     page_count = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE) if total else 1
-    page = min(page, page_count)
     return render(
         request,
         "approvals/list.html",

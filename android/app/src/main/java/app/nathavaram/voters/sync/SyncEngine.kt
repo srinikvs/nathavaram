@@ -11,8 +11,15 @@ import java.time.Instant
 interface SyncApi {
     suspend fun pull(since: Long, limit: Int): PullResponse
     suspend fun push(request: PushRequest): PushResponse
-    /** One page of the signed-in user's change requests (used to settle pending markers). */
-    suspend fun myChangeRequests(page: Int = 1, pageSize: Int = 100): ChangeRequestPageDto
+    /**
+     * Change requests for the signed-in user. Prefer [ids] so pending markers beyond the
+     * newest-100 window still settle; page/size remain for listing UIs.
+     */
+    suspend fun myChangeRequests(
+        page: Int = 1,
+        pageSize: Int = 100,
+        ids: List<Long>? = null,
+    ): ChangeRequestPageDto
 }
 
 data class SyncSummary(
@@ -58,14 +65,21 @@ class SyncEngine(
     }
 
     /**
-     * Settle local pending markers from one list call (not one GET per row).
-     * Reject/cancel restores the server snapshot unless a newer dirty draft exists.
+     * Settle local pending markers by querying the specific request ids this phone holds.
+     * Reject/cancel restores the latest pulled server snapshot unless a newer dirty draft exists.
      */
     private suspend fun refreshPendingApprovals() {
         val pending = dao.pendingApprovalRows()
         if (pending.isEmpty()) return
-        val byId = try {
-            api.myChangeRequests().items.associateBy { it.id }
+        val ids = pending.mapNotNull { it.pendingChangeRequestId }.distinct()
+        if (ids.isEmpty()) return
+        val byId = linkedMapOf<Long, ChangeRequestDto>()
+        try {
+            // Server accepts up to 100 ids; chunk if needed.
+            for (chunk in ids.chunked(100)) {
+                val page = api.myChangeRequests(ids = chunk)
+                for (item in page.items) byId[item.id] = item
+            }
         } catch (_: Exception) {
             // Surface by leaving markers; next sync retries. Do not invent a reject.
             return
