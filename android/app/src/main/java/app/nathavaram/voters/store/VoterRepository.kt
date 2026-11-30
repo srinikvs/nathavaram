@@ -95,11 +95,15 @@ class VoterRepository(
             deletedAt = null,
             sourceId = current?.sourceId,
             dirty = true,
+            localRevision = (current?.localRevision ?: 0L) + 1L,
             // Keep an in-flight Pending Approval marker so a second offline edit is not lost
             // when sync returns pending_exists for the one-pending-per-voter rule.
-            pendingChangeRequestId = locked?.pendingChangeRequestId,
-            pendingApprovalStatus = locked?.pendingApprovalStatus,
-            pendingServerJson = locked?.pendingServerJson,
+            // pendingSubmittedRevision stays: approve/reject CAS against it, not the new localRevision.
+            pendingChangeRequestId = locked?.pendingChangeRequestId ?: current?.pendingChangeRequestId,
+            pendingApprovalStatus = locked?.pendingApprovalStatus ?: current?.pendingApprovalStatus,
+            pendingServerJson = locked?.pendingServerJson ?: current?.pendingServerJson,
+            pendingSubmittedRevision = locked?.pendingSubmittedRevision
+                ?: current?.pendingSubmittedRevision,
         )
         dao.upsert(entity)
         onChanged()

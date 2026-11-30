@@ -302,11 +302,14 @@ def _add_request(
         else:
             db.flush()
     except IntegrityError as exc:
-        # One-pending-per-voter race (unique index): always surface as pending_exists.
-        # Raising ServiceError lets the sync savepoint roll back and keeps the client draft.
+        # One-pending-per-voter race (unique index).
         if commit:
             db.rollback()
-        raise ServiceError(PENDING_EXISTS_MESSAGE, 409, PENDING_EXISTS_FIELD) from exc
+            raise ServiceError(PENDING_EXISTS_MESSAGE, 409, PENDING_EXISTS_FIELD) from exc
+        # Sync applies inside a savepoint: re-raise so the savepoint rolls back cleanly,
+        # then _apply_guarded maps the race to pending_exists. Converting to ServiceError
+        # here would leave the nested txn aborted and turn follow-up SELECTs into server_error.
+        raise
     return row
 
 
@@ -737,8 +740,9 @@ def list_requests(
             raise ServiceError("Unknown status filter", 400, "status")
         stmt = stmt.where(VoterChangeRequest.status == status)
     if ids is not None:
-        # Cap how many ids a client may ask for in one call (Android pending refresh).
-        cleaned = sorted({int(i) for i in ids if int(i) > 0})[:100]
+        cleaned = sorted({int(i) for i in ids if int(i) > 0})
+        if len(cleaned) > 100:
+            raise ServiceError("At most 100 ids may be requested at once", 422, "ids")
         if not cleaned:
             return [], 0
         stmt = stmt.where(VoterChangeRequest.id.in_(cleaned))

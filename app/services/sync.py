@@ -138,8 +138,14 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
         with db.begin_nested():
             return _apply_one(db, change, device_id, user)
     except IntegrityError:
-        # Two writers inserted the same voter_id at once; the other write won.
+        # Either a voter_id insert race, or the one-pending-per-voter unique index.
+        # Savepoint is rolled back here; safe to read again.
         key = normalize_voter_id(change.voter_id)
+        pending = approval_svc.find_pending_for_voter(db, key or None)
+        if pending is not None:
+            return _pending_exists_result(
+                db, key, user, approval_svc.PENDING_EXISTS_MESSAGE
+            )
         winner = db.get(Voter, key)
         return SyncResult(
             voter_id=key,
@@ -149,13 +155,16 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
             server_record=_visible_record(winner, user) if winner is not None else None,
         )
     except ServiceError as exc:
-        existing = db.get(Voter, key) if key else None
-        if exc.field == approval_svc.PENDING_EXISTS_FIELD and existing is not None:
-            return _pending_exists(existing, user, exc.message)
+        voter_id = key or normalize_voter_id(change.voter_id)
+        # Every pending-conflict path returns pending_exists (non-retryable), even when
+        # there is no voter row yet (pending create for a new voter_id).
+        if exc.field == approval_svc.PENDING_EXISTS_FIELD:
+            return _pending_exists_result(db, voter_id, user, exc.message)
+        existing = db.get(Voter, voter_id) if voter_id else None
         if existing is not None:
             return _forbidden(existing, user, exc.message)
         return SyncResult(
-            voter_id=key or normalize_voter_id(change.voter_id),
+            voter_id=voter_id,
             status="forbidden" if exc.status_code in {403, 409} else "validation_error",
             message=exc.message,
         )
@@ -203,14 +212,22 @@ def _forbidden(existing: Voter, user: User, message: str) -> SyncResult:
     )
 
 
-def _pending_exists(existing: Voter, user: User, message: str) -> SyncResult:
-    """Another pending request already exists; keep the client's local draft for later."""
+def _pending_exists_result(
+    db: Session, voter_id: str, user: User, message: str
+) -> SyncResult:
+    """pending_exists for any collision, with or without an existing voter row.
+
+    Always includes the blocking request id when found so a lost-ack client can link.
+    """
+    pending = approval_svc.find_pending_for_voter(db, voter_id or None)
+    existing = db.get(Voter, voter_id) if voter_id else None
     return SyncResult(
-        voter_id=existing.voter_id,
+        voter_id=voter_id,
         status="pending_exists",
         message=message,
-        server_revision=existing.revision,
-        server_record=_visible_record(existing, user),
+        server_revision=existing.revision if existing is not None else None,
+        server_record=_visible_record(existing, user) if existing is not None else None,
+        change_request_id=pending.id if pending is not None else None,
     )
 
 
@@ -277,6 +294,10 @@ def _apply_one(db: Session, change: SyncChange, device_id: str, user: User) -> S
             try:
                 row = approval_svc.submit_create(db, snapshot, user, commit=False)
             except ServiceError as exc:
+                # Pending create for a voter_id with no row yet must be pending_exists
+                # (non-retryable), never forbidden — otherwise the phone re-pushes forever.
+                if exc.field == approval_svc.PENDING_EXISTS_FIELD:
+                    return _pending_exists_result(db, voter_key, user, exc.message)
                 return SyncResult(
                     voter_id=voter_key,
                     status="forbidden" if exc.status_code in {403, 409} else "validation_error",
@@ -351,7 +372,7 @@ def _apply_delete(
             row = approval_svc.submit_delete(db, record_id, user, commit=False)
         except ServiceError as exc:
             if exc.field == approval_svc.PENDING_EXISTS_FIELD:
-                return _pending_exists(existing, user, exc.message)
+                return _pending_exists_result(db, record_id, user, exc.message)
             return _forbidden(existing, user, exc.message)
         return _pending_approval(record_id, user, row.id, existing=existing)
     stamp = dump_dt(incoming)
@@ -422,7 +443,7 @@ def _merge_existing(
             )
         except ServiceError as exc:
             if exc.field == approval_svc.PENDING_EXISTS_FIELD:
-                return _pending_exists(existing, user, exc.message)
+                return _pending_exists_result(db, existing.voter_id, user, exc.message)
             return _forbidden(existing, user, exc.message)
         return _pending_approval(existing.voter_id, user, row.id, existing=existing)
     _write_snapshot(existing, snapshot)

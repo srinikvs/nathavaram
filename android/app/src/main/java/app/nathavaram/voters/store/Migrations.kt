@@ -136,6 +136,21 @@ object Migrations {
         }
     }
 
+    /**
+     * v6 -> v7. Local edit sequence for compare-and-set against server-driven writes
+     * (approve / reject / pull / hard-delete) so a newer offline draft is never overwritten.
+     */
+    val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            migrateV6ToV7(db)
+        }
+    }
+
+    internal fun migrateV6ToV7(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `local_revision` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_submitted_revision` INTEGER")
+    }
+
     private const val HOUSE_PREFIX = "H.No "
     private const val HOUSE_NO_MAX = 64
 

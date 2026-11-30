@@ -33,7 +33,14 @@ data class SyncSummary(
     val needsAttention: Boolean get() = conflicts + validationErrors > 0
 }
 
-/** Push dirty rows, then pull until `has_more` is false (docs/SYNC.md, "What the Android client should do"). */
+/**
+ * Push dirty rows, settle pending approvals, then pull until `has_more` is false
+ * (docs/SYNC.md, "What the Android client should do").
+ *
+ * Every server-driven write to a voter row goes through [SyncCas] inside a Room transaction,
+ * comparing against the [localRevision] captured before the network call (or the
+ * [pendingSubmittedRevision] recorded at submit).
+ */
 class SyncEngine(
     private val db: AppDatabase,
     private val api: SyncApi,
@@ -53,6 +60,14 @@ class SyncEngine(
         var serverErrors = 0
     }
 
+    /** Snapshot of a row's CAS gate before a network call. */
+    private data class CapturedRevision(
+        val voterId: String,
+        val requestId: Long?,
+        val expectedLocalRevision: Long,
+        val updatedAt: String,
+    )
+
     suspend fun run(): SyncSummary {
         val tally = Tally()
         push(tally)
@@ -66,38 +81,52 @@ class SyncEngine(
 
     /**
      * Settle local pending markers by querying the specific request ids this phone holds.
-     * Reject/cancel restores the latest pulled server snapshot unless a newer dirty draft exists.
+     * Captures each row's expected [localRevision] (submitted revision) before the network call;
+     * after the response, re-reads the live row and apply via [SyncCas] so an edit saved while
+     * the request was in flight is never overwritten.
      */
     private suspend fun refreshPendingApprovals() {
         val pending = dao.pendingApprovalRows()
         if (pending.isEmpty()) return
         val ids = pending.mapNotNull { it.pendingChangeRequestId }.distinct()
         if (ids.isEmpty()) return
+        val captured = pending.map {
+            CapturedRevision(
+                voterId = it.voterId,
+                requestId = it.pendingChangeRequestId,
+                expectedLocalRevision = it.pendingSubmittedRevision ?: it.localRevision,
+                updatedAt = it.updatedAt,
+            )
+        }
         val byId = linkedMapOf<Long, ChangeRequestDto>()
         try {
-            // Server accepts up to 100 ids; chunk if needed.
             for (chunk in ids.chunked(100)) {
                 val page = api.myChangeRequests(ids = chunk)
                 for (item in page.items) byId[item.id] = item
             }
         } catch (e: Exception) {
-            // Do not swallow coroutine cancellation; leave markers for a later sync otherwise.
             if (e is kotlin.coroutines.cancellation.CancellationException) throw e
             return
         }
         db.withTransaction {
-            for (row in pending) {
-                val requestId = row.pendingChangeRequestId ?: continue
+            for (cap in captured) {
+                val requestId = cap.requestId ?: continue
                 val remote = byId[requestId] ?: continue
                 when (remote.status) {
                     "pending" -> Unit
                     "approved", "rejected", "cancelled" -> {
-                        val decision = SyncMerge.afterRequestDecided(
-                            row,
+                        // Always re-read inside the transaction (#68): a save during the
+                        // network call must not be overwritten by the stale pre-call snapshot.
+                        val live = dao.get(cap.voterId) ?: continue
+                        if (live.pendingChangeRequestId != requestId) continue
+                        if (live.updatedAt != cap.updatedAt) continue
+                        val proposal = SyncMerge.proposeAfterRequestDecided(
+                            live,
                             remote.status,
                             remote.reviewNote,
                             now(),
-                        )
+                        ).copy(expectedLocalRevision = cap.expectedLocalRevision)
+                        val decision = SyncCas.apply(live, proposal)
                         if (decision.store.isNotEmpty()) dao.upsertAll(decision.store)
                         decision.conflict?.let { conflictDao.upsert(it) }
                     }
@@ -108,13 +137,22 @@ class SyncEngine(
 
     private suspend fun push(tally: Tally) {
         for (batch in dao.dirtyRows().chunked(PUSH_BATCH_LIMIT)) {
+            // Capture localRevision of each pushed draft before the network call.
+            val expectedById = batch.associate { it.voterId.uppercase() to it.localRevision }
             val response = api.push(PushRequest(deviceId, batch.map(SyncMerge::toPushChange)))
             noteServerTime(response.serverTime, tally)
             val sent = batch.associateBy { it.voterId.uppercase() }
             db.withTransaction {
                 for (result in response.results) {
-                    val pushed = sent[result.voterId.uppercase()] ?: continue
-                    val decision = SyncMerge.applyPushResult(dao.get(pushed.voterId), pushed, result, now())
+                    val key = result.voterId.uppercase()
+                    val pushed = sent[key] ?: continue
+                    val live = dao.get(pushed.voterId)
+                    // Re-bind pushed snapshot's localRevision to the pre-network capture so a
+                    // mid-flight edit is visible as live.localRevision != pushed.localRevision.
+                    val pushedAtSend = pushed.copy(
+                        localRevision = expectedById[key] ?: pushed.localRevision,
+                    )
+                    val decision = SyncMerge.applyPushResult(live, pushedAtSend, result, now())
                     persist(pushed.voterId, decision, tally)
                 }
             }
@@ -135,13 +173,16 @@ class SyncEngine(
     }
 
     private suspend fun pull(tally: Tally) {
+        // Capture localRevision for every current row that might be overwritten by this pull.
+        // Hard-deleted server rows still tombstone via applyPulled (PII scrub), then CAS.
+        val before = dao.allLocalRevisionRows().associate { it.voterId to it.localRevision }
         var cursor = dao.cursor() ?: 0L
         while (true) {
             val page = api.pull(cursor, PULL_LIMIT)
             noteServerTime(page.serverTime, tally)
             val next = db.withTransaction {
                 for (dto in page.changes) {
-                    dao.upsert(SyncMerge.applyPulled(dao.get(dto.voterId), dto).entity)
+                    applyPulledCas(before[dto.voterId], dto)
                 }
                 val stored = page.changes.lastOrNull()?.revision ?: maxOf(cursor, page.serverRevision)
                 dao.putState(SyncStateEntity(serverRevision = stored))
@@ -151,6 +192,42 @@ class SyncEngine(
             if (!page.hasMore || next <= cursor) break
             cursor = next
         }
+    }
+
+    /**
+     * Pull one change through [SyncCas]. Hard-delete tombstones always apply (PII must leave the
+     * device). Other server copies apply only when [localRevision] still matches the pre-pull
+     * capture (or the live row when we had no prior capture).
+     */
+    private suspend fun applyPulledCas(capturedRevision: Long?, dto: VoterDto) {
+        val live = dao.get(dto.voterId)
+        val pull = SyncMerge.applyPulled(live, dto)
+        if (live == null) {
+            dao.upsert(pull.entity)
+            return
+        }
+        if (dto.hardDeletedAt != null) {
+            // Hard delete always scrubs PII; markers cleared on the tombstone.
+            dao.upsert(pull.entity.copy(localRevision = live.localRevision))
+            return
+        }
+        if (pull.keptLocal) {
+            // applyPulled already kept the draft / pending markers; persist its revision bump.
+            dao.upsert(pull.entity)
+            return
+        }
+        val expected = capturedRevision ?: live.localRevision
+        val decision = SyncCas.apply(
+            live,
+            SyncCas.Proposal(
+                expectedLocalRevision = expected,
+                matched = pull.entity,
+                clearPendingOnMismatch = false,
+                kindMatched = RequestDecisionKind.RESTORED,
+                kindMismatched = RequestDecisionKind.DRAFT_KEPT,
+            ),
+        )
+        if (decision.store.isNotEmpty()) dao.upsertAll(decision.store)
     }
 
     private fun noteServerTime(serverTime: String, tally: Tally) {

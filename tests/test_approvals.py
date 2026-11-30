@@ -875,6 +875,78 @@ def test_change_requests_ids_filter(ctx):
     assert {item["id"] for item in one.json()["items"]} == {ra["id"]}
 
 
+def test_sync_pending_create_collision_returns_pending_exists(ctx):
+    """Second user create for a voter_id that only has a pending create → pending_exists."""
+    from datetime import datetime, timezone
+
+    from app.constants import DATA_FIELDS
+
+    first = make_user(ctx, USER, USER_PW, role="user")
+    second = make_user(ctx, OTHER, OTHER_PW, role="user")
+    vid = "ZZZ1000091"
+    payload = voter_payload(voter_id=vid, first_name="PendingCreate")
+    created = ctx.client.post("/api/voters", headers=first, json=payload)
+    assert created.status_code == 200, created.text
+    assert created.json()["status"] == "pending_approval"
+    assert ctx.client.get(f"/api/voters/{vid}", headers=ctx.auth).status_code == 404
+
+    later = datetime.now(timezone.utc).isoformat()
+    change = {k: payload[k] for k in DATA_FIELDS if k in payload}
+    change.update(
+        {
+            "voter_id": vid,
+            "first_name": "SecondPhone",
+            "updated_at": later,
+            "created_at": later,
+            "deleted": False,
+            "base_revision": None,
+        }
+    )
+    pushed = ctx.client.post(
+        "/api/sync/push",
+        headers=second,
+        json={"device_id": "lab-phone-create-collision", "changes": [change]},
+    )
+    assert pushed.status_code == 200, pushed.text
+    result = pushed.json()["results"][0]
+    assert result["status"] == "pending_exists", result
+    assert result["server_record"] is None
+    assert result["change_request_id"] == created.json()["id"]
+
+
+def test_pending_exists_includes_blocking_request_id(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    voter = _admin_create(ctx, voter_id="ZZZ1000092", party="TDP")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    from datetime import datetime, timedelta, timezone
+
+    from app.constants import DATA_FIELDS
+
+    later = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+    change = {k: voter[k] for k in DATA_FIELDS}
+    change.update(
+        {"party": "INC", "updated_at": later, "deleted": False, "base_revision": voter["revision"]}
+    )
+    pushed = ctx.client.post(
+        "/api/sync/push",
+        headers=user,
+        json={"device_id": "lab-phone-lost-ack", "changes": [change]},
+    )
+    assert pushed.status_code == 200, pushed.text
+    result = pushed.json()["results"][0]
+    assert result["status"] == "pending_exists"
+    assert result["change_request_id"] == pending["id"]
+
+
+def test_change_requests_ids_over_100_is_422(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    ids = "&".join(f"ids={i}" for i in range(1, 102))
+    response = ctx.client.get(f"/api/change-requests?mine=true&{ids}", headers=user)
+    assert response.status_code == 422, response.text
+
+
 def test_change_requests_huge_page_is_capped_not_500(ctx):
     user = make_user(ctx, USER, USER_PW, role="user")
     # Above MAX_LIST_PAGE → FastAPI 422; web parser clamps so the page still renders.

@@ -146,6 +146,200 @@ class SyncEngineTest {
     }
 
     @Test
+    fun `refresh skips when a save changes updatedAt during the network call`() = runBlocking {
+        val dao = db.voterDao()
+        val serverJson = SyncJson.json.encodeToString(
+            VoterDto.serializer(),
+            Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 2),
+        )
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "Submitted", dirty = false, updatedAt = T1, revision = 2)
+                .copy(
+                    localRevision = 3L,
+                    pendingSubmittedRevision = 3L,
+                    pendingChangeRequestId = 88L,
+                    pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                    pendingServerJson = serverJson,
+                ),
+        )
+        api.onMyRequests = {
+            // Simulate an operator save while the status fetch is in flight.
+            runBlocking {
+                dao.upsert(
+                    dao.get(VOTER_1)!!.copy(
+                        firstName = "EditedDuringRefresh",
+                        dirty = true,
+                        updatedAt = T3,
+                        localRevision = 4L,
+                    ),
+                )
+            }
+            ChangeRequestPageDto(items = listOf(ChangeRequestDto(88L, "approved")))
+        }
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        engine().run()
+        val kept = dao.get(VOTER_1)!!
+        assertEquals("EditedDuringRefresh", kept.firstName)
+        assertTrue(kept.dirty)
+        // Skip left markers intact so a later sync (with stable updatedAt) can settle.
+        assertEquals(88L, kept.pendingChangeRequestId)
+    }
+
+    @Test
+    fun `approve with dirty draft keeps the draft and clears pending`() = runBlocking {
+        val dao = db.voterDao()
+        val serverJson = SyncJson.json.encodeToString(
+            VoterDto.serializer(),
+            Fixtures.dto(firstName = "ApprovedServer", party = "TDP", revision = 9),
+        )
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "SecondEdit", dirty = true, updatedAt = T3, party = "INC", revision = 2)
+                .copy(
+                    localRevision = 6L,
+                    pendingSubmittedRevision = 5L,
+                    pendingChangeRequestId = 91L,
+                    pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                    pendingServerJson = serverJson,
+                ),
+        )
+        api.myRequests = ChangeRequestPageDto(items = listOf(ChangeRequestDto(91L, "approved")))
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 9, emptyList()) }
+        engine().run()
+        val kept = dao.get(VOTER_1)!!
+        assertEquals("SecondEdit", kept.firstName)
+        assertTrue(kept.dirty)
+        assertNull(kept.pendingChangeRequestId)
+        assertEquals(SyncMerge.APPROVED_NEWER_EDIT_NOTE, db.conflictDao().get(VOTER_1)!!.message)
+    }
+
+    @Test
+    fun `pending_exists without server record keeps dirty and does not clear on later syncs`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "CreateMe", dirty = true, updatedAt = T3, revision = 0)
+                .copy(localRevision = 1L),
+        )
+        api.onPush = {
+            PushResponse(
+                FakeSyncApi.SERVER_TIME,
+                0,
+                listOf(
+                    PushResult(
+                        voterId = VOTER_1,
+                        status = ResultStatus.PENDING_EXISTS,
+                        message = "already pending",
+                        serverRecord = null,
+                        changeRequestId = 44L,
+                    ),
+                ),
+            )
+        }
+        // First sync: lost-ack style pending_exists with request id → link, stop re-pushing.
+        engine().run()
+        val linked = dao.get(VOTER_1)!!
+        assertEquals(44L, linked.pendingChangeRequestId)
+        assertFalse(linked.dirty)
+        assertEquals(1, api.pushRequests.size)
+
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 0, emptyList()) }
+        api.myRequests = ChangeRequestPageDto(items = listOf(ChangeRequestDto(44L, "pending")))
+        engine().run()
+        engine().run()
+        assertEquals("no re-push loop after linking the blocking request", 1, api.pushRequests.size)
+        assertTrue(dao.get(VOTER_1)!!.dirty.not())
+    }
+
+    @Test
+    fun `whole flow approve reject cancel with dirty draft and lost ack`() = runBlocking {
+        val dao = db.voterDao()
+        // --- lost ack of our own pending_approval (via pending_exists + change_request_id) ---
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "DraftA", dirty = true, updatedAt = T2, revision = 1)
+                .copy(localRevision = 2L),
+        )
+        api.onPush = {
+            PushResponse(
+                FakeSyncApi.SERVER_TIME,
+                1,
+                listOf(
+                    PushResult(
+                        voterId = VOTER_1,
+                        status = ResultStatus.PENDING_EXISTS,
+                        message = "already pending",
+                        serverRevision = 1,
+                        serverRecord = Fixtures.dto(firstName = "Server", revision = 1),
+                        changeRequestId = 201L,
+                    ),
+                ),
+            )
+        }
+        engine().run()
+        assertFalse(dao.get(VOTER_1)!!.dirty)
+        assertEquals(201L, dao.get(VOTER_1)!!.pendingChangeRequestId)
+        assertEquals(2L, dao.get(VOTER_1)!!.pendingSubmittedRevision)
+
+        // Edit again while pending → dirty draft; reject must keep it.
+        dao.upsert(
+            dao.get(VOTER_1)!!.copy(
+                firstName = "DraftB",
+                dirty = true,
+                updatedAt = T3,
+                localRevision = 3L,
+                party = "INC",
+            ),
+        )
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 1, emptyList()) }
+        api.myRequests = ChangeRequestPageDto(
+            items = listOf(ChangeRequestDto(201L, "rejected", reviewNote = "No")),
+        )
+        engine().run()
+        assertEquals("DraftB", dao.get(VOTER_1)!!.firstName)
+        assertTrue(dao.get(VOTER_1)!!.dirty)
+        assertNull(dao.get(VOTER_1)!!.pendingChangeRequestId)
+
+        // Re-submit path: pending_approval, then cancel with dirty draft kept.
+        dao.upsert(
+            dao.get(VOTER_1)!!.copy(
+                dirty = false,
+                pendingChangeRequestId = 202L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingSubmittedRevision = 3L,
+                pendingServerJson = SyncJson.json.encodeToString(
+                    VoterDto.serializer(),
+                    Fixtures.dto(firstName = "Server", revision = 1),
+                ),
+            ),
+        )
+        dao.upsert(dao.get(VOTER_1)!!.copy(firstName = "DraftC", dirty = true, localRevision = 4L, updatedAt = T3))
+        api.myRequests = ChangeRequestPageDto(
+            items = listOf(ChangeRequestDto(202L, "cancelled", reviewNote = "Withdrawn")),
+        )
+        engine().run()
+        assertEquals("DraftC", dao.get(VOTER_1)!!.firstName)
+        assertTrue(dao.get(VOTER_1)!!.dirty)
+        assertNull(dao.get(VOTER_1)!!.pendingChangeRequestId)
+
+        // Approve with dirty draft kept.
+        dao.upsert(
+            dao.get(VOTER_1)!!.copy(
+                pendingChangeRequestId = 203L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingSubmittedRevision = 4L,
+                pendingServerJson = SyncJson.json.encodeToString(
+                    VoterDto.serializer(),
+                    Fixtures.dto(firstName = "ApprovedNorm", party = "TDP", revision = 5),
+                ),
+            ),
+        )
+        api.myRequests = ChangeRequestPageDto(items = listOf(ChangeRequestDto(203L, "approved")))
+        engine().run()
+        assertEquals("DraftC", dao.get(VOTER_1)!!.firstName)
+        assertTrue(dao.get(VOTER_1)!!.dirty)
+        assertNull(dao.get(VOTER_1)!!.pendingChangeRequestId)
+        assertEquals(SyncMerge.APPROVED_NEWER_EDIT_NOTE, db.conflictDao().get(VOTER_1)!!.message)
+    }
+
+    @Test
     fun `hard-delete cancel tombstones the local row`() = runBlocking {
         val dao = db.voterDao()
         val snapshot = SyncJson.json.encodeToString(

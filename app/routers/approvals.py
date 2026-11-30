@@ -33,6 +33,7 @@ def list_change_requests(
     page_size: int = Query(default=50, ge=1, le=100),
     ids: list[int] | None = Query(
         default=None,
+        max_length=100,
         description="Optional change-request ids to fetch (Android pending refresh). Max 100.",
     ),
     db: Session = Depends(get_db),

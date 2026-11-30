@@ -43,6 +43,12 @@ data class VoterEntity(
     /** True while the row has local edits the server has not accepted yet. */
     val dirty: Boolean = false,
     /**
+     * Monotonic local edit sequence. Bumped on every local save. Server-driven writes
+     * compare-and-set against this (or [pendingSubmittedRevision]) so a newer offline edit
+     * is never overwritten by an approve/reject/pull that raced the save.
+     */
+    @ColumnInfo(name = "local_revision", defaultValue = "0") val localRevision: Long = 0,
+    /**
      * When set, a User role push was queued for Manager / Super Admin review.
      * The local edit is kept; [dirty] is false so we do not re-push until the request settles
      * (unless the operator edits again).
@@ -55,6 +61,17 @@ data class VoterEntity(
      * the Room database is excluded from Android backup (`allowBackup=false`).
      */
     @ColumnInfo(name = "pending_server_json") val pendingServerJson: String? = null,
+    /**
+     * [localRevision] of the draft that was actually submitted for [pendingChangeRequestId].
+     * Approve/reject CAS against this so a newer local edit (higher [localRevision]) is kept.
+     */
+    @ColumnInfo(name = "pending_submitted_revision") val pendingSubmittedRevision: Long? = null,
+)
+
+/** Lightweight projection for compare-and-set captures before a pull. */
+data class LocalRevisionRow(
+    @ColumnInfo(name = "voter_id") val voterId: String,
+    @ColumnInfo(name = "local_revision") val localRevision: Long,
 )
 
 /** A push the server did not apply, kept until the operator has looked at it. One per voter. */
