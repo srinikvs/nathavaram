@@ -1310,43 +1310,65 @@ def test_status_label_sanitizes_unknown_statuses():
     assert _status_label("totally-weird") == "Unknown"
 
 
-def test_retention_loop_runs_again_after_short_interval(ctx):
-    """Lifespan retention loop: startup scrub + another after the interval (injectable)."""
+def test_run_retention_loop_calls_scrub_and_stops_on_cancel():
+    """Drive the real ``run_retention_loop`` (startup + interval + stop)."""
     import asyncio
-    from unittest.mock import patch
 
-    import app.main as main_mod
+    from app.main import run_retention_loop
 
-    calls: list[int] = []
+    calls: list[str] = []
 
-    def fake_scrub(session, days):
-        calls.append(days)
-        return 0
+    def scrub() -> None:
+        calls.append("scrub")
 
     async def exercise():
         stop = asyncio.Event()
-
-        async def retention_loop():
-            from app.services.approvals import scrub_expired_decided_requests  # noqa: F401
-
-            def _run_scrub() -> None:
-                fake_scrub(None, 180)
-
-            await asyncio.to_thread(_run_scrub)
-            while not stop.is_set():
-                try:
-                    await asyncio.wait_for(
-                        stop.wait(), timeout=main_mod.RETENTION_INTERVAL_SECONDS
-                    )
-                    break
-                except asyncio.TimeoutError:
-                    await asyncio.to_thread(_run_scrub)
-
-        with patch.object(main_mod, "RETENTION_INTERVAL_SECONDS", 0.05):
-            task = asyncio.create_task(retention_loop())
-            await asyncio.sleep(0.2)
-            stop.set()
-            await asyncio.wait_for(task, timeout=1)
+        task = asyncio.create_task(run_retention_loop(stop, scrub, interval=0.05))
+        await asyncio.sleep(0.18)
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)
 
     asyncio.run(exercise())
     assert len(calls) >= 2
+    # After stop, the coroutine finishes; no further scrubs.
+    n = len(calls)
+    asyncio.run(asyncio.sleep(0.1))
+    assert len(calls) == n
+
+
+def test_lifespan_retention_startup_repeat_and_shutdown(monkeypatch, tmp_path):
+    """TestClient lifespan uses real ``run_retention_loop`` with a short interval."""
+    import time
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    import app.main as main_mod
+    from app.main import create_app
+
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///" + (tmp_path / "retention.db").as_posix())
+    monkeypatch.setenv("SECRET_KEY", "test-secret-key-0123456789")
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "admin-pass-123")
+    monkeypatch.setenv("BCRYPT_ROUNDS", "4")
+    monkeypatch.setenv("APP_ENV", "test")
+
+    calls: list[str] = []
+
+    def counting_scrub(*_args, **_kwargs):
+        calls.append("scrub")
+        return 0
+
+    app = create_app()
+    with patch.object(main_mod, "RETENTION_INTERVAL_SECONDS", 0.05):
+        with patch(
+            "app.services.approvals.scrub_expired_decided_requests",
+            side_effect=counting_scrub,
+        ):
+            with TestClient(app):
+                time.sleep(0.2)
+            # Shutdown set retention_stop; further interval wait must not scrub again.
+            n = len(calls)
+            time.sleep(0.15)
+            assert len(calls) == n
+    assert len(calls) >= 2, f"expected startup + interval scrub, got {len(calls)}"
