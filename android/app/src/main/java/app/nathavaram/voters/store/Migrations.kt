@@ -182,6 +182,20 @@ object Migrations {
         db.execSQL("UPDATE `conflicts` SET `server_json` = NULL, `local_json` = NULL")
     }
 
+    /**
+     * v9 -> v10. Scrub any conflict local_json that still held operator field values
+     * from the #72 minimization fallback (names-only for hard-delete / no-baseline — #73 C1).
+     */
+    val MIGRATION_9_10: Migration = object : Migration(9, 10) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            migrateV9ToV10(db)
+        }
+    }
+
+    internal fun migrateV9ToV10(db: SupportSQLiteDatabase) {
+        db.execSQL("UPDATE `conflicts` SET `local_json` = NULL, `server_json` = NULL")
+    }
+
     private const val HOUSE_PREFIX = "H.No "
     private const val HOUSE_NO_MAX = 64
 

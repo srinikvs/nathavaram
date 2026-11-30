@@ -90,6 +90,15 @@ SYSTEM_REVIEWER_ID = "system"
 HASHED_VOTER_ID_PREFIX = "h:"
 
 
+def retention_hash_salt(secret_key: str) -> str:
+    """Derive a dedicated retention HMAC key from SECRET_KEY (#73 M3)."""
+    return hmac.new(
+        secret_key.encode("utf-8"),
+        b"retention-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def hash_voter_id_for_retention(voter_id: str, salt: str) -> str:
     """Salted HMAC of voter_id for retention scrub — irreversible audit token."""
     digest = hmac.new(
@@ -230,7 +239,7 @@ def scrub_expired_decided_requests(
     if hash_salt is None:
         from app.config import load_settings
 
-        hash_salt = load_settings().secret_key
+        hash_salt = retention_hash_salt(load_settings().secret_key)
     cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(days=retention_days))
     scrubbed = _encode(SCRUBBED_MARKER)
     count = 0
@@ -483,6 +492,7 @@ def cancel_request(db: Session, request_id: int, user: User) -> VoterChangeReque
     if claimed.rowcount != 1:
         db.rollback()
         raise ServiceError(ALREADY_REVIEWED_MESSAGE, 409)
+    _bump_voter_revision_after_decision(db, row)
     db.commit()
     db.refresh(row)
     return row
@@ -766,9 +776,9 @@ def requests_to_public(
         if row.voter_id:
             voter_ids.add(row.voter_id)
     names = _username_map(db, user_ids)
-    deleted_times: dict[str, str] | None = None
-    if viewer is None or not can_approve_changes(viewer):
-        deleted_times = _deleted_voter_times(db, voter_ids)
+    # Always batch-load deleted times (one query) — managers skip redaction in
+    # request_to_public but still avoid N+1 (#73 M2).
+    deleted_times = _deleted_voter_times(db, voter_ids)
     return [
         request_to_public(
             db, row, viewer=viewer, usernames=names, deleted_voter_times=deleted_times
@@ -829,6 +839,25 @@ def pending_count(db: Session) -> int:
     )
 
 
+def _bump_voter_revision_after_decision(db: Session, row: VoterChangeRequest) -> None:
+    """Bump the voter's revision (no field change) so sync pull delivers the row (#73 H1).
+
+    Reject/cancel do not alter voter columns; without a revision bump, phones that cleared
+    pending markers would never see a pull change and would keep the rejected local values.
+    Creates that never applied have no voter row — nothing to bump.
+    """
+    if not row.voter_id:
+        return
+    key = normalize_voter_id(row.voter_id)
+    if key.startswith(HASHED_VOTER_ID_PREFIX):
+        return
+    voter = db.get(Voter, key)
+    if voter is None:
+        return
+    voter.revision = allocate_revision(db)
+    voter.updated_at = _now()
+
+
 def reject_request(
     db: Session, request_id: int, user: User, reason: str
 ) -> VoterChangeRequest:
@@ -854,6 +883,7 @@ def reject_request(
     if claimed.rowcount != 1:
         db.rollback()
         raise ServiceError(ALREADY_REVIEWED_MESSAGE, 409)
+    _bump_voter_revision_after_decision(db, row)
     db.commit()
     db.refresh(row)
     return row

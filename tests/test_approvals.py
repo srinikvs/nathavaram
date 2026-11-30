@@ -1383,7 +1383,11 @@ def test_retention_hashes_voter_id(ctx):
 
     from app import database
     from app.models import VoterChangeRequest
-    from app.services.approvals import HASHED_VOTER_ID_PREFIX, scrub_expired_decided_requests
+    from app.services.approvals import (
+        HASHED_VOTER_ID_PREFIX,
+        retention_hash_salt,
+        scrub_expired_decided_requests,
+    )
     from app.validation import dump_dt
 
     user = make_user(ctx, USER, USER_PW, role="user")
@@ -1407,13 +1411,65 @@ def test_retention_hashes_voter_id(ctx):
         row.reviewed_at = old
         row.submitted_at = old
         db.commit()
-        scrub_expired_decided_requests(db, retention_days=180, hash_salt="test-salt")
+        scrub_expired_decided_requests(
+            db, retention_days=180, hash_salt=retention_hash_salt("test-secret")
+        )
         db.refresh(row)
         assert row.voter_id.startswith(HASHED_VOTER_ID_PREFIX)
         assert "ZZZ1000173" not in row.voter_id
         assert '"_scrubbed"' in row.payload_json
     finally:
         db.close()
+
+
+def test_reject_bumps_voter_revision_for_sync_pull(ctx):
+    """Reject must bump revision (no field change) so phones pull the unchanged row (#73 H1)."""
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000176", party="TDP", first_name="KeepMe")
+    before = ctx.client.get(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).json()
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{pending['id']}/reject",
+            headers=manager,
+            json={"review_note": "Keep TDP"},
+        ).status_code
+        == 200
+    )
+    after = ctx.client.get(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).json()
+    assert after["party"] == "TDP"
+    assert after["first_name"] == "KeepMe"
+    assert after["revision"] > before["revision"]
+    pull = ctx.client.get(
+        "/api/sync/pull",
+        headers=user,
+        params={"since": before["revision"], "limit": 50},
+    )
+    assert pull.status_code == 200, pull.text
+    ids = {c["voter_id"] for c in pull.json()["changes"]}
+    assert voter["voter_id"] in ids
+    pulled = next(c for c in pull.json()["changes"] if c["voter_id"] == voter["voter_id"])
+    assert pulled["party"] == "TDP"
+    assert pulled["revision"] == after["revision"]
+
+
+def test_cancel_bumps_voter_revision_for_sync_pull(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    voter = _admin_create(ctx, voter_id="ZZZ1000177", party="TDP")
+    before = ctx.client.get(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).json()
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "INC"}
+    ).json()
+    cancelled = ctx.client.post(
+        f"/api/change-requests/{pending['id']}/cancel", headers=user
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    after = ctx.client.get(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).json()
+    assert after["party"] == "TDP"
+    assert after["revision"] > before["revision"]
 
 
 def test_request_to_public_redacts_by_default_for_non_managers(ctx):

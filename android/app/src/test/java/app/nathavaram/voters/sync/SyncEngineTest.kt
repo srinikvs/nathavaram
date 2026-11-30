@@ -86,7 +86,7 @@ class SyncEngineTest {
         PullResponse(FakeSyncApi.SERVER_TIME, serverRevision, 0, hasMore, changes.toList())
 
     @Test
-    fun `reject clears pending without local restore and does not re-push`() = runBlocking {
+    fun `reject clears pending then pull restores server row and does not re-push`() = runBlocking {
         val dao = db.voterDao()
         dao.upsert(Fixtures.entity(VOTER_1, "LocalEdit", dirty = true, updatedAt = T3, party = "BJP", revision = 2))
         api.onPush = {
@@ -116,10 +116,18 @@ class SyncEngineTest {
         assertNotNull(meta)
         assertFalse(pending.pendingServerJson!!.contains("ServerOld"))
 
+        // Server bumps revision on reject (#73 H1) so pull delivers the unchanged server row.
         api.myRequests = ChangeRequestPageDto(
             items = listOf(ChangeRequestDto(99L, "rejected", reviewNote = "Wrong party")),
         )
-        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 3, emptyList()) }
+        api.pages.clear()
+        api.pages += page(
+            Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 3, updatedAt = T2),
+            hasMore = false,
+            serverRevision = 3,
+        )
+        dao.putState(SyncStateEntity(serverRevision = 0))
         engine().run()
         engine().run()
         engine().run()
@@ -127,13 +135,94 @@ class SyncEngineTest {
         val afterReject = dao.get(VOTER_1)!!
         assertNull(afterReject.pendingChangeRequestId)
         assertFalse(afterReject.dirty)
-        // Submitted values stay until pull; never restore from a local server snapshot (#72).
-        assertEquals("LocalEdit", afterReject.firstName)
+        assertEquals("ServerOld", afterReject.firstName)
+        assertEquals("TDP", afterReject.party)
+        assertEquals(3L, afterReject.revision)
         assertEquals(
             "${SyncMerge.REJECTED_BY_REVIEWER_NOTE} (note:${"Wrong party".length})",
             db.conflictDao().get(VOTER_1)!!.message,
         )
         assertNull(db.conflictDao().get(VOTER_1)!!.serverJson)
+    }
+
+    @Test
+    fun `reject create does not re-push across multiple syncs`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "CreateMe", dirty = true, updatedAt = T3, revision = 0)
+                .copy(localRevision = 1L),
+        )
+        api.onPush = {
+            PushResponse(
+                FakeSyncApi.SERVER_TIME,
+                0,
+                listOf(
+                    PushResult(
+                        voterId = VOTER_1,
+                        status = ResultStatus.PENDING_APPROVAL,
+                        message = "Submitted for approval",
+                        changeRequestId = 88L,
+                    ),
+                ),
+            )
+        }
+        api.myRequests = ChangeRequestPageDto(items = listOf(ChangeRequestDto(88L, "pending")))
+        engine().run()
+        assertEquals(1, api.pushRequests.size)
+        assertFalse(dao.get(VOTER_1)!!.dirty)
+
+        api.myRequests = ChangeRequestPageDto(
+            items = listOf(ChangeRequestDto(88L, "rejected", reviewNote = "Duplicate")),
+        )
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 0, emptyList()) }
+        engine().run()
+        assertFalse(dao.get(VOTER_1)!!.dirty)
+        assertNull(dao.get(VOTER_1)!!.pendingChangeRequestId)
+        engine().run()
+        engine().run()
+        assertEquals("exactly one push for the create", 1, api.pushRequests.size)
+    }
+
+    @Test
+    fun `reject settle without pull keeps operator values dirty-false until restore`() = runBlocking {
+        // Fetch/pull failure path: markers clear, dirty=false, but values not yet restored.
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "LocalEdit", dirty = false, party = "BJP", revision = 2)
+                .copy(
+                    localRevision = 4L,
+                    pendingSubmittedRevision = 4L,
+                    pendingChangeRequestId = 77L,
+                    pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                    pendingServerJson = SyncMerge.encodePendingMeta(
+                        Fixtures.entity(firstName = "LocalEdit", party = "BJP", revision = 2),
+                        Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 2),
+                    ),
+                ),
+        )
+        api.myRequests = ChangeRequestPageDto(
+            items = listOf(ChangeRequestDto(77L, "rejected", reviewNote = "Nope")),
+        )
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        api.pages.clear()
+        engine().run()
+        val mid = dao.get(VOTER_1)!!
+        assertNull(mid.pendingChangeRequestId)
+        assertFalse(mid.dirty)
+        assertEquals("LocalEdit", mid.firstName)
+        // Later sync: pull with bumped revision restores server values.
+        api.pages += page(
+            Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 5, updatedAt = T3),
+            hasMore = false,
+            serverRevision = 5,
+        )
+        dao.putState(SyncStateEntity(serverRevision = 0))
+        engine().run()
+        val restored = dao.get(VOTER_1)!!
+        assertEquals("ServerOld", restored.firstName)
+        assertEquals("TDP", restored.party)
+        assertFalse(restored.dirty)
+        assertEquals(0, api.pushRequests.size)
     }
 
     @Test
@@ -816,7 +905,10 @@ class SyncEngineTest {
         assertNull(note.serverJson)
         val meta = ConflictDiff.decodeMeta(note.localJson)
         assertNotNull(meta)
-        assertEquals("UnsyncedEdit", meta!!.localValues["first_name"])
+        assertTrue(meta!!.changedFields.contains("first_name"))
+        assertTrue(meta.localValues.isEmpty())
+        assertFalse(note.localJson!!.contains("UnsyncedEdit"))
+        assertFalse(note.localJson!!.contains("9000000099"))
     }
 
     @Test
@@ -851,8 +943,11 @@ class SyncEngineTest {
         assertEquals(SyncMerge.KIND_HARD_DELETED, note.kind)
         assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, note.message)
         assertNull(note.serverJson)
-        assertEquals("UnsyncedEdit", ConflictDiff.decodeMeta(note.localJson)!!.localValues["first_name"])
-        // Server-side mobile must never appear in the conflict projection.
+        val meta = ConflictDiff.decodeMeta(note.localJson)!!
+        assertTrue(meta.changedFields.contains("first_name"))
+        assertTrue(meta.localValues.isEmpty())
+        assertFalse(note.localJson!!.contains("UnsyncedEdit"))
+        assertFalse(note.localJson!!.contains("9000000099"))
         assertFalse(note.localJson!!.contains("9000000009"))
     }
 

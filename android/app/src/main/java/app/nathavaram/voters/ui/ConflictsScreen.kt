@@ -46,9 +46,12 @@ private fun ConflictCard(conflict: ConflictEntity, onDismiss: () -> Unit) {
         conflict.message?.let { Text(it) }
         if (meta != null && meta.changedFields.isNotEmpty()) {
             Text("Your changed fields: ${meta.changedFields.joinToString(", ")}")
+            // Values only when present (pending meta with a server baseline). Hard-delete /
+            // no-baseline notes are names-only (#73 C1).
             meta.changedFields.forEach { field ->
-                val value = meta.localValues[field]
-                Text("$field: “${value ?: "-"}”")
+                if (meta.localValues.containsKey(field)) {
+                    Text("$field: “${meta.localValues[field] ?: "-"}”")
+                }
             }
         }
         TextButton(onClick = onDismiss) { Text("Dismiss") }

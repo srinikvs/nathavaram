@@ -178,6 +178,36 @@ class SyncCasMatrixTest(
             )
     }
 
+    @Test
+    fun `reject create revision 0 clears dirty`() {
+        val create = Fixtures.entity(firstName = "CreateMe", revision = 0, dirty = false)
+            .copy(
+                localRevision = 1L,
+                pendingSubmittedRevision = 1L,
+                pendingChangeRequestId = 9L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+            )
+        val decision = SyncMerge.afterRequestDecided(create, "rejected", "Nope", T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, decision.kind)
+        assertFalse(decision.store.single().dirty)
+        assertNull(decision.store.single().pendingChangeRequestId)
+    }
+
+    @Test
+    fun `cancel create revision 0 clears dirty`() {
+        val create = Fixtures.entity(firstName = "CreateMe", revision = 0, dirty = false)
+            .copy(
+                localRevision = 2L,
+                pendingSubmittedRevision = 2L,
+                pendingChangeRequestId = 10L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+            )
+        val decision = SyncMerge.afterRequestDecided(create, "cancelled", "Withdrawn", T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, decision.kind)
+        assertFalse(decision.store.single().dirty)
+        assertNull(decision.store.single().pendingChangeRequestId)
+    }
+
     companion object {
         @JvmStatic
         @Parameterized.Parameters(name = "{0}")

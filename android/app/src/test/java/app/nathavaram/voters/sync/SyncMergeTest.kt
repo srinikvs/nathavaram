@@ -279,7 +279,7 @@ class SyncMergeTest {
     }
 
     @Test
-    fun `after reject of create keeps dirty draft`() {
+    fun `after reject of create clears dirty so it is not re-pushed`() {
         val local = Fixtures.entity(firstName = "LocalEdit", party = "BJP", revision = 0, dirty = false)
             .copy(
                 localRevision = 2L,
@@ -290,7 +290,7 @@ class SyncMergeTest {
             )
         val decision = SyncMerge.afterRequestDecided(local, "rejected", "Wrong party", T3)
         assertEquals(RequestDecisionKind.DRAFT_KEPT, decision.kind)
-        assertTrue(decision.store.single().dirty)
+        assertFalse(decision.store.single().dirty)
         assertEquals("LocalEdit", decision.store.single().firstName)
         assertNull(decision.store.single().pendingChangeRequestId)
         assertEquals(
@@ -410,25 +410,33 @@ class SyncMergeTest {
         assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, decision.conflict!!.message)
         assertNull(decision.conflict!!.serverJson)
         assertFalse(decision.conflict!!.localJson!!.contains("9000000066"))
-        assertEquals(
-            "LocalEdit",
-            ConflictDiff.decodeMeta(decision.conflict!!.localJson)!!.localValues["first_name"],
-        )
+        assertFalse(decision.conflict!!.localJson!!.contains("9000000099"))
+        assertFalse(decision.conflict!!.localJson!!.contains("LocalEdit"))
+        val conflictMeta = ConflictDiff.decodeMeta(decision.conflict!!.localJson)!!
+        assertTrue(conflictMeta.changedFields.isNotEmpty())
+        assertTrue(conflictMeta.localValues.isEmpty())
     }
 
     @Test
-    fun `hard-delete discard conflict uses minimized PendingMeta with null serverJson`() {
-        val local = Fixtures.entity(firstName = "Draft", mobile = "9000000099", dirty = true)
+    fun `hard-delete discard conflict stores field names only never values`() {
+        val local = Fixtures.entity(
+            firstName = "Draft",
+            mobile = "9000000099",
+            dirty = true,
+            caste = "Reddy",
+        )
         val note = SyncMerge.hardDeleteDiscardConflict(local, T3)!!
         assertEquals(SyncMerge.KIND_HARD_DELETED, note.kind)
         assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, note.message)
         assertNull(note.serverJson)
         val meta = ConflictDiff.decodeMeta(note.localJson)
         assertNotNull(meta)
-        assertEquals("Draft", meta!!.localValues["first_name"])
-        assertTrue(meta.changedFields.contains("first_name"))
-        // Operator-changed values only (including their own mobile); never a full server row.
-        assertEquals("9000000099", meta.localValues["mobile"])
+        assertTrue(meta!!.changedFields.contains("first_name"))
+        assertTrue(meta.changedFields.contains("mobile"))
+        assertTrue(meta.localValues.isEmpty())
+        assertFalse(note.localJson!!.contains("9000000099"))
+        assertFalse(note.localJson!!.contains("Draft"))
+        assertFalse(note.localJson!!.contains("Reddy"))
         assertNull(SyncMerge.hardDeleteDiscardConflict(local.copy(dirty = false), T3))
         assertNotNull(
             SyncMerge.hardDeleteDiscardConflict(
@@ -436,6 +444,18 @@ class SyncMergeTest {
                 T3,
             ),
         )
+    }
+
+    @Test
+    fun `encodePendingMeta without server baseline stores names only`() {
+        val local = Fixtures.entity(firstName = "LocalOnly", mobile = "9000000088", party = "BJP")
+        val raw = SyncMerge.encodePendingMeta(local, server = null)
+        val meta = SyncMerge.decodePendingMeta(raw)!!
+        assertTrue(meta.changedFields.contains("first_name"))
+        assertTrue(meta.changedFields.contains("mobile"))
+        assertTrue(meta.localValues.isEmpty())
+        assertFalse(raw.contains("LocalOnly"))
+        assertFalse(raw.contains("9000000088"))
     }
 
     @Test

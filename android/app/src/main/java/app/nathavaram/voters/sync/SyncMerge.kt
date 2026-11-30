@@ -389,7 +389,7 @@ object SyncMerge {
                 ),
                 local.localRevision,
             )
-            val hdNote = minimizedConflict(local, KIND_HARD_DELETED, note, now)
+            val hdNote = hardDeletedConflict(local, note, now)
             return SyncCas.Proposal(
                 expectedLocalRevision = expected,
                 matched = marker,
@@ -400,12 +400,14 @@ object SyncMerge {
             )
         }
 
-        // Reject/cancel: no local server snapshot. Create stays dirty; updates wait for pull.
+        // Reject/cancel: no local server snapshot. Never leave dirty=true (#73 H2) — creates would
+        // re-push forever. Updates stay clean with operator values only until pull restores the
+        // server row (server bumps revision on reject/cancel so pull delivers it — #73 H1).
         val isCreate = local.revision <= 0L
         val rejectConflict = minimizedConflict(local, status, note, now)
         return SyncCas.Proposal(
             expectedLocalRevision = expected,
-            matched = clearedMarkers.copy(dirty = isCreate),
+            matched = clearedMarkers.copy(dirty = false),
             conflictMatched = rejectConflict,
             conflictMismatched = rejectConflict,
             kindMatched = if (isCreate) RequestDecisionKind.DRAFT_KEPT else RequestDecisionKind.RESTORED,
@@ -431,16 +433,25 @@ object SyncMerge {
         isHardDeleteCancel(status, reviewNote)
 
     /**
-     * Minimized pending meta: voter id, base revision, changed field names, and operator values
-     * for those fields only. Never embeds a full server row.
+     * Minimized pending meta: voter id, revisions, changed field names, and (when [server] is
+     * known) operator values for those fields only. With no server baseline (#73 C1) store
+     * **names only** — never values — so a dirty-draft / hard-delete Review note cannot dump
+     * the full local row into `conflicts.local_json`.
      */
     fun encodePendingMeta(local: VoterEntity, server: VoterDto?): String {
         val changed = mutableListOf<String>()
         val values = linkedMapOf<String, String?>()
         for ((name, getLocal) in FIELD_GETTERS) {
             val lv = getLocal(local)
-            val sv = server?.let { DTO_GETTERS[name]?.invoke(it) }
-            if (server == null || lv != sv) {
+            if (server == null) {
+                // Names only: fields that look set on the draft (no values).
+                if (!lv.isNullOrEmpty() && name != "is_local") {
+                    changed += name
+                }
+                continue
+            }
+            val sv = DTO_GETTERS[name]?.invoke(server)
+            if (lv != sv) {
                 changed += name
                 values[name] = lv
             }
@@ -457,6 +468,30 @@ object SyncMerge {
         )
     }
 
+    /** Names-only projection for hard-delete discards — never operator field values (#73 C1). */
+    fun encodeNamesOnlyMeta(local: VoterEntity): String {
+        val fromPending = decodePendingMeta(local.pendingServerJson)
+        val fields = fromPending?.changedFields?.takeIf { it.isNotEmpty() }
+            ?: run {
+                val named = mutableListOf<String>()
+                for ((name, getLocal) in FIELD_GETTERS) {
+                    val lv = getLocal(local)
+                    if (!lv.isNullOrEmpty() && name != "is_local") named += name
+                }
+                named
+            }
+        return SyncJson.json.encodeToString(
+            PendingMeta.serializer(),
+            PendingMeta(
+                voterId = local.voterId,
+                baseRevision = local.revision.takeIf { it > 0 },
+                localRevision = local.localRevision,
+                changedFields = fields,
+                localValues = emptyMap(),
+            ),
+        )
+    }
+
     fun decodePendingMeta(raw: String?): PendingMeta? =
         raw?.let {
             runCatching { SyncJson.json.decodeFromString(PendingMeta.serializer(), it) }.getOrNull()
@@ -465,7 +500,10 @@ object SyncMerge {
     fun hasUnsyncedDraft(local: VoterEntity): Boolean =
         local.dirty || local.pendingChangeRequestId != null
 
-    fun minimizedConflictJson(local: VoterEntity): String {
+    fun minimizedConflictJson(local: VoterEntity, server: VoterDto? = null): String {
+        if (server != null) {
+            return encodePendingMeta(local, server)
+        }
         decodePendingMeta(local.pendingServerJson)?.let {
             return SyncJson.json.encodeToString(PendingMeta.serializer(), it)
         }
@@ -474,22 +512,38 @@ object SyncMerge {
 
     fun hardDeleteDiscardConflict(local: VoterEntity, now: String): ConflictEntity? {
         if (!hasUnsyncedDraft(local)) return null
-        return minimizedConflict(local, KIND_HARD_DELETED, HARD_DELETE_DISCARDED_EDIT_NOTE, now)
+        return hardDeletedConflict(local, HARD_DELETE_DISCARDED_EDIT_NOTE, now)
     }
+
+    fun hardDeletedConflict(local: VoterEntity, message: String?, now: String): ConflictEntity =
+        ConflictEntity(
+            voterId = local.voterId,
+            kind = KIND_HARD_DELETED,
+            message = message,
+            detectedAt = now,
+            localJson = encodeNamesOnlyMeta(local),
+            serverJson = null,
+        )
 
     fun minimizedConflict(
         local: VoterEntity,
         kind: String,
         message: String?,
         now: String,
-    ): ConflictEntity = ConflictEntity(
-        voterId = local.voterId,
-        kind = kind,
-        message = message,
-        detectedAt = now,
-        localJson = minimizedConflictJson(local),
-        serverJson = null,
-    )
+        server: VoterDto? = null,
+    ): ConflictEntity {
+        if (kind == KIND_HARD_DELETED) {
+            return hardDeletedConflict(local, message, now)
+        }
+        return ConflictEntity(
+            voterId = local.voterId,
+            kind = kind,
+            message = message,
+            detectedAt = now,
+            localJson = minimizedConflictJson(local, server),
+            serverJson = null,
+        )
+    }
 
     private fun rejectMessage(status: String, reviewNote: String?): String {
         // Do not store free-text reviewer notes on device (#72); full note stays on the server.
@@ -552,11 +606,13 @@ object SyncMerge {
                 PushKind.CONFLICT_DRAFT_KEPT,
                 store = listOf(local.copy(dirty = true)),
                 conflict = minimizedConflict(
-                    local, "conflict_draft_kept", result.message, now,
+                    local, "conflict_draft_kept", result.message, now, server = record,
                 ),
             )
         }
-        val note = minimizedConflict(local ?: pushed, status, result.message, now)
+        val note = minimizedConflict(
+            local ?: pushed, status, result.message, now, server = record,
+        )
         return if (record == null) {
             PushDecision(kind, conflict = note)
         } else {

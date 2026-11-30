@@ -48,7 +48,7 @@ Sync behavior:
 - Every result is applied on its own, so one `conflict` never drops the rest of the batch.
 - `applied`: the row is replaced by `server_record` and the dirty flag is cleared. If the operator edited the row again while the push was in flight, the newer edit stays dirty.
 - `conflict` / `forbidden`: the server row replaces the local one and an entry appears under **Review** with the differing fields. (`voter_id_conflict` no longer exists: the same `voter_id` is the same record, so two devices that add it offline merge by last-write-wins.)
-- `pending_approval`: the local edit is kept, dirty is cleared, and pending request id/status plus minimized `PendingMeta` (changed fields + operator values only — never a full server row) are stored so search shows **Pending approval**. Each pull refreshes that meta against the pulled server row. On **Approve**, markers clear and dirty stays false — the next pull applies the authoritative approved row. Reject/Cancel clear markers (creates stay dirty; updates wait for pull) and show a generic Review note with reason length only; a newer dirty draft is preserved. Hard-delete cancels become a local tombstone (no PII resurrection). Pending status is refreshed by querying the specific request ids this phone holds (`ids=` on `/api/change-requests`); ids missing from successive successful responses clear after a short absence limit with a Review note.
+- `pending_approval`: the local edit is kept, dirty is cleared, and pending request id/status plus minimized `PendingMeta` (changed fields + operator values only when a server baseline exists — never a full server row) are stored so search shows **Pending approval**. Each pull refreshes that meta against the pulled server row. On **Approve**, markers clear and dirty stays false — the next pull applies the authoritative approved row. On **Reject/Cancel**, markers clear with `dirty=false` (including creates, so they are never re-pushed); the server bumps the voter revision so the next pull restores the unchanged server row for updates; a generic Review note (reason length only) is shown; a newer dirty draft is preserved. Hard-delete cancels become a local tombstone; discarded drafts appear under Review as **names-only** meta (no field values). Pending status is refreshed by querying the specific request ids this phone holds (`ids=` on `/api/change-requests`); ids missing from successive successful responses clear after a short absence limit with a Review note.
 - `pending_exists` / concurrent conflict: another request is already pending, or a push ack does not match the local draft's `updated_at`; the local draft stays dirty for later resubmit (never silently overwritten).
 - `server_error`: temporary fault; the row stays dirty and a per-row counter increments. After **5** consecutive failures the draft is parked under Review (`dirty=false`) so sync does not retry forever.
 - `validation_error`: the row stays dirty, with the server message under **Review**. Saving the record again clears the note.
@@ -59,8 +59,8 @@ Sync behavior:
 
 ## Local database version
 
-Room schema is **version 9** (CAS revisions, settle absences, `server_error_count`, minimized
-pending/conflict JSON). Migrations 1→2 … 8→9 are registered in `VotersApp`.
+Room schema is **version 10** (CAS revisions, settle absences, `server_error_count`, minimized
+pending/conflict JSON; v10 scrubs leftover conflict values). Migrations 1→2 … 9→10 are registered in `VotersApp`.
 
 ## Upgrading the local database (v2 → v3)
 
@@ -68,7 +68,7 @@ pending/conflict JSON). Migrations 1→2 … 8→9 are registered in `VotersApp`
 
 ## Privacy
 
-No `Log.*` calls are used anywhere. The token, password and voter fields are never logged, and API errors carry fixed messages, never response bodies. `allowBackup` is off. **On-device minimization (#72):** while a change request is pending, Room stores only a `PendingMeta` blob (voter id, revisions, changed field names, and values for fields the operator themselves changed) — never a full server row. `ConflictEntity.localJson` uses the same projection; `serverJson` is always null. After Reject/Cancel/Approve, authoritative server values come from the next pull (or a fresh API fetch), not from a local restore snapshot. Reviewer free-text notes are not stored on the phone (generic “Rejected by reviewer (note:N)” with length only). Migration 8→9 nulls any legacy full-row snapshots and adds `server_error_count` (park under Review after 5 consecutive `server_error`s). Tests use synthetic data only (fake names, `90000000xx` mobiles, `ZZZ00000xx` voter ids).
+No `Log.*` calls are used anywhere. The token, password and voter fields are never logged, and API errors carry fixed messages, never response bodies. `allowBackup` is off. **On-device minimization (#72):** while a change request is pending, Room stores only a `PendingMeta` blob (voter id, revisions, changed field names, and values for fields the operator themselves changed) — never a full server row. `ConflictEntity.localJson` uses the same projection; `serverJson` is always null. After Reject/Cancel/Approve, authoritative server values come from the next pull (or a fresh API fetch), not from a local restore snapshot. Reviewer free-text notes are not stored on the phone (generic “Rejected by reviewer (note:N)” with length only). Hard-delete / no-baseline Review notes store **field names only** (no values). Migration 8→9 nulls legacy full-row snapshots and adds `server_error_count` (park under Review after 5 consecutive `server_error`s); 9→10 re-scrubs conflict `local_json`. Tests use synthetic data only (fake names, `90000000xx` mobiles, `ZZZ00000xx` voter ids).
 
 ## Not done
 
