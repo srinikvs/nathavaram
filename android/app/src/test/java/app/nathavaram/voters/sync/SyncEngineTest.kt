@@ -312,9 +312,10 @@ class SyncEngineTest {
     @Test
     fun `pending_exists lost-ack with owned id links and stops re-push`() = runBlocking {
         val dao = db.voterDao()
+        // Recorded submitted revision required for lost-ack (#75 C1).
         dao.upsert(
             Fixtures.entity(VOTER_1, "CreateMe", dirty = true, updatedAt = T3, revision = 0)
-                .copy(localRevision = 1L),
+                .copy(localRevision = 1L, pendingSubmittedRevision = 1L),
         )
         api.onPush = {
             PushResponse(
@@ -449,7 +450,7 @@ class SyncEngineTest {
         // --- lost ack of our own pending_approval (via pending_exists + change_request_id) ---
         dao.upsert(
             Fixtures.entity(VOTER_1, "DraftA", dirty = true, updatedAt = T2, revision = 1)
-                .copy(localRevision = 2L),
+                .copy(localRevision = 2L, pendingSubmittedRevision = 2L),
         )
         api.onPush = {
             PushResponse(
@@ -1011,6 +1012,7 @@ class SyncEngineTest {
         engine().run()
         val stored = dao.get(VOTER_1)!!
         assertFalse(stored.dirty)
+        assertTrue(stored.parked)
         assertEquals(0, stored.serverErrorCount)
         assertEquals(SyncMerge.SERVER_ERROR_PARKED_NOTE, db.conflictDao().get(VOTER_1)!!.message)
         assertNull(db.conflictDao().get(VOTER_1)!!.serverJson)
@@ -1018,6 +1020,28 @@ class SyncEngineTest {
         api.pushRequests.clear()
         engine().run()
         assertEquals(0, api.pushRequests.size)
+    }
+
+    @Test
+    fun `parked draft survives pull of newer revision`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "ParkedEdit", dirty = false, updatedAt = T1, party = "BJP", revision = 2)
+                .copy(parked = true, localRevision = 3L),
+        )
+        dao.putState(SyncStateEntity(serverRevision = 2))
+        api.pages += page(
+            Fixtures.dto(firstName = "ServerNew", party = "INC", revision = 9, updatedAt = T3),
+            hasMore = false,
+            serverRevision = 9,
+        )
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 9, emptyList()) }
+        engine().run()
+        val kept = dao.get(VOTER_1)!!
+        assertEquals("ParkedEdit", kept.firstName)
+        assertEquals("BJP", kept.party)
+        assertTrue(kept.parked)
+        assertEquals(9L, kept.revision)
     }
 
     @Test

@@ -282,6 +282,49 @@ class MigrationTest {
         db.close()
     }
 
+    @Test
+    fun `migration 10 to 11 adds parked column`() {
+        val db = openVersion(10) { database ->
+            database.execSQL(
+                """
+                CREATE TABLE `voters` (
+                    `voter_id` TEXT NOT NULL, `booth` TEXT, `booth_s_no` TEXT, `ward` TEXT,
+                    `ward_s_no` TEXT, `first_name` TEXT NOT NULL, `last_name` TEXT,
+                    `relative_name` TEXT, `house_no` TEXT, `age` INTEGER, `street` TEXT,
+                    `mobile` TEXT, `caste` TEXT, `village` TEXT, `panchayath` TEXT,
+                    `mandal` TEXT, `current_city` TEXT, `is_local` INTEGER NOT NULL DEFAULT 0,
+                    `party` TEXT, `constituency` TEXT, `created_at` TEXT NOT NULL,
+                    `updated_at` TEXT NOT NULL, `revision` INTEGER NOT NULL,
+                    `deleted_at` TEXT, `source_id` TEXT, `dirty` INTEGER NOT NULL,
+                    `local_revision` INTEGER NOT NULL DEFAULT 0,
+                    `pending_change_request_id` INTEGER,
+                    `pending_approval_status` TEXT,
+                    `pending_server_json` TEXT,
+                    `pending_submitted_revision` INTEGER,
+                    `pending_absent_count` INTEGER NOT NULL DEFAULT 0,
+                    `server_error_count` INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(`voter_id`)
+                )
+                """.trimIndent(),
+            )
+            database.execSQL(
+                """
+                INSERT INTO `voters` (
+                    voter_id, first_name, created_at, updated_at, revision, dirty
+                ) VALUES ('ZZZ0000001', 'A', 't', 't', 1, 0)
+                """.trimIndent(),
+            )
+        }
+        Migrations.migrateV10ToV11(db)
+        val columns = columnsOf(db, "voters")
+        assertTrue("parked" in columns)
+        db.query("SELECT parked FROM voters WHERE voter_id = 'ZZZ0000001'").use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals(0, c.getInt(0))
+        }
+        db.close()
+    }
+
     private fun openVersion(version: Int, onCreate: (SupportSQLiteDatabase) -> Unit): SupportSQLiteDatabase {
         val helper = FrameworkSQLiteOpenHelperFactory().create(
             SupportSQLiteOpenHelper.Configuration.builder(ApplicationProvider.getApplicationContext())

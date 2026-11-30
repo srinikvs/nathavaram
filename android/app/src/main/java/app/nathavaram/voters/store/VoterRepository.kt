@@ -99,6 +99,9 @@ class VoterRepository(
                 sourceId = current?.sourceId,
                 dirty = true,
                 localRevision = (current?.localRevision ?: 0L) + 1L,
+                // Explicit save clears park so the draft can push again (#75 H2).
+                parked = false,
+                serverErrorCount = 0,
                 // Keep an in-flight Pending Approval marker so a second offline edit is not lost
                 // when sync returns pending_exists for the one-pending-per-voter rule.
                 // pendingSubmittedRevision stays: approve/reject CAS against it, not the new localRevision.

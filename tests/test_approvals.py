@@ -1566,10 +1566,14 @@ def test_request_to_public_redacts_by_default_for_non_managers(ctx):
         assert none_view["redacted"] is True
         assert none_view["payload"] == {}
         assert none_view["review_note"] is None
+        # Redacted responses still expose voter_id + usernames for navigation (#75 LOW).
+        assert none_view["voter_id"] == voter["voter_id"]
+        assert none_view["submitted_by_username"]
         # Regular user redacts.
         user_view = approval_svc.request_to_public(db, row, viewer=submitter)
         assert user_view["redacted"] is True
         assert user_view["payload"] == {}
+        assert user_view["voter_id"] == voter["voter_id"]
         # Manager still sees payload (not redacted).
         mgr_view = approval_svc.request_to_public(db, row, viewer=mgr)
         assert mgr_view.get("redacted") is not True

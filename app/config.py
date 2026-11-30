@@ -65,6 +65,12 @@ class Settings(BaseSettings):
         default=180,
         validation_alias="NATHAVARAM_REQUEST_RETENTION_DAYS",
     )
+    # Optional dedicated HMAC key for retention voter_id hashing.
+    # Env: NATHAVARAM_RETENTION_HASH_KEY. When unset, derived from SECRET_KEY (#75 M7).
+    retention_hash_key: str | None = Field(
+        default=None,
+        validation_alias="NATHAVARAM_RETENTION_HASH_KEY",
+    )
 
 
 def normalize_database_url(url: str) -> str:

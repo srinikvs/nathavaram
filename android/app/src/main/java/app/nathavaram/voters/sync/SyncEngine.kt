@@ -156,6 +156,7 @@ class SyncEngine(
                             remote.status,
                             remote.reviewNote,
                             now(),
+                            remote.reviewCode,
                         ).copy(expectedLocalRevision = cap.expectedLocalRevision)
                         val decision = SyncCas.apply(live, proposal)
                         if (decision.store.isNotEmpty()) dao.upsertAll(decision.store)
@@ -175,8 +176,10 @@ class SyncEngine(
             dao.upsert(live.copy(pendingAbsentCount = next))
             return
         }
+        // Keep dirty so submitted values are not silently clean (#75 M4); Review note too.
         dao.upsert(
             live.copy(
+                dirty = true,
                 pendingChangeRequestId = null,
                 pendingApprovalStatus = null,
                 pendingServerJson = null,
@@ -262,7 +265,8 @@ class SyncEngine(
      */
     private suspend fun applyPulledCas(capturedRevision: Long?, dto: VoterDto) {
         val live = dao.get(dto.voterId)
-        val pull = SyncMerge.applyPulled(live, dto)
+        val stamp = now()
+        val pull = SyncMerge.applyPulled(live, dto, stamp)
         if (live == null) {
             dao.upsert(pull.entity)
             return
@@ -270,18 +274,18 @@ class SyncEngine(
         if (dto.hardDeletedAt != null) {
             // Hard delete always scrubs PII; surface a Review note if a draft was discarded (#71).
             dao.upsert(pull.entity.copy(localRevision = live.localRevision))
-            SyncMerge.hardDeleteDiscardConflict(live, now())?.let { conflictDao.upsert(it) }
+            SyncMerge.hardDeleteDiscardConflict(live, stamp)?.let { conflictDao.upsert(it) }
             return
         }
         if (pull.keptLocal) {
-            // applyPulled already kept the draft / pending markers; persist its revision bump.
+            // applyPulled already kept the draft / pending / parked markers; persist revision bump.
             dao.upsert(pull.entity)
             return
         }
         // Row created mid-pull has no capture — treat dirty as CAS mismatch (#71).
         val expected = when {
             capturedRevision != null -> capturedRevision
-            live.dirty -> -1L
+            live.dirty || live.parked -> -1L
             else -> live.localRevision
         }
         val decision = SyncCas.apply(
@@ -295,6 +299,10 @@ class SyncEngine(
             ),
         )
         if (decision.store.isNotEmpty()) dao.upsertAll(decision.store)
+        // Older dirty draft overwritten by server — persist names-only Review note (#75 M5).
+        if (decision.kind == RequestDecisionKind.RESTORED) {
+            pull.conflict?.let { conflictDao.upsert(it) }
+        }
     }
 
     private fun noteServerTime(serverTime: String, tally: Tally) {

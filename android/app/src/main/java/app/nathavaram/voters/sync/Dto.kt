@@ -117,6 +117,8 @@ data class ChangeRequestDto(
     val status: String,
     @SerialName("review_note") val reviewNote: String? = null,
     @SerialName("voter_id") val voterId: String? = null,
+    /** Stable code for hard-delete cancel; preferred over matching review_note text. */
+    @SerialName("review_code") val reviewCode: String? = null,
 )
 
 /**

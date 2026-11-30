@@ -159,27 +159,43 @@ class SyncMergeTest {
     }
 
     @Test
-    fun `pending_approval ack on a newer draft never attaches pending markers`() {
+    fun `edit-during-push pending_approval keeps markers and draft survives approve`() {
+        // Push draft rev=1 while operator already saved rev=2 (edit-during-push).
         val pushed = Fixtures.entity(updatedAt = T1, revision = 2, dirty = true, firstName = "FirstEdit")
             .copy(localRevision = 1L)
         val newer = pushed.copy(updatedAt = T3, firstName = "SecondEdit", dirty = true, localRevision = 2L)
         val server = Fixtures.dto(updatedAt = T2, revision = 2, firstName = "ServerOld")
 
-        val decision = SyncMerge.applyPushResult(
+        val ack = SyncMerge.applyPushResult(
             newer,
             pushed,
             result("pending_approval", record = server, revision = 2, changeRequestId = 42L),
             T3,
         )
+        assertEquals(PushKind.PENDING_APPROVAL, ack.kind)
+        val afterAck = ack.store.single()
+        assertTrue(afterAck.dirty)
+        assertEquals("SecondEdit", afterAck.firstName)
+        assertEquals(42L, afterAck.pendingChangeRequestId)
+        assertEquals(1L, afterAck.pendingSubmittedRevision)
+        assertEquals(2L, afterAck.localRevision)
 
-        assertEquals(PushKind.PENDING_APPROVAL, decision.kind)
-        val stored = decision.store.single()
-        assertTrue(stored.dirty)
-        assertEquals("SecondEdit", stored.firstName)
-        assertNull(stored.pendingChangeRequestId)
-        assertNull(stored.pendingApprovalStatus)
-        assertNull(stored.pendingSubmittedRevision)
-        assertEquals(2L, stored.localRevision)
+        // Later pending_exists for the same id must NOT clean the newer draft (lostAck tightened).
+        val exists = SyncMerge.applyPushResult(
+            afterAck,
+            afterAck,
+            result("pending_exists", message = "already pending", changeRequestId = 42L),
+            T3,
+        )
+        assertTrue(exists.store.single().dirty)
+        assertEquals(1L, exists.store.single().pendingSubmittedRevision)
+
+        // Approve CAS against submitted rev=1 keeps the newer dirty draft.
+        val approved = SyncMerge.afterRequestDecided(afterAck, "approved", null, T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, approved.kind)
+        assertTrue(approved.store.single().dirty)
+        assertEquals("SecondEdit", approved.store.single().firstName)
+        assertNull(approved.store.single().pendingChangeRequestId)
     }
 
     @Test
@@ -240,13 +256,44 @@ class SyncMergeTest {
             assertNull(d.conflict)
             local = d.store.single()
             assertTrue(local.dirty)
+            assertFalse(local.parked)
         }
         val parked = SyncMerge.applyPushResult(local, local, result("server_error", message = "db"), T3)
         assertEquals(PushKind.SERVER_ERROR, parked.kind)
         assertFalse(parked.store.single().dirty)
+        assertTrue(parked.store.single().parked)
         assertEquals(0, parked.store.single().serverErrorCount)
         assertEquals(SyncMerge.SERVER_ERROR_PARKED_NOTE, parked.conflict!!.message)
         assertNull(parked.conflict!!.serverJson)
+    }
+
+    @Test
+    fun `parked draft survives pull of a newer server revision`() {
+        val local = Fixtures.entity(dirty = false, firstName = "ParkedEdit", party = "BJP", revision = 2)
+            .copy(parked = true, localRevision = 3L)
+        val pulled = Fixtures.dto(updatedAt = T3, revision = 9, firstName = "ServerNew", party = "INC")
+        val decision = SyncMerge.applyPulled(local, pulled, T3)
+        assertTrue(decision.keptLocal)
+        assertEquals("ParkedEdit", decision.entity.firstName)
+        assertEquals("BJP", decision.entity.party)
+        assertTrue(decision.entity.parked)
+        assertEquals(9L, decision.entity.revision)
+    }
+
+    @Test
+    fun `pull of newer revision over older dirty draft adds names-only Review note`() {
+        val local = Fixtures.entity(updatedAt = T1, dirty = true, firstName = "OldDraft", party = "BJP", revision = 2)
+            .copy(localRevision = 2L)
+        val pulled = Fixtures.dto(updatedAt = T3, revision = 9, firstName = "ServerNew", party = "INC")
+        val decision = SyncMerge.applyPulled(local, pulled, T3)
+        assertFalse(decision.keptLocal)
+        assertEquals("ServerNew", decision.entity.firstName)
+        assertNotNull(decision.conflict)
+        assertEquals(SyncMerge.PULL_DISCARDED_DIRTY_NOTE, decision.conflict!!.message)
+        val meta = SyncMerge.decodePendingMeta(decision.conflict!!.localJson)
+        assertNotNull(meta)
+        assertTrue(meta!!.localValues.isEmpty())
+        assertTrue(meta.changedFields.isNotEmpty())
     }
 
     @Test
@@ -527,8 +574,12 @@ class SyncMergeTest {
 
     @Test
     fun `pending_exists with change_request_id links a lost-ack same draft`() {
-        // Fresh row, no prior pending markers — true lost ack of our own submit.
-        val pushed = Fixtures.entity(dirty = true, firstName = "Mine").copy(localRevision = 2L)
+        // Recorded submitted revision must equal pushed.localRevision (#75 C1).
+        val pushed = Fixtures.entity(dirty = true, firstName = "Mine").copy(
+            localRevision = 2L,
+            pendingSubmittedRevision = 2L,
+            pendingChangeRequestId = null,
+        )
         val decision = SyncMerge.applyPushResult(
             pushed,
             pushed,
@@ -540,6 +591,21 @@ class SyncMergeTest {
         assertEquals(55L, stored.pendingChangeRequestId)
         assertEquals(2L, stored.pendingSubmittedRevision)
         assertNull(decision.conflict)
+    }
+
+    @Test
+    fun `pending_exists without recorded submitted revision is not lost-ack`() {
+        val pushed = Fixtures.entity(dirty = true, firstName = "Mine").copy(localRevision = 2L)
+        val decision = SyncMerge.applyPushResult(
+            pushed,
+            pushed,
+            result("pending_exists", message = "already pending", changeRequestId = 55L),
+            T3,
+        )
+        val stored = decision.store.single()
+        assertTrue(stored.dirty)
+        assertNull(stored.pendingChangeRequestId)
+        assertNotNull(decision.conflict)
     }
 
     @Test
@@ -576,6 +642,7 @@ class SyncMergeTest {
         assertEquals(PushKind.CONFLICT_DRAFT_KEPT, decision.kind)
         assertTrue(decision.store.single().dirty)
         assertEquals("SecondEdit", decision.store.single().firstName)
+        assertEquals(6L, decision.store.single().revision)
         assertEquals("conflict_draft_kept", decision.conflict!!.kind)
     }
 

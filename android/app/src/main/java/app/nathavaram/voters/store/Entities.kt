@@ -76,6 +76,11 @@ data class VoterEntity(
      * [app.nathavaram.voters.sync.SyncMerge.SERVER_ERROR_LIMIT] the draft is parked under Review.
      */
     @ColumnInfo(name = "server_error_count", defaultValue = "0") val serverErrorCount: Int = 0,
+    /**
+     * True after [serverErrorCount] hits the park limit. Parked rows keep local values across
+     * pulls (even when [dirty] is false) until the operator saves or discards the Review note.
+     */
+    @ColumnInfo(name = "parked", defaultValue = "0") val parked: Boolean = false,
 )
 
 /** Lightweight projection for compare-and-set captures before a pull. */

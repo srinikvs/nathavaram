@@ -155,7 +155,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun save(editingVoterId: String?, form: VoterForm): SaveResult = repository.save(editingVoterId, form)
 
     fun dismissConflict(id: String) {
-        viewModelScope.launch { container.database.conflictDao().delete(id) }
+        viewModelScope.launch {
+            val db = container.database
+            db.conflictDao().delete(id)
+            // Discard park: allow later pulls to refresh from server (#75 H2).
+            val row = db.voterDao().get(id) ?: return@launch
+            if (row.parked) {
+                db.voterDao().upsert(row.copy(parked = false))
+            }
+        }
     }
 
     private companion object {
