@@ -60,6 +60,9 @@ def create_app() -> FastAPI:
         stop_event = asyncio.Event()
         scheduler_task = asyncio.create_task(scheduler_loop(app, stop_event))
         retention_stop = asyncio.Event()
+        # Cooperative stop for in-flight to_thread scrub batches (lifespan finally sets this).
+        retention_scrub_stop = asyncio.Event()
+        app.state.retention_scrub_stop = retention_scrub_stop
 
         async def retention_loop():
             """Startup + periodic scrub of decided change-request PII (off the event loop)."""
@@ -70,7 +73,11 @@ def create_app() -> FastAPI:
                     return
                 session = database.SessionLocal()
                 try:
-                    scrub_expired_decided_requests(session, settings.request_retention_days)
+                    scrub_expired_decided_requests(
+                        session,
+                        settings.request_retention_days,
+                        should_stop=retention_scrub_stop.is_set,
+                    )
                 finally:
                     session.close()
 
@@ -105,6 +112,7 @@ def create_app() -> FastAPI:
         try:
             yield
         finally:
+            retention_scrub_stop.set()
             retention_stop.set()
             try:
                 await asyncio.wait_for(retention_task, timeout=2)

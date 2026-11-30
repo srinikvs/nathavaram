@@ -73,6 +73,21 @@ class SyncCasMatrixTest(
             .copy(expectedLocalRevision = expected)
         val decision = SyncCas.apply(live, proposal)
         val newer = editTiming != EditTiming.NONE
+        // Hard-delete always tombstones (PII scrub); dirty drafts become a Review note (#71).
+        if (action == Action.HARD_DELETE) {
+            assertEquals(caseName, RequestDecisionKind.HARD_DELETED, decision.kind)
+            assertNotNull(caseName, decision.store.single().deletedAt)
+            assertEquals(caseName, "", decision.store.single().firstName)
+            assertFalse(caseName, decision.store.single().dirty)
+            if (newer || SyncMerge.hasUnsyncedDraft(live)) {
+                assertEquals(
+                    caseName,
+                    SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE,
+                    decision.conflict!!.message,
+                )
+            }
+            return
+        }
         if (newer) {
             assertEquals(caseName, RequestDecisionKind.DRAFT_KEPT, decision.kind)
             assertTrue(caseName, decision.store.single().dirty)
@@ -81,11 +96,6 @@ class SyncCasMatrixTest(
             return
         }
         when (action) {
-            Action.HARD_DELETE -> {
-                assertEquals(caseName, RequestDecisionKind.HARD_DELETED, decision.kind)
-                assertNotNull(caseName, decision.store.single().deletedAt)
-                assertEquals(caseName, "", decision.store.single().firstName)
-            }
             Action.APPROVE -> {
                 // Keep submitted local fields; never write pendingServerJson as committed (#70).
                 assertEquals(caseName, RequestDecisionKind.APPROVED, decision.kind)

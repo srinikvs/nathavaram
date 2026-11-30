@@ -46,7 +46,7 @@ def list_change_requests(
     """
     mine_only = mine or not can_approve_voter_changes(user)
     try:
-        rows, total = approval_svc.list_requests(
+        rows, total, page = approval_svc.list_requests(
             db,
             user,
             status=status,

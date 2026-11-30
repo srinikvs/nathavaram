@@ -108,10 +108,19 @@ class SyncEngine(
             )
         }
         val byId = linkedMapOf<Long, ChangeRequestDto>()
+        // Only count absences for ids from chunks whose response is clearly complete
+        // (total equals items returned — no truncated page).
+        val absenceEligible = mutableSetOf<Long>()
         try {
             for (chunk in ids.chunked(100)) {
                 val page = api.myChangeRequests(ids = chunk)
+                val complete = page.total == page.items.size
                 for (item in page.items) byId[item.id] = item
+                if (complete) {
+                    for (id in chunk) {
+                        if (id !in byId) absenceEligible.add(id)
+                    }
+                }
             }
         } catch (e: Exception) {
             if (e is kotlin.coroutines.cancellation.CancellationException) throw e
@@ -123,7 +132,9 @@ class SyncEngine(
                 val requestId = cap.requestId ?: continue
                 val remote = byId[requestId]
                 if (remote == null) {
-                    settleAbsentRequest(cap.voterId, requestId)
+                    if (requestId in absenceEligible) {
+                        settleAbsentRequest(cap.voterId, requestId)
+                    }
                     continue
                 }
                 when (remote.status) {
@@ -261,8 +272,9 @@ class SyncEngine(
             return
         }
         if (dto.hardDeletedAt != null) {
-            // Hard delete always scrubs PII; markers cleared on the tombstone.
+            // Hard delete always scrubs PII; surface a Review note if a draft was discarded (#71).
             dao.upsert(pull.entity.copy(localRevision = live.localRevision))
+            SyncMerge.hardDeleteDiscardConflict(live, now())?.let { conflictDao.upsert(it) }
             return
         }
         if (pull.keptLocal) {
@@ -270,7 +282,12 @@ class SyncEngine(
             dao.upsert(pull.entity)
             return
         }
-        val expected = capturedRevision ?: live.localRevision
+        // Row created mid-pull has no capture — treat dirty as CAS mismatch (#71).
+        val expected = when {
+            capturedRevision != null -> capturedRevision
+            live.dirty -> -1L
+            else -> live.localRevision
+        }
         val decision = SyncCas.apply(
             live,
             SyncCas.Proposal(

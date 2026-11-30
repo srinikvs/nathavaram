@@ -364,6 +364,26 @@ class SyncMergeTest {
         assertNull(stored.mobile)
         assertNull(stored.pendingChangeRequestId)
         assertNull(stored.pendingServerJson)
+        // Pending draft discarded into Review (PII-minimized).
+        assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, decision.conflict!!.message)
+        assertFalse(decision.conflict!!.localJson!!.contains("9000000099"))
+    }
+
+    @Test
+    fun `hard-delete discard conflict omits mobile from localJson`() {
+        val local = Fixtures.entity(firstName = "Draft", mobile = "9000000099", dirty = true)
+        val note = SyncMerge.hardDeleteDiscardConflict(local, T3)!!
+        assertEquals(SyncMerge.KIND_HARD_DELETED, note.kind)
+        assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, note.message)
+        assertTrue(note.localJson!!.contains("Draft"))
+        assertFalse(note.localJson!!.contains("9000000099"))
+        assertNull(SyncMerge.hardDeleteDiscardConflict(local.copy(dirty = false), T3))
+        assertNotNull(
+            SyncMerge.hardDeleteDiscardConflict(
+                local.copy(dirty = false, pendingChangeRequestId = 1L),
+                T3,
+            ),
+        )
     }
 
     @Test

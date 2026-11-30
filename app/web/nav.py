@@ -67,7 +67,7 @@ NAV_SECTIONS: tuple[NavSection, ...] = (
     NavSection(
         "Admin",
         (
-            # Approvals stays under Admin (Veera); sub-heading groups review vs tools.
+            # Approvals stays under Admin; sub-heading groups review vs tools.
             _heading("Review", MANAGER),
             NavItem("Approvals", "/approvals", MANAGER, badge_key="pending_approvals"),
             _heading("Tools", ADMIN),

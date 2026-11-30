@@ -177,11 +177,10 @@ def _list_page(
         )
     try:
         # list_requests clamps an out-of-range page against total in one round-trip.
-        rows, total = approval_svc.list_requests(
+        rows, total, page = approval_svc.list_requests(
             db, user, status=status or None, mine_only=mine_only, page=page, page_size=PAGE_SIZE
         )
         page_count = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE) if total else 1
-        page = min(page, page_count)
     except ServiceError as exc:
         return render(
             request,
@@ -384,7 +383,14 @@ async def approve_submit(
     try:
         approval_svc.approve_request(db, request_id, user, source_for(user))
     except ServiceError as exc:
-        row = approval_svc.get_request(db, request_id)
+        if exc.status_code == 404:
+            return render(request, "404.html", {"user": user}, status_code=404)
+        try:
+            row = approval_svc.get_request(db, request_id)
+        except ServiceError as missing:
+            if missing.status_code == 404:
+                return render(request, "404.html", {"user": user}, status_code=404)
+            raise
         conflicts = []
         if exc.field == "stale":
             voter = (
@@ -419,7 +425,14 @@ async def reject_submit(
         # Same length/required rules as the JSON API (normalize_review_note).
         approval_svc.reject_request(db, request_id, user, reason)
     except ServiceError as exc:
-        row = approval_svc.get_request(db, request_id)
+        if exc.status_code == 404:
+            return render(request, "404.html", {"user": user}, status_code=404)
+        try:
+            row = approval_svc.get_request(db, request_id)
+        except ServiceError as missing:
+            if missing.status_code == 404:
+                return render(request, "404.html", {"user": user}, status_code=404)
+            raise
         ctx = _detail_context(db, row, user, error=exc.message)
         ctx["user"] = user
         ctx["can_review"] = row.status == approval_svc.STATUS_PENDING

@@ -33,6 +33,25 @@ object SyncCas {
     )
 
     fun apply(current: VoterEntity, proposal: Proposal): RequestDecision {
+        // Hard-delete always scrubs PII from the voters row (#71). A dirty/pending draft is
+        // preserved only as a Review ConflictEntity, never left in Room as an active edit.
+        if (proposal.kindMatched == RequestDecisionKind.HARD_DELETED) {
+            val hadDraft = SyncMerge.hasUnsyncedDraft(current) ||
+                current.localRevision != proposal.expectedLocalRevision
+            val conflict = when {
+                SyncMerge.hasUnsyncedDraft(current) ->
+                    SyncMerge.hardDeleteDiscardConflict(current, proposal.conflictMatched?.detectedAt
+                        ?: proposal.conflictMismatched?.detectedAt
+                        ?: current.updatedAt)
+                hadDraft -> proposal.conflictMismatched
+                else -> proposal.conflictMatched
+            }
+            return RequestDecision(
+                RequestDecisionKind.HARD_DELETED,
+                store = listOf(proposal.matched.copy(localRevision = current.localRevision)),
+                conflict = conflict,
+            )
+        }
         val approveOverDirty =
             proposal.kindMatched == RequestDecisionKind.APPROVED && current.dirty
         val matched = !approveOverDirty && current.localRevision == proposal.expectedLocalRevision

@@ -61,7 +61,9 @@ private fun headline(kind: String): String = when (kind) {
     ResultStatus.PENDING_EXISTS -> "A request is already pending — your draft was kept"
     ResultStatus.SERVER_ERROR -> "Temporary server error — will retry"
     "conflict_draft_kept" -> "Changed on the server — your newer draft was kept"
+    "hard_deleted" -> "Voter was permanently deleted by a manager"
     "rejected" -> "Rejected — edit and save to resubmit"
     "cancelled" -> "Cancelled — edit and save to resubmit"
+    "pending_status_unknown" -> "Pending request status unknown"
     else -> "Sync note"
 }

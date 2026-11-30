@@ -1111,6 +1111,48 @@ def test_cancel_nonexistent_request_is_404(ctx):
     assert "diff-table" not in web.text
 
 
+def test_web_approve_and_reject_unknown_id_are_404(ctx):
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    _web_login(ctx, MANAGER, MANAGER_PW)
+    token = csrf_from_page(ctx.client.get("/approvals").text)
+    approve = ctx.client.post(
+        "/approvals/999999/approve",
+        data={"csrf_token": token},
+        follow_redirects=False,
+    )
+    assert approve.status_code == 404
+    assert "diff-table" not in approve.text
+    token = csrf_from_page(ctx.client.get("/approvals").text)
+    reject = ctx.client.post(
+        "/approvals/999999/reject",
+        data={"csrf_token": token, "review_note": "No such request"},
+        follow_redirects=False,
+    )
+    assert reject.status_code == 404
+    assert "diff-table" not in reject.text
+
+
+def test_ids_filter_hides_other_users_requests_from_regular_user(ctx):
+    user_a = make_user(ctx, USER, USER_PW, role="user")
+    user_b = make_user(ctx, OTHER, OTHER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000171")
+    pending_b = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user_b, json={"party": "BJP"}
+    ).json()
+    rid = pending_b["id"]
+    # User A must not see user B's request by id.
+    as_a = ctx.client.get(f"/api/change-requests?mine=true&ids={rid}", headers=user_a)
+    assert as_a.status_code == 200, as_a.text
+    assert as_a.json()["items"] == []
+    assert as_a.json()["total"] == 0
+    # Manager can fetch it.
+    as_mgr = ctx.client.get(f"/api/change-requests?ids={rid}", headers=manager)
+    assert as_mgr.status_code == 200, as_mgr.text
+    assert len(as_mgr.json()["items"]) == 1
+    assert as_mgr.json()["items"][0]["id"] == rid
+
+
 def test_sync_unexpected_exception_isolates_one_item(ctx):
     from datetime import datetime, timedelta, timezone
     from unittest.mock import patch
@@ -1249,11 +1291,12 @@ def test_list_requests_clamps_out_of_range_page(ctx):
     db = database.SessionLocal()
     try:
         submitter = db.query(User).filter(User.username == USER).one()
-        rows, total = approval_svc.list_requests(
+        rows, total, page = approval_svc.list_requests(
             db, submitter, mine_only=True, page=999, page_size=2
         )
         assert total == 3
-        assert len(rows) == 1  # clamped to last page
+        assert page == 2  # clamped
+        assert len(rows) == 1  # last page
     finally:
         db.close()
 

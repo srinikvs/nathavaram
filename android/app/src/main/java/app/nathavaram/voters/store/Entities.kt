@@ -56,10 +56,12 @@ data class VoterEntity(
     @ColumnInfo(name = "pending_change_request_id") val pendingChangeRequestId: Long? = null,
     @ColumnInfo(name = "pending_approval_status") val pendingApprovalStatus: String? = null,
     /**
-     * Restore snapshot while a request is pending (refreshed on each pull via
+     * Full plaintext personal-field snapshot of the current server row while a request is
+     * pending (refreshed on each pull via
      * [app.nathavaram.voters.sync.SyncMerge.encodeRestoreSnapshot]). Used after Reject /
-     * Cancel. Room is excluded from Android backup (`allowBackup=false`); SQLCipher (or
-     * equivalent) is still a known follow-up before loading real voter PII at rest.
+     * Cancel. Room is excluded from Android backup (`allowBackup=false`) but is otherwise
+     * unencrypted; SQLCipher (or equivalent) is a prerequisite before pending snapshots
+     * ship with real voter PII.
      */
     @ColumnInfo(name = "pending_server_json") val pendingServerJson: String? = null,
     /**

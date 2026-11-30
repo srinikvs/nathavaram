@@ -724,7 +724,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun `absent pending id clears after consecutive successful misses`() = runBlocking {
+    fun `absent pending id clears after consecutive complete misses`() = runBlocking {
         val dao = db.voterDao()
         dao.upsert(
             Fixtures.entity(VOTER_1, "PendingMe", dirty = false, revision = 2)
@@ -735,10 +735,13 @@ class SyncEngineTest {
                     pendingAbsentCount = 0,
                 ),
         )
-        api.myRequests = ChangeRequestPageDto(items = emptyList())
+        // total == items.size → complete response (0 == 0).
+        api.myRequests = ChangeRequestPageDto(items = emptyList(), total = 0)
         api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
         engine().run()
         assertEquals(1, dao.get(VOTER_1)!!.pendingAbsentCount)
+        engine().run()
+        assertEquals(2, dao.get(VOTER_1)!!.pendingAbsentCount)
         assertEquals(404L, dao.get(VOTER_1)!!.pendingChangeRequestId)
 
         engine().run()
@@ -746,6 +749,127 @@ class SyncEngineTest {
         assertNull(cleared.pendingChangeRequestId)
         assertEquals(0, cleared.pendingAbsentCount)
         assertEquals(SyncMerge.PENDING_STATUS_UNKNOWN_NOTE, db.conflictDao().get(VOTER_1)!!.message)
+    }
+
+    @Test
+    fun `incomplete settle page does not increment absent count`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "PendingMe", dirty = false, revision = 2)
+                .copy(
+                    pendingChangeRequestId = 405L,
+                    pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                    pendingSubmittedRevision = 1L,
+                ),
+        )
+        // total > items.size → truncated / incomplete; do not treat 405 as absent.
+        api.onMyRequests = {
+            ChangeRequestPageDto(
+                items = listOf(ChangeRequestDto(999L, "pending")),
+                total = 2,
+            )
+        }
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        engine().run()
+        assertEquals(0, dao.get(VOTER_1)!!.pendingAbsentCount)
+        assertEquals(405L, dao.get(VOTER_1)!!.pendingChangeRequestId)
+    }
+
+    @Test
+    fun `hard-delete pull discards dirty draft into Review conflict`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "UnsyncedEdit", dirty = true, updatedAt = T3, revision = 2, mobile = "9000000099")
+                .copy(localRevision = 5L),
+        )
+        // Keep the row dirty through push so the pull path sees the unsynced draft.
+        api.onPush = {
+            PushResponse(
+                FakeSyncApi.SERVER_TIME,
+                2,
+                listOf(PushResult(VOTER_1, ResultStatus.SERVER_ERROR, message = "retry")),
+            )
+        }
+        api.pages += page(
+            Fixtures.dto(firstName = "Leaked", mobile = "9000000009", revision = 20, updatedAt = T3)
+                .copy(deletedAt = T3, hardDeletedAt = T3),
+            hasMore = false,
+            serverRevision = 20,
+        )
+        engine().run()
+        val stored = dao.get(VOTER_1)!!
+        assertNotNull(stored.deletedAt)
+        assertEquals("", stored.firstName)
+        assertNull(stored.mobile)
+        assertFalse(stored.dirty)
+        val note = db.conflictDao().get(VOTER_1)!!
+        assertEquals(SyncMerge.KIND_HARD_DELETED, note.kind)
+        assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, note.message)
+        assertTrue(note.localJson!!.contains("UnsyncedEdit"))
+        assertFalse(note.localJson!!.contains("9000000099"))
+    }
+
+    @Test
+    fun `hard-delete push conflict tombstones dirty draft into Review`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "UnsyncedEdit", dirty = true, updatedAt = T3, revision = 2, mobile = "9000000099")
+                .copy(localRevision = 4L),
+        )
+        api.onPush = {
+            PushResponse(
+                FakeSyncApi.SERVER_TIME,
+                20,
+                listOf(
+                    PushResult(
+                        voterId = VOTER_1,
+                        status = ResultStatus.CONFLICT,
+                        message = "gone",
+                        serverRevision = 20,
+                        serverRecord = Fixtures.dto(firstName = "Leaked", mobile = "9000000009", revision = 20)
+                            .copy(deletedAt = T3, hardDeletedAt = T3),
+                    ),
+                ),
+            )
+        }
+        engine().run()
+        val stored = dao.get(VOTER_1)!!
+        assertNotNull(stored.deletedAt)
+        assertEquals("", stored.firstName)
+        assertNull(stored.mobile)
+        val note = db.conflictDao().get(VOTER_1)!!
+        assertEquals(SyncMerge.KIND_HARD_DELETED, note.kind)
+        assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, note.message)
+        assertFalse(note.localJson!!.contains("9000000099"))
+    }
+
+    @Test
+    fun `create during pull keeps dirty draft when capture is missing`() = runBlocking {
+        val dao = db.voterDao()
+        val midPullApi = object : SyncApi {
+            override suspend fun push(request: PushRequest) =
+                PushResponse(FakeSyncApi.SERVER_TIME, 5, emptyList())
+
+            override suspend fun pull(since: Long, limit: Int): PullResponse {
+                // Mid-pull create: row appears after the before-map was built.
+                dao.upsert(
+                    Fixtures.entity(VOTER_3, "MidPullCreate", dirty = true, updatedAt = T3, revision = 0)
+                        .copy(localRevision = 2L),
+                )
+                return page(
+                    Fixtures.dto(VOTER_3, firstName = "ServerWins", revision = 15, updatedAt = T2),
+                    hasMore = false,
+                    serverRevision = 15,
+                )
+            }
+
+            override suspend fun myChangeRequests(page: Int, pageSize: Int, ids: List<Long>?) =
+                ChangeRequestPageDto()
+        }
+        SyncEngine(db, midPullApi, "android-test", now = { T3 }, nowInstant = { deviceNow }).run()
+        val kept = dao.get(VOTER_3)!!
+        assertEquals("MidPullCreate", kept.firstName)
+        assertTrue(kept.dirty)
     }
 
     @Test

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -190,10 +190,17 @@ def scrub_change_requests_for_voters(db: Session, voter_ids: list[str]) -> int:
 RETENTION_SCRUB_BATCH = 200
 
 
-def scrub_expired_decided_requests(db: Session, retention_days: int) -> int:
+def scrub_expired_decided_requests(
+    db: Session,
+    retention_days: int,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
     """Scrub payload/snapshot PII on decided requests older than retention_days. Keeps audit metadata.
 
     Processes in id-keyset batches so a large table does not load everything at once.
+    ``should_stop`` (optional) is checked between batches so lifespan shutdown can interrupt
+    a long scrub before the DB engine is disposed.
     """
     if retention_days < 1:
         return 0
@@ -202,6 +209,8 @@ def scrub_expired_decided_requests(db: Session, retention_days: int) -> int:
     count = 0
     after_id = 0
     while True:
+        if should_stop is not None and should_stop():
+            break
         rows = list(
             db.scalars(
                 select(VoterChangeRequest)
@@ -776,7 +785,7 @@ def list_requests(
             .limit(page_size)
         ).all()
     )
-    return rows, total
+    return rows, total, page
 
 
 def pending_count(db: Session) -> int:

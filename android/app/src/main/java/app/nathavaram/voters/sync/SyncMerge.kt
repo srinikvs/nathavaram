@@ -56,8 +56,17 @@ object SyncMerge {
     const val PENDING_STATUS_UNKNOWN_NOTE =
         "Pending request status unknown — check My requests on the web, then sync again."
 
-    /** Consecutive successful settle responses without this request id before clearing. */
-    const val PENDING_ABSENT_LIMIT = 2
+    /**
+     * Shown when a hard-delete tombstones a row that still had a dirty or pending local draft.
+     * The draft is preserved only in the ConflictEntity (PII-minimized), not in the voters row.
+     */
+    const val HARD_DELETE_DISCARDED_EDIT_NOTE =
+        "Voter permanently deleted; your unsynced edit was discarded"
+
+    const val KIND_HARD_DELETED = "hard_deleted"
+
+    /** Consecutive complete settle responses without this request id before clearing. */
+    const val PENDING_ABSENT_LIMIT = 3
 
     private val DIGIT_RUN = Regex("""\d{4,}""")
 
@@ -125,8 +134,8 @@ object SyncMerge {
 
     /**
      * Pull merge. Hard-deleted server rows always become local tombstones (strip PII even while
-     * pending). Otherwise pending rows keep the local edit and refresh [pendingServerJson]; dirty
-     * newer locals stay.
+     * dirty/pending — callers must surface [hardDeleteDiscardConflict] under Review). Otherwise
+     * pending rows keep the local edit and refresh [pendingServerJson]; dirty newer locals stay.
      */
     fun applyPulled(local: VoterEntity?, dto: VoterDto): PullDecision {
         if (dto.hardDeletedAt != null) {
@@ -445,7 +454,12 @@ object SyncMerge {
             runCatching { SyncJson.json.decodeFromString(VoterDto.serializer(), it) }.getOrNull()
         }
 
-    /** Snapshot fields needed to restore after reject/cancel — not a full plaintext duplicate. */
+    /**
+     * Full personal-field snapshot of the current server row while a request is pending
+     * (restore after Reject/Cancel). This is a plaintext duplicate of the server record —
+     * Room is unencrypted at rest (`allowBackup=false` only); SQLCipher (or equivalent) is a
+     * prerequisite before pending snapshots ship with real voter PII.
+     */
     internal fun encodeRestoreSnapshot(dto: VoterDto): String =
         SyncJson.json.encodeToString(
             VoterDto.serializer(),
@@ -485,6 +499,44 @@ object SyncMerge {
         return if (cleaned.length <= maxLen) cleaned else cleaned.take(maxLen)
     }
 
+    /**
+     * True when the local row still has an unsynced draft or a pending request that a hard-delete
+     * would otherwise drop silently.
+     */
+    fun hasUnsyncedDraft(local: VoterEntity): Boolean =
+        local.dirty || local.pendingChangeRequestId != null
+
+    /**
+     * PII-minimized draft for Review after a hard-delete: keep identity fields useful to the
+     * operator, drop mobile/address/caste and other sensitive columns.
+     */
+    fun minimizedDraftJson(local: VoterEntity): String =
+        SyncJson.json.encodeToString(
+            VoterDto.serializer(),
+            VoterDto(
+                voterId = local.voterId,
+                firstName = local.firstName,
+                lastName = local.lastName,
+                party = local.party,
+                createdAt = local.createdAt,
+                updatedAt = local.updatedAt,
+                revision = local.revision,
+            ),
+        )
+
+    /** Conflict note when a hard-delete discards a dirty or pending local draft. */
+    fun hardDeleteDiscardConflict(local: VoterEntity, now: String): ConflictEntity? {
+        if (!hasUnsyncedDraft(local)) return null
+        return ConflictEntity(
+            voterId = local.voterId,
+            kind = KIND_HARD_DELETED,
+            message = HARD_DELETE_DISCARDED_EDIT_NOTE,
+            detectedAt = now,
+            localJson = minimizedDraftJson(local),
+            serverJson = null,
+        )
+    }
+
     private fun rejectMessage(status: String, reviewNote: String?): String {
         val reason = reviewNote?.let { sanitizeReviewNote(it) }.orEmpty()
         return when (status) {
@@ -502,6 +554,22 @@ object SyncMerge {
         result: PushResult,
         now: String,
     ): PushDecision {
+        val record = result.serverRecord
+        // Hard-delete on the server: always scrub PII locally; never keep a dirty draft in voters.
+        if (record?.hardDeletedAt != null) {
+            val draft = local ?: pushed
+            val marker = tombstone(record, draft.localRevision)
+            val discard = hardDeleteDiscardConflict(draft.copy(dirty = true), now)
+                ?: ConflictEntity(
+                    voterId = draft.voterId,
+                    kind = KIND_HARD_DELETED,
+                    message = HARD_DELETE_DISCARDED_EDIT_NOTE,
+                    detectedAt = now,
+                    localJson = minimizedDraftJson(draft),
+                    serverJson = null,
+                )
+            return PushDecision(kind, store = listOf(marker), conflict = discard)
+        }
         if (local != null && local.localRevision != pushed.localRevision) {
             return PushDecision(
                 PushKind.CONFLICT_DRAFT_KEPT,
@@ -516,7 +584,6 @@ object SyncMerge {
                 ),
             )
         }
-        val record = result.serverRecord
         val note = conflictNote(pushed.voterId, status, result, local ?: pushed, record, now)
         return if (record == null) {
             PushDecision(kind, conflict = note)
