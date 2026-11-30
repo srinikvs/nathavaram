@@ -26,6 +26,12 @@ object ResultStatus {
      * and show Pending approval until the request is approved or rejected.
      */
     const val PENDING_APPROVAL = "pending_approval"
+
+    /** Another request is already pending for this voter; keep the local draft dirty. */
+    const val PENDING_EXISTS = "pending_exists"
+
+    /** Temporary server/DB fault; keep dirty and retry on the next sync. */
+    const val SERVER_ERROR = "server_error"
 }
 
 /** A voter as the server returns it (pull changes and `server_record`). `voter_id` is the key. */
@@ -55,6 +61,7 @@ data class VoterDto(
     @SerialName("updated_at") val updatedAt: String = "",
     val revision: Long = 0,
     @SerialName("deleted_at") val deletedAt: String? = null,
+    @SerialName("hard_deleted_at") val hardDeletedAt: String? = null,
     @SerialName("source_id") val sourceId: String? = null,
 )
 
@@ -108,6 +115,33 @@ data class PushResult(
 data class ChangeRequestDto(
     val id: Long,
     val status: String,
+    @SerialName("review_note") val reviewNote: String? = null,
+    @SerialName("voter_id") val voterId: String? = null,
+    /** Stable code for hard-delete cancel; preferred over matching review_note text. */
+    @SerialName("review_code") val reviewCode: String? = null,
+)
+
+/**
+ * Minimized on-device pending / conflict projection (#72): voter id, base revision,
+ * changed field names, and values only for fields the operator themselves changed.
+ * Never stores a full server-side row.
+ */
+@Serializable
+data class PendingMeta(
+    @SerialName("voter_id") val voterId: String,
+    @SerialName("base_revision") val baseRevision: Long? = null,
+    @SerialName("local_revision") val localRevision: Long? = null,
+    @SerialName("changed_fields") val changedFields: List<String> = emptyList(),
+    /** Wire field name → operator value for changed fields only. */
+    @SerialName("local_values") val localValues: Map<String, String?> = emptyMap(),
+)
+
+@Serializable
+data class ChangeRequestPageDto(
+    val items: List<ChangeRequestDto> = emptyList(),
+    val total: Int = 0,
+    val page: Int = 1,
+    @SerialName("page_size") val pageSize: Int = 50,
 )
 
 @Serializable

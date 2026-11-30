@@ -636,6 +636,8 @@ class ChangeRequestPublic(BaseModel):
     review_note: str | None = None
     diffs: list[ChangeRequestDiff] = []
     message: str | None = None
+    # True when a non-manager view of a soft-/hard-deleted voter's request omits PII.
+    redacted: bool = False
 
 
 class ChangeRequestPage(BaseModel):

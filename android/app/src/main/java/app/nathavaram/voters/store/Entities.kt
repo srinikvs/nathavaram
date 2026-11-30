@@ -43,11 +43,50 @@ data class VoterEntity(
     /** True while the row has local edits the server has not accepted yet. */
     val dirty: Boolean = false,
     /**
+     * Monotonic local edit sequence. Bumped on every local save. Server-driven writes
+     * compare-and-set against this (or [pendingSubmittedRevision]) so a newer offline edit
+     * is never overwritten by an approve/reject/pull that raced the save.
+     */
+    @ColumnInfo(name = "local_revision", defaultValue = "0") val localRevision: Long = 0,
+    /**
      * When set, a User role push was queued for Manager / Super Admin review.
-     * The local edit is kept; [dirty] is false so we do not re-push until the request settles.
+     * The local edit is kept; [dirty] is false so we do not re-push until the request settles
+     * (unless the operator edits again).
      */
     @ColumnInfo(name = "pending_change_request_id") val pendingChangeRequestId: Long? = null,
     @ColumnInfo(name = "pending_approval_status") val pendingApprovalStatus: String? = null,
+    /**
+     * Minimized pending meta JSON ([app.nathavaram.voters.sync.PendingMeta]): voter id,
+     * revisions, changed field names, and operator values for those fields only — never a
+     * full server row. After Reject/Cancel, authoritative server values come from pull.
+     */
+    @ColumnInfo(name = "pending_server_json") val pendingServerJson: String? = null,
+    /**
+     * [localRevision] of the draft that was actually submitted for [pendingChangeRequestId].
+     * Approve/reject CAS against this so a newer local edit (higher [localRevision]) is kept.
+     */
+    @ColumnInfo(name = "pending_submitted_revision") val pendingSubmittedRevision: Long? = null,
+    /**
+     * Consecutive successful settle responses that omitted [pendingChangeRequestId].
+     * After [app.nathavaram.voters.sync.SyncMerge.PENDING_ABSENT_LIMIT], markers clear with a note.
+     */
+    @ColumnInfo(name = "pending_absent_count", defaultValue = "0") val pendingAbsentCount: Int = 0,
+    /**
+     * Consecutive `server_error` push results for this row. After
+     * [app.nathavaram.voters.sync.SyncMerge.SERVER_ERROR_LIMIT] the draft is parked under Review.
+     */
+    @ColumnInfo(name = "server_error_count", defaultValue = "0") val serverErrorCount: Int = 0,
+    /**
+     * True after [serverErrorCount] hits the park limit. Parked rows keep local values across
+     * pulls (even when [dirty] is false) until the operator saves or discards the Review note.
+     */
+    @ColumnInfo(name = "parked", defaultValue = "0") val parked: Boolean = false,
+)
+
+/** Lightweight projection for compare-and-set captures before a pull. */
+data class LocalRevisionRow(
+    @ColumnInfo(name = "voter_id") val voterId: String,
+    @ColumnInfo(name = "local_revision") val localRevision: Long,
 )
 
 /** A push the server did not apply, kept until the operator has looked at it. One per voter. */
@@ -57,8 +96,10 @@ data class ConflictEntity(
     val kind: String,
     val message: String?,
     @ColumnInfo(name = "detected_at") val detectedAt: String,
+    /** Minimized [app.nathavaram.voters.sync.PendingMeta] JSON — never a full voter row. */
     @ColumnInfo(name = "local_json") val localJson: String?,
-    @ColumnInfo(name = "server_json") val serverJson: String?,
+    /** Always null (#72 data minimization); kept for Room schema stability. */
+    @ColumnInfo(name = "server_json") val serverJson: String? = null,
 )
 
 /** The single sync cursor row (`id = 1`). */

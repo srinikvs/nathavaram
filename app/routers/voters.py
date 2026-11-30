@@ -112,7 +112,7 @@ def post_voter(
     try:
         if needs_voter_approval(user):
             row = approval_svc.submit_create(db, body, user)
-            data = approval_svc.request_to_public(db, row)
+            data = approval_svc.request_to_public(db, row, viewer=user)
             data["status"] = approval_svc.SUBMIT_STATUS
             data["message"] = approval_svc.SUBMITTED_MESSAGE
             return JSONResponse(
@@ -295,7 +295,7 @@ def patch_voter(
             row = approval_svc.submit_update(
                 db, voter_id, changes, user, all_fields=can_edit_all_fields(user)
             )
-            data = approval_svc.request_to_public(db, row)
+            data = approval_svc.request_to_public(db, row, viewer=user)
             data["status"] = approval_svc.SUBMIT_STATUS
             data["message"] = approval_svc.SUBMITTED_MESSAGE
             return JSONResponse(
@@ -322,7 +322,7 @@ def delete_voter(
     try:
         if needs_voter_approval(user):
             row = approval_svc.submit_delete(db, voter_id, user)
-            data = approval_svc.request_to_public(db, row)
+            data = approval_svc.request_to_public(db, row, viewer=user)
             data["status"] = approval_svc.SUBMIT_STATUS
             data["message"] = approval_svc.SUBMITTED_MESSAGE
             return JSONResponse(

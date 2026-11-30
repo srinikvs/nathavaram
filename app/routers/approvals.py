@@ -16,8 +16,10 @@ from app.services import approvals as approval_svc
 router = APIRouter(prefix="/api/change-requests", tags=["change-requests"])
 
 
-def _public(db: Session, row, *, message: str | None = None) -> ChangeRequestPublic:
-    data = approval_svc.request_to_public(db, row)
+def _public(
+    db: Session, row, user: User, *, message: str | None = None
+) -> ChangeRequestPublic:
+    data = approval_svc.request_to_public(db, row, viewer=user)
     if message:
         data["message"] = message
     return ChangeRequestPublic.model_validate(data)
@@ -27,21 +29,40 @@ def _public(db: Session, row, *, message: str | None = None) -> ChangeRequestPub
 def list_change_requests(
     status: str | None = Query(default=None),
     mine: bool = Query(default=False),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=approval_svc.MAX_LIST_PAGE),
     page_size: int = Query(default=50, ge=1, le=100),
+    ids: list[int] | None = Query(
+        default=None,
+        max_length=100,
+        description="Optional change-request ids to fetch (Android pending refresh). Max 100.",
+    ),
     db: Session = Depends(get_db),
     user: User = Depends(require_user),
 ) -> ChangeRequestPage:
-    """Managers/admins see all (filterable). Users always see only their own."""
+    """Managers/admins see all (filterable). Users always see only their own.
+
+    Pass ``ids`` to fetch status for specific request ids the client already holds
+    (avoids paging past the newest 100).
+    """
     mine_only = mine or not can_approve_voter_changes(user)
     try:
-        rows, total = approval_svc.list_requests(
-            db, user, status=status, mine_only=mine_only, page=page, page_size=page_size
+        rows, total, page = approval_svc.list_requests(
+            db,
+            user,
+            status=status,
+            mine_only=mine_only,
+            page=page,
+            page_size=page_size,
+            ids=ids,
         )
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    items = [
+        ChangeRequestPublic.model_validate(item)
+        for item in approval_svc.requests_to_public(db, rows, viewer=user)
+    ]
     return ChangeRequestPage(
-        items=[_public(db, row) for row in rows],
+        items=items,
         total=total,
         page=page,
         page_size=page_size,
@@ -67,7 +88,7 @@ def get_change_request(
         approval_svc.ensure_can_view(row, user)
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-    return _public(db, row)
+    return _public(db, row, user)
 
 
 @router.post("/{request_id}/cancel", response_model=ChangeRequestPublic)
@@ -80,7 +101,7 @@ def cancel_change_request(
         row = approval_svc.cancel_request(db, request_id, user)
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-    return _public(db, row, message="Request cancelled")
+    return _public(db, row, user, message="Request cancelled")
 
 
 @router.post("/{request_id}/approve", response_model=ChangeRequestPublic)
@@ -105,7 +126,7 @@ def approve_change_request(
             )
             detail = approval_svc.conflict_payload(pending, voter)
         raise HTTPException(status_code=exc.status_code, detail=detail) from exc
-    return _public(db, row, message="Approved")
+    return _public(db, row, user, message="Approved")
 
 
 @router.post("/{request_id}/reject", response_model=ChangeRequestPublic)
@@ -119,4 +140,4 @@ def reject_change_request(
         row = approval_svc.reject_request(db, request_id, user, body.review_note)
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-    return _public(db, row, message="Rejected")
+    return _public(db, row, user, message="Rejected")

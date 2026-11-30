@@ -1,0 +1,215 @@
+"""Change-request retention scrubbing and voter_id hashing.
+
+Pure extraction from approvals.py (#75 M6) — behaviour unchanged.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Callable
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.errors import ServiceError
+from app.models import Voter, VoterChangeRequest
+from app.services.voters import normalize_voter_id
+from app.validation import dump_dt
+
+logger = logging.getLogger("nathavaram.approvals")
+
+STATUS_PENDING = "pending"
+STATUS_APPROVED = "approved"
+STATUS_REJECTED = "rejected"
+STATUS_CANCELLED = "cancelled"
+
+SCRUBBED_MARKER = {"_scrubbed": True, "note": "voter hard-deleted"}
+SCRUBBED_MESSAGE = "This change request was scrubbed after the voter was permanently deleted"
+HARD_DELETE_CANCEL_NOTE = "Cancelled: voter permanently deleted"
+SYSTEM_REVIEWER_ID = "system"
+HASHED_VOTER_ID_PREFIX = "h:"
+RETENTION_SCRUB_BATCH = 200
+REVIEW_CODE_HARD_DELETE_CANCEL = "hard_delete_cancel"
+
+
+def retention_hash_salt(secret_key: str) -> str:
+    """Derive a dedicated retention HMAC key from SECRET_KEY (fallback when unset)."""
+    return hmac.new(
+        secret_key.encode("utf-8"),
+        b"retention-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def retention_hmac_key(*, secret_key: str, retention_hash_key: str | None = None) -> str:
+    """Prefer NATHAVARAM_RETENTION_HASH_KEY; else derive via retention_hash_salt (#75 M7)."""
+    if retention_hash_key and retention_hash_key.strip():
+        return retention_hash_key.strip()
+    return retention_hash_salt(secret_key)
+
+
+def hash_voter_id_for_retention(voter_id: str, salt: str) -> str:
+    """Salted HMAC of voter_id for retention scrub — keyed audit digest.
+
+    Not encryption: the EPIC cannot be recovered from the digest alone, but a short
+    EPIC space may be enumerable if the retention key leaks. Prefer a dedicated
+    RETENTION_HASH_KEY so rotation does not require rotating SECRET_KEY.
+    """
+    digest = hmac.new(
+        salt.encode("utf-8"),
+        normalize_voter_id(voter_id).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return f"{HASHED_VOTER_ID_PREFIX}{digest}"
+
+
+def _now() -> str:
+    return dump_dt(datetime.now(timezone.utc))
+
+
+def _encode(data: dict | None) -> str:
+    return json.dumps(data if data is not None else {}, ensure_ascii=False, sort_keys=True)
+
+
+def _decode(raw: str) -> dict:
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ServiceError("Corrupt change request payload", 500) from exc
+    if not isinstance(value, dict):
+        raise ServiceError("Corrupt change request payload", 500)
+    return value
+
+
+def is_scrubbed_payload(payload: dict) -> bool:
+    return bool(payload.get("_scrubbed"))
+
+
+def scrub_change_requests_for_voters(
+    db: Session, voter_ids: list[str], *, hash_salt: str | None = None
+) -> int:
+    """Strip PII from payload/snapshot/review_note. Cancels any still-pending requests.
+
+    When ``hash_salt`` is set, replaces raw ``voter_id`` with a salted HMAC token.
+    """
+    ids = [normalize_voter_id(v) for v in voter_ids if v]
+    if not ids:
+        return 0
+    rows = list(
+        db.scalars(select(VoterChangeRequest).where(VoterChangeRequest.voter_id.in_(ids))).all()
+    )
+    scrubbed = _encode(SCRUBBED_MARKER)
+    now = _now()
+    for row in rows:
+        row.payload_json = scrubbed
+        row.snapshot_json = scrubbed
+        if hash_salt and row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX):
+            row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+        if row.status == STATUS_PENDING:
+            row.status = STATUS_CANCELLED
+            row.reviewed_at = now
+            row.reviewed_by = SYSTEM_REVIEWER_ID
+            row.review_note = HARD_DELETE_CANCEL_NOTE
+        else:
+            row.review_note = None
+    return len(rows)
+
+
+def _voter_is_deleted_for_retention_hash(db: Session, voter_id: str) -> bool:
+    """True when the voter row is soft- or hard-deleted (safe to hash the EPIC)."""
+    key = normalize_voter_id(voter_id)
+    if not key or key.startswith(HASHED_VOTER_ID_PREFIX):
+        return False
+    voter = db.get(Voter, key)
+    return voter is not None and voter.deleted_at is not None
+
+
+def scrub_expired_decided_requests(
+    db: Session,
+    retention_days: int,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+    hash_salt: str | None = None,
+) -> int:
+    """Scrub payload/snapshot PII on decided requests older than retention_days.
+
+    Keeps audit metadata. When ``hash_salt`` is set, replaces raw ``voter_id`` with a
+    salted HMAC (see ``hash_voter_id_for_retention``). Processes in id-keyset batches.
+    ``should_stop`` (optional) is checked between batches so lifespan shutdown can interrupt
+    a long scrub before the DB engine is disposed.
+    """
+    if retention_days < 1:
+        return 0
+    if hash_salt is None:
+        from app.config import load_settings
+
+        settings = load_settings()
+        hash_salt = retention_hmac_key(
+            secret_key=settings.secret_key,
+            retention_hash_key=getattr(settings, "retention_hash_key", None),
+        )
+    cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(days=retention_days))
+    scrubbed = _encode(SCRUBBED_MARKER)
+    count = 0
+    after_id = 0
+    while True:
+        if should_stop is not None and should_stop():
+            break
+        rows = list(
+            db.scalars(
+                select(VoterChangeRequest)
+                .where(
+                    VoterChangeRequest.id > after_id,
+                    VoterChangeRequest.status.in_(
+                        (STATUS_APPROVED, STATUS_REJECTED, STATUS_CANCELLED)
+                    ),
+                    func.coalesce(
+                        VoterChangeRequest.reviewed_at, VoterChangeRequest.submitted_at
+                    )
+                    < cutoff,
+                    # Skip rows already retention-/hard-delete scrubbed.
+                    VoterChangeRequest.payload_json != scrubbed,
+                )
+                .order_by(VoterChangeRequest.id.asc())
+                .limit(RETENTION_SCRUB_BATCH)
+            ).all()
+        )
+        if not rows:
+            break
+        batch = 0
+        for row in rows:
+            after_id = row.id
+            try:
+                payload = _decode(row.payload_json)
+            except ServiceError:
+                payload = {}
+            if is_scrubbed_payload(payload):
+                continue
+            row.payload_json = scrubbed
+            row.snapshot_json = scrubbed
+            # Free-text review notes can hold names/mobiles; clear with the payloads.
+            row.review_note = None
+            # Hash voter_id only when the voter is soft-/hard-deleted (#74 M3).
+            if (
+                row.voter_id
+                and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
+                and _voter_is_deleted_for_retention_hash(db, row.voter_id)
+            ):
+                row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+            batch += 1
+        if batch:
+            db.commit()
+            count += batch
+        if len(rows) < RETENTION_SCRUB_BATCH:
+            break
+    if count:
+        logger.info(
+            "Scrubbed PII from %s decided change requests older than %s days",
+            count,
+            retention_days,
+        )
+    return count

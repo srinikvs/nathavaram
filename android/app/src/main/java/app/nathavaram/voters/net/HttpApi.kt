@@ -1,6 +1,6 @@
 package app.nathavaram.voters.net
 
-import app.nathavaram.voters.sync.ChangeRequestDto
+import app.nathavaram.voters.sync.ChangeRequestPageDto
 import app.nathavaram.voters.sync.LoginRequest
 import app.nathavaram.voters.sync.LoginResponse
 import app.nathavaram.voters.sync.PullResponse
@@ -72,10 +72,20 @@ class HttpApi(
         }
     }
 
-    override suspend fun changeRequest(id: Long): ChangeRequestDto {
-        val http = authed(Request.Builder().url(url("api/change-requests/$id")).get())
-        return execute(http, sentBearer = true) {
-            SyncJson.json.decodeFromString(ChangeRequestDto.serializer(), it)
+    override suspend fun myChangeRequests(
+        page: Int,
+        pageSize: Int,
+        ids: List<Long>?,
+    ): ChangeRequestPageDto {
+        val builder = url("api/change-requests").newBuilder()
+            .addQueryParameter("mine", "true")
+            .addQueryParameter("page", page.toString())
+            .addQueryParameter("page_size", pageSize.toString())
+        if (ids != null) {
+            for (id in ids) builder.addQueryParameter("ids", id.toString())
+        }
+        return execute(authed(Request.Builder().url(builder.build()).get()), sentBearer = true) {
+            SyncJson.json.decodeFromString(ChangeRequestPageDto.serializer(), it)
         }
     }
 

@@ -7,6 +7,7 @@ import uuid
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -62,6 +63,10 @@ class Voter(Base):
     Soft delete sets deleted_at and keeps every field (restorable). Hard delete strips the
     personal fields, sets hard_deleted_at and keeps the row so sync can propagate the wipe.
     The same voter_id can be added again: that revives the row in place.
+
+    ``revision`` advances on every mutation sync must deliver — including reject/cancel of a
+    pending change, which bumps revision with **no** field change and leaves ``updated_at``
+    unchanged. ``updated_at`` is the last field-level write time (last-write-wins on sync).
     """
 
     __tablename__ = "voters"
@@ -345,7 +350,8 @@ class VoterChangeRequest(Base):
     """A proposed voter create/update/delete waiting for manager or admin review.
 
     Regular users never write the voters table directly: their edits land here first.
-    Requests are kept forever (approve/reject/cancel only change status).
+    Status moves to approved / rejected / cancelled; rows are kept for audit. Payload PII
+    is scrubbed after hard-delete or after the retention window on decided requests.
     """
 
     __tablename__ = "voter_change_requests"
@@ -355,6 +361,14 @@ class VoterChangeRequest(Base):
         ),
         CheckConstraint(
             f"status IN ({_CHANGE_STATUS_SQL})", name="ck_voter_change_requests_status"
+        ),
+        # Mirrors migration 0014: at most one pending request per voter_id.
+        Index(
+            "uq_voter_change_requests_pending_voter",
+            "voter_id",
+            unique=True,
+            sqlite_where=text("status = 'pending' AND voter_id IS NOT NULL"),
+            postgresql_where=text("status = 'pending' AND voter_id IS NOT NULL"),
         ),
     )
 

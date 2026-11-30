@@ -245,3 +245,28 @@ def test_future_clock_and_delete_of_unknown_voter_id(ctx):
     ignored = _push(ctx, [{"voter_id": "ZZZ9999999", "updated_at": _now(), "deleted": True}])
     assert ignored["results"][0]["status"] == "applied"
     assert "ignored" in (ignored["results"][0]["message"] or "")
+
+
+def test_integrity_error_followup_fault_stays_isolated(ctx, monkeypatch):
+    """Lookups inside IntegrityError handling must not escape item isolation (#72)."""
+    from app.services import sync as sync_service
+
+    real_apply_one = sync_service._apply_one
+
+    def boom_then_ok(db, change, device_id, privileged):
+        if change.voter_id == "ZZZ1000180":
+            raise IntegrityError("INSERT INTO voters", {}, Exception("UNIQUE constraint failed"))
+        return real_apply_one(db, change, device_id, privileged)
+
+    monkeypatch.setattr(sync_service, "_apply_one", boom_then_ok)
+    monkeypatch.setattr(
+        sync_service.approval_svc,
+        "find_pending_for_voter",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("lookup blew up")),
+    )
+
+    body = _push(ctx, [_new_change("ZZZ1000180"), _new_change("ZZZ1000181")])
+    assert [item["status"] for item in body["results"]] == ["server_error", "applied"]
+    assert body["results"][0]["voter_id"] == "ZZZ1000180"
+    assert ctx.client.get("/api/voters/ZZZ1000181", headers=ctx.auth).status_code == 200
+    assert ctx.client.get("/api/voters/ZZZ1000180", headers=ctx.auth).status_code == 404

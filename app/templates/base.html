@@ -32,7 +32,9 @@
       <div class="sidebar-section">
         <p class="sidebar-title">{{ section.title }}</p>
         {% for item in section.items %}
-        {% if item.is_logout %}
+        {% if item.is_heading %}
+        <p class="sidebar-subtitle">{{ item.label }}</p>
+        {% elif item.is_logout %}
         <form method="post" action="/logout">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <button type="submit" class="sidebar-link linkish">{{ item.label }}</button>

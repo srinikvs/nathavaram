@@ -33,6 +33,43 @@ from app.web.templates import render
 
 logger = logging.getLogger("nathavaram")
 
+# Interval between retention scrubs after the startup pass. Tests patch this down.
+RETENTION_INTERVAL_SECONDS = 24 * 3600
+
+
+async def run_retention_loop(
+    stop_event: asyncio.Event,
+    scrub_fn,
+    interval: float,
+) -> None:
+    """Startup scrub, then periodic scrub until ``stop_event`` is set.
+
+    Lifespan and tests share this function so the scheduler behaviour is covered for real.
+    ``scrub_fn`` is a sync callable run via ``asyncio.to_thread`` (no args).
+    ``interval`` is the seconds between scrubs (injectable for tests).
+    """
+    try:
+        await asyncio.to_thread(scrub_fn)
+    except Exception as exc:
+        logger.error(
+            "Change-request retention scrub failed operation=retention_scrub "
+            "exc_type=%s",
+            type(exc).__name__,
+        )
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            break
+        except asyncio.TimeoutError:
+            try:
+                await asyncio.to_thread(scrub_fn)
+            except Exception as exc:
+                logger.error(
+                    "Change-request retention scrub failed operation=retention_scrub "
+                    "exc_type=%s",
+                    type(exc).__name__,
+                )
+
 
 def create_app() -> FastAPI:
     settings = load_settings()
@@ -56,11 +93,57 @@ def create_app() -> FastAPI:
             db.close()
         stop_event = asyncio.Event()
         scheduler_task = asyncio.create_task(scheduler_loop(app, stop_event))
+        retention_stop = asyncio.Event()
+        # Cooperative stop for in-flight to_thread scrub batches (lifespan finally sets this).
+        retention_scrub_stop = asyncio.Event()
+        app.state.retention_scrub_stop = retention_scrub_stop
+
+        def _run_scrub() -> None:
+            from app.services.approvals import scrub_expired_decided_requests
+
+            if database.SessionLocal is None:
+                return
+            session = database.SessionLocal()
+            try:
+                scrub_expired_decided_requests(
+                    session,
+                    settings.request_retention_days,
+                    should_stop=retention_scrub_stop.is_set,
+                )
+            finally:
+                session.close()
+
+        retention_task = asyncio.create_task(
+            run_retention_loop(retention_stop, _run_scrub, RETENTION_INTERVAL_SECONDS)
+        )
         app.state.campaign_scheduler_stop = stop_event
         app.state.campaign_scheduler_task = scheduler_task
         try:
             yield
         finally:
+            retention_scrub_stop.set()
+            retention_stop.set()
+            try:
+                await asyncio.wait_for(retention_task, timeout=2)
+            except asyncio.TimeoutError:
+                retention_task.cancel()
+                try:
+                    await retention_task
+                except asyncio.CancelledError:
+                    pass
+            except asyncio.CancelledError:
+                retention_task.cancel()
+                try:
+                    await retention_task
+                except asyncio.CancelledError:
+                    pass
+                raise
+            except Exception:
+                retention_task.cancel()
+                try:
+                    await retention_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             stop_event.set()
             try:
                 await asyncio.wait_for(scheduler_task, timeout=5)
@@ -70,6 +153,13 @@ def create_app() -> FastAPI:
                     await scheduler_task
                 except asyncio.CancelledError:
                     pass
+            except asyncio.CancelledError:
+                scheduler_task.cancel()
+                try:
+                    await scheduler_task
+                except asyncio.CancelledError:
+                    pass
+                raise
             except Exception:
                 scheduler_task.cancel()
                 try:

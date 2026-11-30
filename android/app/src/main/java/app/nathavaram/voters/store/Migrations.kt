@@ -120,8 +120,178 @@ object Migrations {
      */
     val MIGRATION_4_5: Migration = object : Migration(4, 5) {
         override fun migrate(db: SupportSQLiteDatabase) {
-            db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_change_request_id` INTEGER")
-            db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_approval_status` TEXT")
+            migrateV4ToV5(db)
+        }
+    }
+
+    internal fun migrateV4ToV5(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_change_request_id` INTEGER")
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_approval_status` TEXT")
+    }
+
+    /** Adds [pending_server_json] so Reject/Cancel can restore the server row without re-pushing. */
+    val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_server_json` TEXT")
+        }
+    }
+
+    /**
+     * v6 -> v7. Local edit sequence for compare-and-set against server-driven writes
+     * (approve / reject / pull / hard-delete) so a newer offline draft is never overwritten.
+     */
+    val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            migrateV6ToV7(db)
+        }
+    }
+
+    internal fun migrateV6ToV7(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `local_revision` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_submitted_revision` INTEGER")
+    }
+
+    /**
+     * v7 -> v8. Count consecutive settle responses that omit a pending request id
+     * so stuck Pending markers clear after [app.nathavaram.voters.sync.SyncMerge.PENDING_ABSENT_LIMIT].
+     */
+    val MIGRATION_7_8: Migration = object : Migration(7, 8) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            migrateV7ToV8(db)
+        }
+    }
+
+    internal fun migrateV7ToV8(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_absent_count` INTEGER NOT NULL DEFAULT 0")
+    }
+
+    /**
+     * v8 -> v9. Data minimization (#72): scrub full pending/conflict JSON snapshots,
+     * add server_error_count for bounded retries.
+     */
+    val MIGRATION_8_9: Migration = object : Migration(8, 9) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            migrateV8ToV9(db)
+        }
+    }
+
+    internal fun migrateV8ToV9(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `server_error_count` INTEGER NOT NULL DEFAULT 0")
+        // Drop any full-row snapshots that predate minimized PendingMeta.
+        db.execSQL("UPDATE `voters` SET `pending_server_json` = NULL")
+        // Per-row names-only rewrite + privacy notice — never blanket-NULL Review notes (#74).
+        scrubConflictsToNamesOnly(db)
+    }
+
+    /**
+     * v9 -> v10. Rewrite conflict local_json to names-only PendingMeta (same idea as
+     * SyncMerge.encodeNamesOnlyMeta), null server_json, and attach a one-time Review notice (#74).
+     */
+    val MIGRATION_9_10: Migration = object : Migration(9, 10) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            migrateV9ToV10(db)
+        }
+    }
+
+    internal fun migrateV9ToV10(db: SupportSQLiteDatabase) {
+        scrubConflictsToNamesOnly(db)
+    }
+
+    /**
+     * v10 -> v11. Add [parked] so server_error park survives newer pulls (#75 H2).
+     */
+    val MIGRATION_10_11: Migration = object : Migration(10, 11) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            migrateV10ToV11(db)
+        }
+    }
+
+    internal fun migrateV10ToV11(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `parked` INTEGER NOT NULL DEFAULT 0")
+    }
+
+    /**
+     * Shown on Review after an upgrade scrubs conflict field values. Keep in sync with
+     * `R.string.conflict_privacy_upgrade`.
+     */
+    const val PRIVACY_UPGRADE_NOTE =
+        "Details were removed for privacy on upgrade; re-enter if needed."
+
+    /**
+     * Build names-only PendingMeta JSON from legacy full-row or valued PendingMeta local_json.
+     * Uses [org.json.JSONObject] end-to-end (#75 LOW).
+     */
+    internal fun namesOnlyConflictJson(voterId: String, localJson: String?): String {
+        val fields = linkedSetOf<String>()
+        var baseRev: Long? = null
+        var localRev: Long? = null
+        if (!localJson.isNullOrBlank()) {
+            try {
+                val obj = org.json.JSONObject(localJson)
+                if (obj.has("changed_fields") || obj.has("local_values") || obj.has("voter_id")) {
+                    val arr = obj.optJSONArray("changed_fields")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            arr.optString(i).takeIf { it.isNotEmpty() }?.let { fields += it }
+                        }
+                    }
+                    val vals = obj.optJSONObject("local_values")
+                    if (vals != null) {
+                        val keys = vals.keys()
+                        while (keys.hasNext()) fields += keys.next()
+                    }
+                    if (obj.has("base_revision") && !obj.isNull("base_revision")) {
+                        baseRev = obj.optLong("base_revision")
+                    }
+                    if (obj.has("local_revision") && !obj.isNull("local_revision")) {
+                        localRev = obj.optLong("local_revision")
+                    }
+                }
+                // Legacy VoterDto / flat object: collect known non-empty field keys.
+                if (fields.isEmpty()) {
+                    for (key in app.nathavaram.voters.sync.VoterFields.WIRE_NAMES) {
+                        if (!obj.has(key) || obj.isNull(key)) continue
+                        val raw = obj.opt(key) ?: continue
+                        if (raw.toString().isNotEmpty()) fields += key
+                    }
+                }
+            } catch (_: Exception) {
+                // Corrupt JSON → empty changed_fields; still write a valid names-only shell.
+            }
+        }
+        val out = org.json.JSONObject()
+        out.put("voter_id", voterId)
+        if (baseRev != null) out.put("base_revision", baseRev)
+        if (localRev != null) out.put("local_revision", localRev)
+        out.put("changed_fields", org.json.JSONArray(fields.toList()))
+        out.put("local_values", org.json.JSONObject())
+        return out.toString()
+    }
+
+    internal fun scrubConflictsToNamesOnly(db: SupportSQLiteDatabase) {
+        db.query("SELECT voter_id, message, local_json FROM conflicts").use { c ->
+            val vidIdx = c.getColumnIndexOrThrow("voter_id")
+            val msgIdx = c.getColumnIndexOrThrow("message")
+            val localIdx = c.getColumnIndexOrThrow("local_json")
+            val updates = mutableListOf<Triple<String, String, String>>()
+            while (c.moveToNext()) {
+                val voterId = c.getString(vidIdx)
+                val oldLocal = if (c.isNull(localIdx)) null else c.getString(localIdx)
+                val oldMsg = if (c.isNull(msgIdx)) null else c.getString(msgIdx)
+                val newLocal = namesOnlyConflictJson(voterId, oldLocal)
+                val newMsg = when {
+                    oldMsg.isNullOrBlank() -> PRIVACY_UPGRADE_NOTE
+                    oldMsg.contains(PRIVACY_UPGRADE_NOTE) -> oldMsg
+                    else -> "$oldMsg — $PRIVACY_UPGRADE_NOTE"
+                }
+                updates += Triple(voterId, newLocal, newMsg)
+            }
+            for ((voterId, newLocal, newMsg) in updates) {
+                db.execSQL(
+                    "UPDATE `conflicts` SET `local_json` = ?, `server_json` = NULL, `message` = ? WHERE `voter_id` = ?",
+                    arrayOf(newLocal, newMsg, voterId),
+                )
+            }
         }
     }
 

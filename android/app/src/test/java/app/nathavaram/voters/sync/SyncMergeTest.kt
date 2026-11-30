@@ -69,8 +69,8 @@ class SyncMergeTest {
 
     @Test
     fun `applied keeps a newer local edit dirty and moves its base revision forward`() {
-        val pushed = Fixtures.entity(updatedAt = T1, revision = 3, dirty = true)
-        val editedMeanwhile = pushed.copy(updatedAt = T3, firstName = "Edited")
+        val pushed = Fixtures.entity(updatedAt = T1, revision = 3, dirty = true).copy(localRevision = 1L)
+        val editedMeanwhile = pushed.copy(updatedAt = T3, firstName = "Edited", localRevision = 2L)
         val record = Fixtures.dto(updatedAt = T1, revision = 8)
 
         val decision = SyncMerge.applyPushResult(editedMeanwhile, pushed, result("applied", record), T3)
@@ -98,8 +98,11 @@ class SyncMergeTest {
         val conflict = decision.conflict
         assertNotNull(conflict)
         assertEquals("conflict", conflict!!.kind)
-        assertEquals("LocalEdit", ConflictDiff.decode(conflict.localJson)?.firstName)
-        assertEquals("ServerEdit", ConflictDiff.decode(conflict.serverJson)?.firstName)
+        assertNull(conflict.serverJson)
+        val meta = ConflictDiff.decodeMeta(conflict.localJson)
+        assertNotNull(meta)
+        assertEquals("LocalEdit", meta!!.localValues["first_name"])
+        assertTrue(meta.changedFields.contains("first_name"))
     }
 
     @Test
@@ -127,6 +130,7 @@ class SyncMergeTest {
     @Test
     fun `pending_approval keeps the local edit and records the request id`() {
         val pushed = Fixtures.entity(updatedAt = T3, revision = 2, dirty = true, firstName = "LocalEdit", party = "BJP")
+            .copy(localRevision = 3L)
         val server = Fixtures.dto(updatedAt = T2, revision = 2, firstName = "ServerOld", party = "TDP")
 
         val decision = SyncMerge.applyPushResult(
@@ -144,10 +148,58 @@ class SyncMergeTest {
         assertFalse(stored.dirty)
         assertEquals(42L, stored.pendingChangeRequestId)
         assertEquals(ResultStatus.PENDING_APPROVAL, stored.pendingApprovalStatus)
+        assertEquals(3L, stored.pendingSubmittedRevision)
+        val meta = SyncMerge.decodePendingMeta(stored.pendingServerJson)
+        assertNotNull(meta)
+        assertEquals(VOTER_1, meta!!.voterId)
+        assertEquals(listOf("first_name", "party").sorted(), meta.changedFields.sorted())
+        assertEquals("LocalEdit", meta.localValues["first_name"])
+        assertEquals("BJP", meta.localValues["party"])
+        assertFalse(stored.pendingServerJson!!.contains("ServerOld"))
     }
 
     @Test
-    fun `pull keeps a pending-approval local edit while server revision is unchanged`() {
+    fun `edit-during-push pending_approval keeps markers and draft survives approve`() {
+        // Push draft rev=1 while operator already saved rev=2 (edit-during-push).
+        val pushed = Fixtures.entity(updatedAt = T1, revision = 2, dirty = true, firstName = "FirstEdit")
+            .copy(localRevision = 1L)
+        val newer = pushed.copy(updatedAt = T3, firstName = "SecondEdit", dirty = true, localRevision = 2L)
+        val server = Fixtures.dto(updatedAt = T2, revision = 2, firstName = "ServerOld")
+
+        val ack = SyncMerge.applyPushResult(
+            newer,
+            pushed,
+            result("pending_approval", record = server, revision = 2, changeRequestId = 42L),
+            T3,
+        )
+        assertEquals(PushKind.PENDING_APPROVAL, ack.kind)
+        val afterAck = ack.store.single()
+        assertTrue(afterAck.dirty)
+        assertEquals("SecondEdit", afterAck.firstName)
+        assertEquals(42L, afterAck.pendingChangeRequestId)
+        assertEquals(1L, afterAck.pendingSubmittedRevision)
+        assertEquals(2L, afterAck.localRevision)
+
+        // Later pending_exists for the same id must NOT clean the newer draft (lostAck tightened).
+        val exists = SyncMerge.applyPushResult(
+            afterAck,
+            afterAck,
+            result("pending_exists", message = "already pending", changeRequestId = 42L),
+            T3,
+        )
+        assertTrue(exists.store.single().dirty)
+        assertEquals(1L, exists.store.single().pendingSubmittedRevision)
+
+        // Approve CAS against submitted rev=1 keeps the newer dirty draft.
+        val approved = SyncMerge.afterRequestDecided(afterAck, "approved", null, T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, approved.kind)
+        assertTrue(approved.store.single().dirty)
+        assertEquals("SecondEdit", approved.store.single().firstName)
+        assertNull(approved.store.single().pendingChangeRequestId)
+    }
+
+    @Test
+    fun `pull keeps pending markers even when server revision advances`() {
         val local = Fixtures.entity(
             updatedAt = T3,
             revision = 2,
@@ -155,32 +207,533 @@ class SyncMergeTest {
             firstName = "LocalEdit",
             party = "BJP",
         ).copy(pendingChangeRequestId = 7L, pendingApprovalStatus = ResultStatus.PENDING_APPROVAL)
-        val pulled = Fixtures.dto(updatedAt = T2, revision = 2, firstName = "ServerOld", party = "TDP")
+        val pulled = Fixtures.dto(updatedAt = T2, revision = 9, firstName = "ServerNew", party = "INC")
 
         val decision = SyncMerge.applyPulled(local, pulled)
 
         assertTrue(decision.keptLocal)
         assertEquals("LocalEdit", decision.entity.firstName)
         assertEquals(7L, decision.entity.pendingChangeRequestId)
+        assertEquals(9L, decision.entity.revision)
+        // Pending meta refreshed against pulled server; no full server row stored (#72).
+        val meta = SyncMerge.decodePendingMeta(decision.entity.pendingServerJson)
+        assertNotNull(meta)
+        assertEquals("LocalEdit", meta!!.localValues["first_name"])
+        assertEquals("BJP", meta.localValues["party"])
+        assertFalse(decision.entity.pendingServerJson!!.contains("ServerNew"))
     }
 
     @Test
-    fun `pull after approve clears pending and takes the server row`() {
+    fun `pending_exists keeps the local draft dirty`() {
+        val pushed = Fixtures.entity(updatedAt = T3, revision = 2, dirty = true, firstName = "SecondEdit", party = "INC")
+        val decision = SyncMerge.applyPushResult(
+            pushed,
+            pushed,
+            result("pending_exists", record = Fixtures.dto(firstName = "Server", revision = 2), message = "pending"),
+            T3,
+        )
+        assertEquals(PushKind.PENDING_EXISTS, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("SecondEdit", decision.store.single().firstName)
+    }
+
+    @Test
+    fun `server_error keeps the row dirty for retry`() {
+        val pushed = Fixtures.entity(dirty = true, firstName = "KeepMe")
+        val decision = SyncMerge.applyPushResult(pushed, pushed, result("server_error", message = "db"), T3)
+        assertEquals(PushKind.SERVER_ERROR, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("KeepMe", decision.store.single().firstName)
+        assertEquals(1, decision.store.single().serverErrorCount)
+        assertNull(decision.conflict)
+    }
+
+    @Test
+    fun `server_error parks under Review after limit`() {
+        var local = Fixtures.entity(dirty = true, firstName = "KeepMe").copy(serverErrorCount = 0)
+        repeat(SyncMerge.SERVER_ERROR_LIMIT - 1) {
+            val d = SyncMerge.applyPushResult(local, local, result("server_error", message = "db"), T3)
+            assertNull(d.conflict)
+            local = d.store.single()
+            assertTrue(local.dirty)
+            assertFalse(local.parked)
+        }
+        val parked = SyncMerge.applyPushResult(local, local, result("server_error", message = "db"), T3)
+        assertEquals(PushKind.SERVER_ERROR, parked.kind)
+        assertFalse(parked.store.single().dirty)
+        assertTrue(parked.store.single().parked)
+        assertEquals(0, parked.store.single().serverErrorCount)
+        assertEquals(SyncMerge.SERVER_ERROR_PARKED_NOTE, parked.conflict!!.message)
+        assertNull(parked.conflict!!.serverJson)
+    }
+
+    @Test
+    fun `parked draft survives pull of a newer server revision`() {
+        val local = Fixtures.entity(dirty = false, firstName = "ParkedEdit", party = "BJP", revision = 2)
+            .copy(parked = true, localRevision = 3L)
+        val pulled = Fixtures.dto(updatedAt = T3, revision = 9, firstName = "ServerNew", party = "INC")
+        val decision = SyncMerge.applyPulled(local, pulled, T3)
+        assertTrue(decision.keptLocal)
+        assertEquals("ParkedEdit", decision.entity.firstName)
+        assertEquals("BJP", decision.entity.party)
+        assertTrue(decision.entity.parked)
+        assertEquals(9L, decision.entity.revision)
+    }
+
+    @Test
+    fun `pull of newer revision over older dirty draft adds names-only Review note`() {
+        val local = Fixtures.entity(updatedAt = T1, dirty = true, firstName = "OldDraft", party = "BJP", revision = 2)
+            .copy(localRevision = 2L)
+        val pulled = Fixtures.dto(updatedAt = T3, revision = 9, firstName = "ServerNew", party = "INC")
+        val decision = SyncMerge.applyPulled(local, pulled, T3)
+        assertFalse(decision.keptLocal)
+        assertEquals("ServerNew", decision.entity.firstName)
+        assertNotNull(decision.conflict)
+        assertEquals(SyncMerge.PULL_DISCARDED_DIRTY_NOTE, decision.conflict!!.message)
+        val meta = SyncMerge.decodePendingMeta(decision.conflict!!.localJson)
+        assertNotNull(meta)
+        assertTrue(meta!!.localValues.isEmpty())
+        assertTrue(meta.changedFields.isNotEmpty())
+    }
+
+    @Test
+    fun `after reject clears markers without restoring from local snapshot`() {
+        val meta = SyncMerge.encodePendingMeta(
+            Fixtures.entity(firstName = "LocalEdit", party = "BJP", revision = 2),
+            Fixtures.dto(firstName = "ServerCurrent", party = "TDP", revision = 9),
+        )
+        val local = Fixtures.entity(firstName = "LocalEdit", party = "BJP", revision = 2, dirty = false)
+            .copy(
+                localRevision = 4L,
+                pendingSubmittedRevision = 4L,
+                pendingChangeRequestId = 9L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = meta,
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "rejected", "Wrong party", T3)
+        assertEquals(RequestDecisionKind.RESTORED, decision.kind)
+        assertFalse(decision.store.single().dirty)
+        // Submitted values stay until pull refreshes; never apply a local server snapshot (#72).
+        assertEquals("LocalEdit", decision.store.single().firstName)
+        assertEquals("BJP", decision.store.single().party)
+        assertNull(decision.store.single().pendingChangeRequestId)
+        assertNull(decision.store.single().pendingServerJson)
+        assertEquals(
+            "${SyncMerge.REJECTED_BY_REVIEWER_NOTE} (note:${"Wrong party".length})",
+            decision.conflict?.message,
+        )
+        assertNull(decision.conflict!!.serverJson)
+    }
+
+    @Test
+    fun `after reject of create clears dirty so it is not re-pushed`() {
+        val local = Fixtures.entity(firstName = "LocalEdit", party = "BJP", revision = 0, dirty = false)
+            .copy(
+                localRevision = 2L,
+                pendingSubmittedRevision = 2L,
+                pendingChangeRequestId = 9L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = null,
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "rejected", "Wrong party", T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, decision.kind)
+        assertFalse(decision.store.single().dirty)
+        assertEquals("LocalEdit", decision.store.single().firstName)
+        assertNull(decision.store.single().pendingChangeRequestId)
+        assertEquals(
+            "${SyncMerge.REJECTED_BY_REVIEWER_NOTE} (note:${"Wrong party".length})",
+            decision.conflict?.message,
+        )
+    }
+
+    @Test
+    fun `after approve clears markers without applying stale pendingServerJson`() {
+        // Snapshot predates approval (old server values). Must not become the committed row.
+        val stale = Fixtures.dto(firstName = "StaleOld", party = "TDP", revision = 2)
+        val local = Fixtures.entity(firstName = "SubmittedEdit", party = "BJP", revision = 2, dirty = false)
+            .copy(
+                localRevision = 5L,
+                pendingSubmittedRevision = 5L,
+                pendingChangeRequestId = 9L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = SyncJson.json.encodeToString(VoterDto.serializer(), stale),
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "approved", null, T3)
+        assertEquals(RequestDecisionKind.APPROVED, decision.kind)
+        assertFalse(decision.store.single().dirty)
+        assertEquals("SubmittedEdit", decision.store.single().firstName)
+        assertEquals("BJP", decision.store.single().party)
+        assertEquals(2L, decision.store.single().revision)
+        assertNull(decision.store.single().pendingChangeRequestId)
+        assertNull(decision.store.single().pendingServerJson)
+        assertEquals(0, decision.store.single().pendingAbsentCount)
+    }
+
+    @Test
+    fun `after approve keeps a newer local draft via CAS`() {
+        val server = Fixtures.dto(firstName = "ServerNormalized", party = "TDP", revision = 11)
+        val local = Fixtures.entity(firstName = "SecondEdit", party = "INC", revision = 2, dirty = true)
+            .copy(
+                localRevision = 6L,
+                pendingSubmittedRevision = 5L,
+                pendingChangeRequestId = 9L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = SyncJson.json.encodeToString(VoterDto.serializer(), server),
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "approved", null, T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("SecondEdit", decision.store.single().firstName)
+        assertNull(decision.store.single().pendingChangeRequestId)
+        assertEquals(SyncMerge.APPROVED_NEWER_EDIT_NOTE, decision.conflict!!.message)
+    }
+
+    @Test
+    fun `after approve with dirty flag keeps draft even when revisions match`() {
+        // Belt for #68: dirty alone is enough — do not rely only on localRevision CAS.
+        val server = Fixtures.dto(firstName = "ServerNormalized", revision = 11)
+        val local = Fixtures.entity(firstName = "StillEditing", party = "INC", revision = 2, dirty = true)
+            .copy(
+                localRevision = 5L,
+                pendingSubmittedRevision = 5L,
+                pendingChangeRequestId = 9L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = SyncJson.json.encodeToString(VoterDto.serializer(), server),
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "approved", null, T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("StillEditing", decision.store.single().firstName)
+        assertNull(decision.store.single().pendingChangeRequestId)
+        assertEquals(SyncMerge.APPROVED_NEWER_EDIT_NOTE, decision.conflict!!.message)
+    }
+
+    @Test
+    fun `after reject keeps a newer dirty draft`() {
+        val server = Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 2)
+        val local = Fixtures.entity(firstName = "SecondEdit", party = "INC", revision = 2, dirty = true)
+            .copy(
+                localRevision = 3L,
+                pendingSubmittedRevision = 2L,
+                pendingChangeRequestId = 9L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = SyncJson.json.encodeToString(VoterDto.serializer(), server),
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "rejected", "Nope", T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("SecondEdit", decision.store.single().firstName)
+        assertNull(decision.store.single().pendingChangeRequestId)
+    }
+
+    @Test
+    fun `hard-delete cancel tombstones instead of restoring PII`() {
+        val meta = SyncMerge.encodePendingMeta(
+            Fixtures.entity(firstName = "LocalEdit", mobile = "9000000099", revision = 2),
+            Fixtures.dto(firstName = "Scrubme", mobile = "9000000066", revision = 4),
+        )
+        val local = Fixtures.entity(firstName = "LocalEdit", mobile = "9000000099", revision = 2, dirty = false)
+            .copy(
+                localRevision = 1L,
+                pendingSubmittedRevision = 1L,
+                pendingChangeRequestId = 11L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = meta,
+            )
+        val decision = SyncMerge.afterRequestDecided(
+            local,
+            "cancelled",
+            SyncMerge.HARD_DELETE_CANCEL_NOTE,
+            T3,
+        )
+        assertEquals(RequestDecisionKind.HARD_DELETED, decision.kind)
+        val stored = decision.store.single()
+        assertNotNull(stored.deletedAt)
+        assertEquals("", stored.firstName)
+        assertNull(stored.mobile)
+        assertNull(stored.pendingChangeRequestId)
+        assertNull(stored.pendingServerJson)
+        // Pending draft discarded into Review (minimized PendingMeta; never serverJson).
+        assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, decision.conflict!!.message)
+        assertNull(decision.conflict!!.serverJson)
+        assertFalse(decision.conflict!!.localJson!!.contains("9000000066"))
+        assertFalse(decision.conflict!!.localJson!!.contains("9000000099"))
+        assertFalse(decision.conflict!!.localJson!!.contains("LocalEdit"))
+        val conflictMeta = ConflictDiff.decodeMeta(decision.conflict!!.localJson)!!
+        assertTrue(conflictMeta.changedFields.isNotEmpty())
+        assertTrue(conflictMeta.localValues.isEmpty())
+    }
+
+    @Test
+    fun `hard-delete discard conflict stores field names only never values`() {
         val local = Fixtures.entity(
-            updatedAt = T3,
-            revision = 2,
-            dirty = false,
-            firstName = "LocalEdit",
-            party = "BJP",
-        ).copy(pendingChangeRequestId = 7L, pendingApprovalStatus = ResultStatus.PENDING_APPROVAL)
-        val pulled = Fixtures.dto(updatedAt = T3, revision = 9, firstName = "LocalEdit", party = "BJP")
+            firstName = "Draft",
+            mobile = "9000000099",
+            dirty = true,
+            caste = "Reddy",
+        )
+        val note = SyncMerge.hardDeleteDiscardConflict(local, T3)!!
+        assertEquals(SyncMerge.KIND_HARD_DELETED, note.kind)
+        assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, note.message)
+        assertNull(note.serverJson)
+        val meta = ConflictDiff.decodeMeta(note.localJson)
+        assertNotNull(meta)
+        assertTrue(meta!!.changedFields.contains("first_name"))
+        assertTrue(meta.changedFields.contains("mobile"))
+        assertTrue(meta.localValues.isEmpty())
+        assertFalse(note.localJson!!.contains("9000000099"))
+        assertFalse(note.localJson!!.contains("Draft"))
+        assertFalse(note.localJson!!.contains("Reddy"))
+        assertNull(SyncMerge.hardDeleteDiscardConflict(local.copy(dirty = false), T3))
+        assertNotNull(
+            SyncMerge.hardDeleteDiscardConflict(
+                local.copy(dirty = false, pendingChangeRequestId = 1L),
+                T3,
+            ),
+        )
+    }
+
+    @Test
+    fun `encodePendingMeta without server baseline stores names only`() {
+        val local = Fixtures.entity(firstName = "LocalOnly", mobile = "9000000088", party = "BJP")
+        val raw = SyncMerge.encodePendingMeta(local, server = null)
+        val meta = SyncMerge.decodePendingMeta(raw)!!
+        assertTrue(meta.changedFields.contains("first_name"))
+        assertTrue(meta.changedFields.contains("mobile"))
+        assertTrue(meta.localValues.isEmpty())
+        assertFalse(raw.contains("LocalOnly"))
+        assertFalse(raw.contains("9000000088"))
+    }
+
+    @Test
+    fun `cancelled with similar free-text note does not hard-delete`() {
+        val meta = SyncMerge.encodePendingMeta(
+            Fixtures.entity(firstName = "LocalEdit", revision = 2),
+            Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 2),
+        )
+        val local = Fixtures.entity(firstName = "LocalEdit", revision = 2, dirty = false)
+            .copy(
+                localRevision = 1L,
+                pendingSubmittedRevision = 1L,
+                pendingChangeRequestId = 11L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = meta,
+            )
+        val decision = SyncMerge.afterRequestDecided(
+            local,
+            "cancelled",
+            "Request permanently deleted by operator",
+            T3,
+        )
+        assertEquals(RequestDecisionKind.RESTORED, decision.kind)
+        // No local restore snapshot — submitted values stay until pull (#72).
+        assertEquals("LocalEdit", decision.store.single().firstName)
+        assertNull(decision.store.single().deletedAt)
+        assertEquals(
+            "${SyncMerge.CANCELLED_BY_REVIEWER_NOTE} (note:${"Request permanently deleted by operator".length})",
+            decision.conflict!!.message,
+        )
+    }
+
+    @Test
+    fun `pull hard-delete tombstones even while pending`() {
+        val local = Fixtures.entity(firstName = "LocalEdit", mobile = "9000000099", revision = 2, dirty = false)
+            .copy(
+                pendingChangeRequestId = 7L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = "{}",
+                localRevision = 3L,
+            )
+        val pulled = Fixtures.dto(firstName = "Leaked", mobile = "9000000009", revision = 9)
+            .copy(deletedAt = T3, hardDeletedAt = T3)
 
         val decision = SyncMerge.applyPulled(local, pulled)
 
         assertFalse(decision.keptLocal)
-        assertEquals(9L, decision.entity.revision)
+        assertNotNull(decision.entity.deletedAt)
+        assertEquals("", decision.entity.firstName)
+        assertNull(decision.entity.mobile)
         assertNull(decision.entity.pendingChangeRequestId)
-        assertNull(decision.entity.pendingApprovalStatus)
+        assertEquals(3L, decision.entity.localRevision)
+    }
+
+    @Test
+    fun `pending_exists without server record keeps the draft dirty`() {
+        val pushed = Fixtures.entity(dirty = true, firstName = "CreateMe").copy(localRevision = 1L)
+        val decision = SyncMerge.applyPushResult(
+            pushed,
+            pushed,
+            result("pending_exists", message = "already pending"),
+            T3,
+        )
+        assertEquals(PushKind.PENDING_EXISTS, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("CreateMe", decision.store.single().firstName)
+        assertNotNull(decision.conflict)
+    }
+
+    @Test
+    fun `pending_exists with change_request_id links a lost-ack same draft`() {
+        // Recorded submitted revision must equal pushed.localRevision (#75 C1).
+        val pushed = Fixtures.entity(dirty = true, firstName = "Mine").copy(
+            localRevision = 2L,
+            pendingSubmittedRevision = 2L,
+            pendingChangeRequestId = null,
+        )
+        val decision = SyncMerge.applyPushResult(
+            pushed,
+            pushed,
+            result("pending_exists", message = "already pending", changeRequestId = 55L),
+            T3,
+        )
+        val stored = decision.store.single()
+        assertFalse(stored.dirty)
+        assertEquals(55L, stored.pendingChangeRequestId)
+        assertEquals(2L, stored.pendingSubmittedRevision)
+        assertNull(decision.conflict)
+    }
+
+    @Test
+    fun `pending_exists without recorded submitted revision is not lost-ack`() {
+        val pushed = Fixtures.entity(dirty = true, firstName = "Mine").copy(localRevision = 2L)
+        val decision = SyncMerge.applyPushResult(
+            pushed,
+            pushed,
+            result("pending_exists", message = "already pending", changeRequestId = 55L),
+            T3,
+        )
+        val stored = decision.store.single()
+        assertTrue(stored.dirty)
+        assertNull(stored.pendingChangeRequestId)
+        assertNotNull(decision.conflict)
+    }
+
+    @Test
+    fun `pending_exists without owned change_request_id keeps dirty and does not attach markers`() {
+        val pushed = Fixtures.entity(dirty = true, firstName = "OtherUsersBlock")
+            .copy(localRevision = 1L)
+        val decision = SyncMerge.applyPushResult(
+            pushed,
+            pushed,
+            result("pending_exists", message = "already pending", changeRequestId = null),
+            T3,
+        )
+        val stored = decision.store.single()
+        assertTrue(stored.dirty)
+        assertNull(stored.pendingChangeRequestId)
+        assertNull(stored.pendingSubmittedRevision)
+        assertNotNull(decision.conflict)
+    }
+
+    @Test
+    fun `conflict does not overwrite a newer dirty draft than the pushed version`() {
+        val pushed = Fixtures.entity(updatedAt = T1, revision = 2, dirty = true, firstName = "Pushed")
+            .copy(localRevision = 1L)
+        val newer = pushed.copy(updatedAt = T3, firstName = "SecondEdit", dirty = true, localRevision = 2L)
+        val record = Fixtures.dto(updatedAt = T2, revision = 6, firstName = "ServerEdit")
+
+        val decision = SyncMerge.applyPushResult(
+            newer,
+            pushed,
+            result("conflict", record, message = "race"),
+            T3,
+        )
+
+        assertEquals(PushKind.CONFLICT_DRAFT_KEPT, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("SecondEdit", decision.store.single().firstName)
+        assertEquals(6L, decision.store.single().revision)
+        assertEquals("conflict_draft_kept", decision.conflict!!.kind)
+    }
+
+    @Test
+    fun `pending_exists with newer localRevision than submitted keeps dirty and submittedRevision`() {
+        val pushed = Fixtures.entity(firstName = "DraftB", dirty = true, revision = 2)
+            .copy(localRevision = 3L)
+        val local = pushed.copy(
+            pendingChangeRequestId = 201L,
+            pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+            pendingSubmittedRevision = 2L,
+            pendingServerJson = SyncJson.json.encodeToString(
+                VoterDto.serializer(),
+                Fixtures.dto(firstName = "Server", revision = 2),
+            ),
+        )
+        val decision = SyncMerge.applyPushResult(
+            local,
+            pushed,
+            result("pending_exists", message = "already pending", changeRequestId = 201L),
+            T3,
+        )
+        assertEquals(PushKind.PENDING_EXISTS, decision.kind)
+        val stored = decision.store.single()
+        assertTrue(stored.dirty)
+        assertEquals("DraftB", stored.firstName)
+        assertEquals(2L, stored.pendingSubmittedRevision)
+        assertEquals(201L, stored.pendingChangeRequestId)
+        assertEquals(3L, stored.localRevision)
+    }
+
+    @Test
+    fun `after approve keeps draft B that stayed dirty through pending_exists`() {
+        val server = Fixtures.dto(firstName = "ApprovedA", party = "TDP", revision = 11)
+        val local = Fixtures.entity(firstName = "DraftB", party = "INC", revision = 2, dirty = true)
+            .copy(
+                localRevision = 3L,
+                pendingSubmittedRevision = 2L,
+                pendingChangeRequestId = 201L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = SyncJson.json.encodeToString(VoterDto.serializer(), server),
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "approved", null, T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("DraftB", decision.store.single().firstName)
+        assertNull(decision.store.single().pendingChangeRequestId)
+    }
+
+    @Test
+    fun `after reject keeps draft B that stayed dirty through pending_exists`() {
+        val server = Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 2)
+        val local = Fixtures.entity(firstName = "DraftB", party = "INC", revision = 2, dirty = true)
+            .copy(
+                localRevision = 3L,
+                pendingSubmittedRevision = 2L,
+                pendingChangeRequestId = 201L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = SyncJson.json.encodeToString(VoterDto.serializer(), server),
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "rejected", "Called 9000000070", T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("DraftB", decision.store.single().firstName)
+        assertEquals(
+            "${SyncMerge.REJECTED_BY_REVIEWER_NOTE} (note:${"Called 9000000070".length})",
+            decision.conflict!!.message,
+        )
+        assertFalse(decision.conflict!!.message!!.contains("9000000070"))
+        assertFalse(decision.conflict!!.message!!.contains("Called"))
+    }
+
+    @Test
+    fun `pull soft-delete while pending hides the row but keeps restore snapshot`() {
+        val local = Fixtures.entity(firstName = "LocalEdit", mobile = "9000000099", revision = 2, dirty = false)
+            .copy(
+                pendingChangeRequestId = 7L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = "{}",
+                localRevision = 3L,
+            )
+        val pulled = Fixtures.dto(firstName = "Server", revision = 9, updatedAt = T2)
+            .copy(deletedAt = T3)
+
+        val decision = SyncMerge.applyPulled(local, pulled)
+
+        assertTrue(decision.keptLocal)
+        assertEquals("LocalEdit", decision.entity.firstName)
+        assertEquals(T3, decision.entity.deletedAt)
+        assertEquals(7L, decision.entity.pendingChangeRequestId)
+        assertNotNull(decision.entity.pendingServerJson)
     }
 
     // --- validation_error ---

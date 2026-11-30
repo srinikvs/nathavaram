@@ -93,6 +93,31 @@ def test_owner_sees_all_sections_in_order_with_every_link(ctx):
     assert 'action="/logout"' in sidebar
     assert "Log out" in sidebar
     assert "Coming soon" in sidebar
+    # Approvals lives under Admin (not Voters), still Manager/Admin-visible.
+    admin_block = sidebar.split('class="sidebar-title">Admin<', 1)[1]
+    voters_block = sidebar.split('class="sidebar-title">Voters<', 1)[1].split(
+        'class="sidebar-title">', 1
+    )[0]
+    assert 'href="/approvals"' in admin_block
+    assert 'href="/approvals"' not in voters_block
+    assert 'href="/my-requests"' not in voters_block  # owners do not see My requests
+
+
+def test_manager_sees_approvals_under_admin_with_badge_support(ctx):
+    make_user(ctx, "mgr.nav", "manager-pass-123", role="manager")
+    _web_login(ctx, "mgr.nav", "manager-pass-123")
+
+    sidebar = _sidebar(ctx.client.get("/voters").text)
+    admin_block = sidebar.split('class="sidebar-title">Admin<', 1)[1]
+    voters_block = sidebar.split('class="sidebar-title">Voters<', 1)[1].split(
+        'class="sidebar-title">', 1
+    )[0]
+    assert 'href="/approvals"' in admin_block
+    assert 'class="sidebar-subtitle">Review</' in admin_block
+    assert 'href="/approvals"' not in voters_block
+    assert 'href="/my-requests"' not in _hrefs(sidebar)
+    assert _current(ctx.client.get("/approvals").text) == ["/approvals"]
+    assert _current(ctx.client.get("/approvals?status=pending").text) == ["/approvals"]
 
 
 def test_regular_user_does_not_see_admin_links(ctx):
@@ -285,6 +310,10 @@ def test_rendered_labels_are_wrapped_for_nowrap(ctx):
         ("/voters/abc123/edit", "/voters"),
         ("/voters/new", "/voters"),
         ("/reports", "/reports"),
+        ("/approvals", "/approvals"),
+        ("/approvals/12", "/approvals"),
+        ("/my-requests", "/my-requests"),
+        ("/my-requests/3", "/my-requests"),
         ("/master-data", "/master-data"),
         ("/master-data/cities", "/master-data"),
         ("/users", "/users"),

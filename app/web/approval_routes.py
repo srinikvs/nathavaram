@@ -26,6 +26,8 @@ STATUS_FILTERS = (
     ("", "All"),
 )
 
+PAGE_SIZE = 50
+
 
 def _forbidden(request: Request, user, message: str):
     return render(request, "403.html", {"user": user, "message": message}, status_code=403)
@@ -37,7 +39,7 @@ def _status_label(status: str) -> str:
         approval_svc.STATUS_APPROVED: "Approved",
         approval_svc.STATUS_REJECTED: "Rejected",
         approval_svc.STATUS_CANCELLED: "Cancelled",
-    }.get(status, status)
+    }.get(status, "Unknown")
 
 
 def _action_label(action: str) -> str:
@@ -98,6 +100,50 @@ def _steps(status: str) -> list[dict]:
     ]
 
 
+def _parse_page(request: Request) -> int:
+    raw = request.query_params.get("page") or "1"
+    try:
+        return min(max(1, int(raw)), approval_svc.MAX_LIST_PAGE)
+    except ValueError:
+        return 1
+
+
+def _list_context(
+    *,
+    user,
+    title: str,
+    mine_only: bool,
+    status: str | None,
+    items: list,
+    total: int,
+    page: int,
+    notice: str | None,
+    error: str | None,
+) -> dict:
+    """Shared template keys for Approvals / My requests list renders."""
+    return {
+        "user": user,
+        "title": title,
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": PAGE_SIZE,
+        "has_prev": page > 1 and total > 0,
+        "has_next": page * PAGE_SIZE < total,
+        "status": status or "",
+        "status_filters": STATUS_FILTERS,
+        "mine_only": mine_only,
+        "notice": notice,
+        "error": error,
+        "pending_label": approval_svc.PENDING_STATUS_LABEL,
+        "approve_label": approval_svc.APPROVE_LABEL,
+        "reject_label": approval_svc.REJECT_LABEL,
+        "submitter_role": approval_svc.ROLE_SUBMITTER_LABEL,
+        "reviewer_role": approval_svc.ROLE_REVIEWER_LABEL,
+        "list_base": "/my-requests" if mine_only else "/approvals",
+    }
+
+
 def _list_page(
     request: Request,
     db: Session,
@@ -110,34 +156,68 @@ def _list_page(
     error: str | None = None,
     status_code: int = 200,
 ):
-    rows, total = approval_svc.list_requests(
-        db, user, status=status or None, mine_only=mine_only, page=1, page_size=100
-    )
+    page = _parse_page(request)
+    # Unknown status must not 500 the page (validate like the JSON API).
+    if status and status not in approval_svc.STATUSES:
+        return render(
+            request,
+            "approvals/list.html",
+            _list_context(
+                user=user,
+                title=title,
+                mine_only=mine_only,
+                status=status,
+                items=[],
+                total=0,
+                page=1,
+                notice=notice,
+                error="Unknown status filter",
+            ),
+            status_code=400,
+        )
+    try:
+        # list_requests clamps an out-of-range page against total in one round-trip.
+        rows, total, page = approval_svc.list_requests(
+            db, user, status=status or None, mine_only=mine_only, page=page, page_size=PAGE_SIZE
+        )
+        page_count = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE) if total else 1
+    except ServiceError as exc:
+        return render(
+            request,
+            "approvals/list.html",
+            _list_context(
+                user=user,
+                title=title,
+                mine_only=mine_only,
+                status=status,
+                items=[],
+                total=0,
+                page=page,
+                notice=notice,
+                error=exc.message,
+            ),
+            status_code=exc.status_code,
+        )
+    publics = approval_svc.requests_to_public(db, rows, viewer=user)
     items = []
-    for row in rows:
-        public = approval_svc.request_to_public(db, row)
-        public["status_label"] = _status_label(row.status)
-        public["action_label"] = _action_label(row.action)
+    for public in publics:
+        public["status_label"] = _status_label(str(public["status"]))
+        public["action_label"] = _action_label(str(public["action"]))
         items.append(public)
     return render(
         request,
         "approvals/list.html",
-        {
-            "user": user,
-            "title": title,
-            "items": items,
-            "total": total,
-            "status": status or "",
-            "status_filters": STATUS_FILTERS,
-            "mine_only": mine_only,
-            "notice": notice,
-            "error": error,
-            "pending_label": approval_svc.PENDING_STATUS_LABEL,
-            "approve_label": approval_svc.APPROVE_LABEL,
-            "reject_label": approval_svc.REJECT_LABEL,
-            "submitter_role": approval_svc.ROLE_SUBMITTER_LABEL,
-            "reviewer_role": approval_svc.ROLE_REVIEWER_LABEL,
-        },
+        _list_context(
+            user=user,
+            title=title,
+            mine_only=mine_only,
+            status=status,
+            items=items,
+            total=total,
+            page=page,
+            notice=notice,
+            error=error,
+        ),
         status_code=status_code,
     )
 
@@ -150,10 +230,13 @@ def my_requests(
 ):
     status = request.query_params.get("status") or ""
     notice = None
+    error = None
     if request.query_params.get("submitted") == "1":
         notice = approval_svc.SUBMITTED_MESSAGE
     elif request.query_params.get("cancelled") == "1":
         notice = "Request cancelled."
+    elif request.query_params.get("error") == "cancel":
+        error = "That request could not be cancelled."
     return _list_page(
         request,
         db,
@@ -162,6 +245,7 @@ def my_requests(
         mine_only=True,
         status=status,
         notice=notice,
+        error=error,
     )
 
 
@@ -181,11 +265,14 @@ def approvals_list(
     if status is None:
         status = approval_svc.STATUS_PENDING
     notice = None
+    error = None
     done = request.query_params.get("done")
     if done == "approved":
         notice = "Approved. Changes were committed to the main voter database."
     elif done == "rejected":
         notice = "Rejected. Proposed changes were discarded."
+    elif request.query_params.get("error") == "cancel":
+        error = "That request could not be cancelled."
     return _list_page(
         request,
         db,
@@ -194,11 +281,12 @@ def approvals_list(
         mine_only=False,
         status=status,
         notice=notice,
+        error=error,
     )
 
 
-def _detail_context(db: Session, row, *, error: str | None = None, conflicts=None):
-    public = approval_svc.request_to_public(db, row)
+def _detail_context(db: Session, row, user, *, error: str | None = None, conflicts=None):
+    public = approval_svc.request_to_public(db, row, viewer=user)
     public["status_label"] = _status_label(row.status)
     public["action_label"] = _action_label(row.action)
     diffs = []
@@ -242,7 +330,7 @@ def approval_detail(
     # Users land on my-requests URLs; reviewers on /approvals.
     if needs_voter_approval(user) and not can_approve_voter_changes(user):
         return RedirectResponse(f"/my-requests/{request_id}", status_code=303)
-    ctx = _detail_context(db, row)
+    ctx = _detail_context(db, row, user)
     ctx["user"] = user
     ctx["can_review"] = can_approve_voter_changes(user) and row.status == approval_svc.STATUS_PENDING
     ctx["can_cancel"] = (
@@ -270,7 +358,7 @@ def my_request_detail(
         return _forbidden(request, user, exc.message)
     if can_approve_voter_changes(user) and row.submitted_by != user.id:
         return RedirectResponse(f"/approvals/{request_id}", status_code=303)
-    ctx = _detail_context(db, row)
+    ctx = _detail_context(db, row, user)
     ctx["user"] = user
     ctx["can_review"] = False
     ctx["can_cancel"] = row.status == approval_svc.STATUS_PENDING and row.submitted_by == user.id
@@ -295,14 +383,21 @@ async def approve_submit(
     try:
         approval_svc.approve_request(db, request_id, user, source_for(user))
     except ServiceError as exc:
-        row = approval_svc.get_request(db, request_id)
+        if exc.status_code == 404:
+            return render(request, "404.html", {"user": user}, status_code=404)
+        try:
+            row = approval_svc.get_request(db, request_id)
+        except ServiceError as missing:
+            if missing.status_code == 404:
+                return render(request, "404.html", {"user": user}, status_code=404)
+            raise
         conflicts = []
         if exc.field == "stale":
             voter = (
                 db.get(Voter, normalize_voter_id(row.voter_id)) if row.voter_id else None
             )
             conflicts = approval_svc.conflict_payload(row, voter)["conflicts"]
-        ctx = _detail_context(db, row, error=exc.message, conflicts=conflicts)
+        ctx = _detail_context(db, row, user, error=exc.message, conflicts=conflicts)
         ctx["user"] = user
         ctx["can_review"] = row.status == approval_svc.STATUS_PENDING
         ctx["can_cancel"] = row.status == approval_svc.STATUS_PENDING
@@ -330,8 +425,15 @@ async def reject_submit(
         # Same length/required rules as the JSON API (normalize_review_note).
         approval_svc.reject_request(db, request_id, user, reason)
     except ServiceError as exc:
-        row = approval_svc.get_request(db, request_id)
-        ctx = _detail_context(db, row, error=exc.message)
+        if exc.status_code == 404:
+            return render(request, "404.html", {"user": user}, status_code=404)
+        try:
+            row = approval_svc.get_request(db, request_id)
+        except ServiceError as missing:
+            if missing.status_code == 404:
+                return render(request, "404.html", {"user": user}, status_code=404)
+            raise
+        ctx = _detail_context(db, row, user, error=exc.message)
         ctx["user"] = user
         ctx["can_review"] = row.status == approval_svc.STATUS_PENDING
         ctx["can_cancel"] = row.status == approval_svc.STATUS_PENDING
@@ -352,9 +454,14 @@ async def cancel_submit(
     try:
         approval_svc.cancel_request(db, request_id, user)
     except ServiceError as exc:
+        # Never render payload/diff on cancel errors (authz leak + decided-request PII).
+        if exc.status_code == 404:
+            return render(request, "404.html", {"user": user}, status_code=404)
         if exc.status_code == 403:
             return _forbidden(request, user, exc.message)
-        return RedirectResponse("/my-requests", status_code=303)
+        # Owner of a decided request (or race): flash a generic message, no detail body.
+        list_href = "/approvals" if "/approvals" in request.url.path else "/my-requests"
+        return RedirectResponse(f"{list_href}?error=cancel", status_code=303)
     if can_approve_voter_changes(user) and "/approvals" in request.url.path:
         return RedirectResponse("/approvals?status=cancelled", status_code=303)
     return RedirectResponse("/my-requests?cancelled=1", status_code=303)

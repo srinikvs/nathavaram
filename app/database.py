@@ -31,7 +31,14 @@ def init_db(url: str) -> sessionmaker[Session]:
     connect_args: dict[str, object] = {}
     if url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
-    engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True, future=True)
+    # hide_parameters keeps bound values (names, mobiles, …) out of SQLAlchemy error strings.
+    engine = create_engine(
+        url,
+        connect_args=connect_args,
+        pool_pre_ping=True,
+        future=True,
+        hide_parameters=True,
+    )
     if url.startswith("sqlite"):
 
         @event.listens_for(engine, "connect")

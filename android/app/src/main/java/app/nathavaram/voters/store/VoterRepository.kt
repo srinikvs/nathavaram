@@ -1,5 +1,6 @@
 package app.nathavaram.voters.store
 
+import androidx.room.withTransaction
 import app.nathavaram.voters.domain.FieldKey
 import app.nathavaram.voters.domain.Timestamps
 import app.nathavaram.voters.domain.VoterForm
@@ -44,6 +45,7 @@ class VoterRepository(
      * refused; adding one that only exists as a soft-deleted row revives that row, as on the server.
      */
     suspend fun save(editingVoterId: String?, form: VoterForm): SaveResult {
+        // Validate outside the transaction; only the read-check-write needs atomicity (#73 M1).
         val existing = editingVoterId?.let { dao.get(it) }
         // Whatever the form carries, an existing voter keeps its stored VoterId, so sync can
         // never push a changed one.
@@ -59,46 +61,60 @@ class VoterRepository(
             is VoterValidator.Result.Invalid -> return SaveResult.Invalid(r.errors)
             is VoterValidator.Result.Ok -> r.form
         }
-        val current = locked ?: dao.get(valid.voterId)
-        if (locked == null && current != null && current.deletedAt == null) {
-            return SaveResult.Invalid(
-                mapOf(FieldKey.VOTER_ID to DUPLICATE_VOTER_ID_MESSAGE.format(valid.voterId)),
+        return db.withTransaction {
+            val current = locked ?: dao.get(valid.voterId)
+            if (locked == null && current != null && current.deletedAt == null) {
+                return@withTransaction SaveResult.Invalid(
+                    mapOf(FieldKey.VOTER_ID to DUPLICATE_VOTER_ID_MESSAGE.format(valid.voterId)),
+                )
+            }
+            val stamp = now()
+            val entity = VoterEntity(
+                voterId = valid.voterId,
+                booth = valid.booth.ifEmpty { null },
+                boothSNo = valid.boothSNo.ifEmpty { null },
+                ward = valid.ward.ifEmpty { null },
+                wardSNo = valid.wardSNo.ifEmpty { null },
+                firstName = valid.firstName,
+                lastName = valid.lastName.ifEmpty { null },
+                relativeName = valid.relativeName.ifEmpty { null },
+                houseNo = valid.houseNo.ifEmpty { null },
+                age = valid.age.toIntOrNull(),
+                street = valid.street.ifEmpty { null },
+                mobile = valid.mobile.ifEmpty { null },
+                caste = valid.caste.ifEmpty { null },
+                village = valid.village.ifEmpty { null },
+                panchayath = valid.panchayath.ifEmpty { null },
+                mandal = valid.mandal.ifEmpty { null },
+                currentCity = valid.currentCity.ifEmpty { null },
+                isLocal = valid.isLocal == Vocab.LOCAL,
+                party = valid.party.ifEmpty { null },
+                constituency = valid.constituency.ifEmpty { null },
+                // A revived row is a new voter: it gets a new created_at but keeps the tombstone's
+                // revision, so the push carries a current base_revision.
+                createdAt = locked?.createdAt ?: stamp,
+                updatedAt = stamp,
+                revision = current?.revision ?: 0,
+                deletedAt = null,
+                sourceId = current?.sourceId,
+                dirty = true,
+                localRevision = (current?.localRevision ?: 0L) + 1L,
+                // Explicit save clears park so the draft can push again (#75 H2).
+                parked = false,
+                serverErrorCount = 0,
+                // Keep an in-flight Pending Approval marker so a second offline edit is not lost
+                // when sync returns pending_exists for the one-pending-per-voter rule.
+                // pendingSubmittedRevision stays: approve/reject CAS against it, not the new localRevision.
+                pendingChangeRequestId = locked?.pendingChangeRequestId ?: current?.pendingChangeRequestId,
+                pendingApprovalStatus = locked?.pendingApprovalStatus ?: current?.pendingApprovalStatus,
+                pendingServerJson = locked?.pendingServerJson ?: current?.pendingServerJson,
+                pendingSubmittedRevision = locked?.pendingSubmittedRevision
+                    ?: current?.pendingSubmittedRevision,
             )
+            dao.upsert(entity)
+            onChanged()
+            SaveResult.Saved(entity.voterId)
         }
-        val stamp = now()
-        val entity = VoterEntity(
-            voterId = valid.voterId,
-            booth = valid.booth.ifEmpty { null },
-            boothSNo = valid.boothSNo.ifEmpty { null },
-            ward = valid.ward.ifEmpty { null },
-            wardSNo = valid.wardSNo.ifEmpty { null },
-            firstName = valid.firstName,
-            lastName = valid.lastName.ifEmpty { null },
-            relativeName = valid.relativeName.ifEmpty { null },
-            houseNo = valid.houseNo.ifEmpty { null },
-            age = valid.age.toIntOrNull(),
-            street = valid.street.ifEmpty { null },
-            mobile = valid.mobile.ifEmpty { null },
-            caste = valid.caste.ifEmpty { null },
-            village = valid.village.ifEmpty { null },
-            panchayath = valid.panchayath.ifEmpty { null },
-            mandal = valid.mandal.ifEmpty { null },
-            currentCity = valid.currentCity.ifEmpty { null },
-            isLocal = valid.isLocal == Vocab.LOCAL,
-            party = valid.party.ifEmpty { null },
-            constituency = valid.constituency.ifEmpty { null },
-            // A revived row is a new voter: it gets a new created_at but keeps the tombstone's
-            // revision, so the push carries a current base_revision.
-            createdAt = locked?.createdAt ?: stamp,
-            updatedAt = stamp,
-            revision = current?.revision ?: 0,
-            deletedAt = null,
-            sourceId = current?.sourceId,
-            dirty = true,
-        )
-        dao.upsert(entity)
-        onChanged()
-        return SaveResult.Saved(entity.voterId)
     }
 
     private fun likePattern(query: String): String {

@@ -26,6 +26,12 @@ class AppContainer(private val app: Application) {
                 Migrations.MIGRATION_2_3,
                 Migrations.MIGRATION_3_4,
                 Migrations.MIGRATION_4_5,
+                Migrations.MIGRATION_5_6,
+                Migrations.MIGRATION_6_7,
+                Migrations.MIGRATION_7_8,
+                Migrations.MIGRATION_8_9,
+                Migrations.MIGRATION_9_10,
+                Migrations.MIGRATION_10_11,
             )
             .build()
     }

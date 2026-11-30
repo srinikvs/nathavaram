@@ -68,6 +68,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val baseUrl: String get() = settings.baseUrl
     val clockSkew: Boolean get() = settings.clockSkew
+    val settleErrors: Int get() = settings.settleErrors
 
     /** Owner/admin: every field but VoterId is editable. Otherwise only Party, Caste, Mobile, HouseNo and Street. */
     val canEditAllFields: Boolean get() = settings.canEditAllFields
@@ -154,7 +155,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun save(editingVoterId: String?, form: VoterForm): SaveResult = repository.save(editingVoterId, form)
 
     fun dismissConflict(id: String) {
-        viewModelScope.launch { container.database.conflictDao().delete(id) }
+        viewModelScope.launch {
+            val db = container.database
+            db.conflictDao().delete(id)
+            // Discard park: allow later pulls to refresh from server (#75 H2).
+            val row = db.voterDao().get(id) ?: return@launch
+            if (row.parked) {
+                db.voterDao().upsert(row.copy(parked = false))
+            }
+        }
     }
 
     private companion object {

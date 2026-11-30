@@ -101,6 +101,7 @@ main { padding: 20px; max-width: 1180px; margin: 0 auto; }
 .sidebar-section { margin-bottom: 14px; }
 .sidebar-section form { margin: 0; }
 .sidebar-title { margin: 0; color: var(--muted); font-size: 0.78rem; letter-spacing: 0.1em; text-transform: uppercase; }
+.sidebar-subtitle { margin: 0.65rem 0 0.15rem; padding: 0 0.85rem; color: var(--muted); font-size: 0.72rem; letter-spacing: 0.06em; text-transform: uppercase; }
 .sidebar-link {
   display: flex; align-items: center; gap: 8px; min-height: 44px;
   color: var(--green); text-decoration: none; font-weight: 600;

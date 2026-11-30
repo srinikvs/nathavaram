@@ -34,7 +34,7 @@ A fresh install uses the built-in default `https://nathavaram.duckdns.org` (no t
 
 | Piece | File |
 | --- | --- |
-| Room tables (database version 5): `voters` (all SCHEMA columns plus local `dirty`, pending-approval fields, **`voter_id` is the primary key**), `sync_state` (pull cursor `server_revision`), `conflicts` (keyed on `voter_id`) | `store/Entities.kt`, `store/Daos.kt`, `store/Migrations.kt` |
+| Room tables (database version 8): `voters` (SCHEMA columns plus `dirty`, pending-approval fields + server snapshot JSON, local CAS revisions, pending-absent count, **`voter_id` PK**), `sync_state`, `conflicts` | `store/Entities.kt`, `store/Daos.kt`, `store/Migrations.kt` |
 | Save: validates, uppercases VoterId, canonical Local/Non-Local and party, stamps `updated_at`, sets `dirty`, queues a sync. Adding a VoterId that is only a soft-deleted row revives that row | `store/VoterRepository.kt` |
 | Merge and conflict rules (pure) | `sync/SyncMerge.kt` |
 | Push then pull loop, per-item results | `sync/SyncEngine.kt` |
@@ -48,12 +48,20 @@ Sync behavior:
 - Every result is applied on its own, so one `conflict` never drops the rest of the batch.
 - `applied`: the row is replaced by `server_record` and the dirty flag is cleared. If the operator edited the row again while the push was in flight, the newer edit stays dirty.
 - `conflict` / `forbidden`: the server row replaces the local one and an entry appears under **Review** with the differing fields. (`voter_id_conflict` no longer exists: the same `voter_id` is the same record, so two devices that add it offline merge by last-write-wins.)
-- `pending_approval`: the local edit is kept (not overwritten by `server_record`), dirty is cleared, and `pending_change_request_id` / `pending_approval_status` are stored so search shows **Pending approval**. After Approve, pull applies the new revision; after Reject/Cancel, sync clears the markers and marks the row dirty again.
+- `pending_approval`: the local edit is kept. When the pushed draft is still current, dirty is cleared and pending request id/status plus minimized `PendingMeta` are stored. If the operator edited again during the push (`localRevision` advanced), the newer draft stays **dirty** but still records `pendingChangeRequestId` and `pendingSubmittedRevision` = the pushed draft's revision so a later `pending_exists` cannot clean-link the newer edit to the older request. On **Approve**, markers clear and dirty stays false when the submitted revision still matches — the next pull applies the approved row; a newer dirty draft is preserved with a Review note. On **Reject/Cancel**, markers clear with `dirty=false` (including creates, so they are never re-pushed); the server bumps the voter revision so the next pull restores the unchanged server row for updates; a generic Review note (reason length only) is shown. Hard-delete cancels (prefer `review_code=hard_delete_cancel`) become a local tombstone; discarded drafts appear under Review as **names-only** meta (no field values). Pending status is refreshed by querying the specific request ids this phone holds (`ids=` on `/api/change-requests`); ids missing from successive successful responses clear after a short absence limit with `dirty=true` and a Review note.
+- `pending_exists` / concurrent conflict: another request is already pending. Lost-ack linking (clean + attach markers) only when a recorded `pendingSubmittedRevision` equals the pushed draft's `localRevision` and the server returns our request id; otherwise the local draft stays dirty.
+- `server_error`: temporary fault; the row stays dirty and a per-row counter increments. After **5** consecutive failures the draft is **parked** (`parked=true`, `dirty=false`) under Review so sync does not retry forever; pulls keep parked values until the operator saves or discards the Review note.
 - `validation_error`: the row stays dirty, with the server message under **Review**. Saving the record again clears the note.
-- Pull runs until `has_more` is false. Tombstones are stored stripped (only the `voter_id` key is kept) and hidden from search; a newer record for the same `voter_id` revives it. A dirty local row newer than the pulled one is not overwritten; its revision moves up to the one just seen so its next push is not rejected as stale.
+- Pull runs until `has_more` is false. Tombstones are stored stripped (only the `voter_id` key is kept) and hidden from search; a newer record for the same `voter_id` revives it. A dirty local row newer than the pulled one is not overwritten; its revision moves up to the one just seen so its next push is not rejected as stale. An older dirty draft replaced by a newer server revision writes a names-only Review note. Parked rows are kept across pulls.
 - The cursor is stored only after a page is applied.
 - If the phone clock differs from `server_time` by more than 5 minutes, the search screen shows a warning.
 - HTTP 403 with code `password_change_required` (at `detail.code` or top-level `code`) is a forced password change, not a generic error. Login or sync stops (no retry), sign-in and the search screen show a message to change the password on the web change-password page and sign in again, and the flag clears on the next successful sync or sign-in. There is no in-app change-password screen. Any other 403 stays a plain HTTP error. Parsing is in `net/PasswordChangeRequired.kt`, text in `ui/ErrorMessages.kt`.
+
+## Local database version
+
+Room schema is **version 11** (CAS revisions, settle absences, `server_error_count`, `parked`,
+minimized pending/conflict JSON; v10 scrubs leftover conflict values; v11 adds park).
+Migrations 1→2 … 10→11 are registered in `VotersApp`.
 
 ## Upgrading the local database (v2 → v3)
 
@@ -61,7 +69,7 @@ Sync behavior:
 
 ## Privacy
 
-No `Log.*` calls are used anywhere. The token, password and voter fields are never logged, and API errors carry fixed messages, never response bodies. `allowBackup` is off. Tests use synthetic data only (fake names, `90000000xx` mobiles, `ZZZ00000xx` voter ids).
+No `Log.*` calls are used anywhere. The token, password and voter fields are never logged, and API errors carry fixed messages, never response bodies. `allowBackup` is off. **On-device minimization (#72):** while a change request is pending, Room stores only a `PendingMeta` blob (voter id, revisions, changed field names, and values for fields the operator themselves changed) — never a full server row. `ConflictEntity.localJson` uses the same projection; `serverJson` is always null. After Reject/Cancel/Approve, authoritative server values come from the next pull (or a fresh API fetch), not from a local restore snapshot. Reviewer free-text notes are not stored on the phone (generic “Rejected by reviewer (note:N)” with length only). Hard-delete / no-baseline Review notes store **field names only** (no values). Migrations 8→9 / 9→10 rewrite existing Review `local_json` to names-only PendingMeta (keeping kind), null `server_json`, and attach a one-time privacy notice (`R.string.conflict_privacy_upgrade`) so the operator knows why details disappeared. **The `voters` table still holds full PII in unencrypted Room**; SQLCipher / Android Keystore encryption is tracked for before real production data — not in this PR. Tests use synthetic data only (fake names, `90000000xx` mobiles, `ZZZ00000xx` voter ids).
 
 ## Not done
 

@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Nathavaram Voters</string>
+    <!-- Keep in sync with Migrations.PRIVACY_UPGRADE_NOTE (written by Room 8→9 / 9→10). -->
+    <string name="conflict_privacy_upgrade">Details were removed for privacy on upgrade; re-enter if needed.</string>
 </resources>

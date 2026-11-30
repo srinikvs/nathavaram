@@ -52,6 +52,12 @@ fun SearchScreen(vm: AppViewModel) {
                 color = MaterialTheme.colorScheme.error,
             )
         }
+        if (vm.settleErrors > 0) {
+            Text(
+                "Could not refresh pending approval status. Sync again when the network is stable.",
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         OutlinedTextField(
             value = query,
             onValueChange = { vm.query.value = it },
@@ -82,6 +88,8 @@ fun SearchScreen(vm: AppViewModel) {
                     Text(name, style = MaterialTheme.typography.titleMedium)
                     val place = listOfNotNull(voter.houseNo, voter.street, voter.village).joinToString(", ").ifEmpty { "-" }
                     val syncNote = when {
+                        voter.pendingApprovalStatus != null && voter.dirty ->
+                            " · Pending approval · draft not synced"
                         voter.pendingApprovalStatus != null -> " · Pending approval"
                         voter.dirty -> " · not synced"
                         else -> ""

@@ -3,28 +3,56 @@
 Requests are append-only for audit: status moves to approved / rejected / cancelled, never
 deleted. Approval applies the payload to voters in one transaction with the same validation
 as a direct edit (Local default, mobile normalization, soft-delete semantics).
+
+Display/list helpers live in ``approval_views``; retention scrubbing in ``retention``
+(#75 M6 pure split).
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.constants import DATA_FIELDS, LABEL_BY_FIELD, ROLE_USER
+from app.constants import DATA_FIELDS, LABEL_BY_FIELD
 from app.errors import ServiceError
 from app.models import User, Voter, VoterChangeRequest
-from app.permissions import can_edit_all_fields, can_review_deleted
+from app.permissions import can_edit_all_fields, needs_voter_approval
 from app.schemas import VoterPatch, VoterWrite
-from app.services.issues import mask_issue_mobile
+from app.services.approval_views import (
+    MAX_LIST_PAGE,
+    can_approve_changes,
+    display_value,
+    field_diffs,
+    list_requests,
+    mask_change_values,
+    mask_field_value,
+    pending_count,
+    request_to_public,
+    requests_to_public,
+)
+from app.services.retention import (
+    HASHED_VOTER_ID_PREFIX,
+    HARD_DELETE_CANCEL_NOTE,
+    REVIEW_CODE_HARD_DELETE_CANCEL,
+    SCRUBBED_MARKER,
+    SCRUBBED_MESSAGE,
+    SYSTEM_REVIEWER_ID,
+    hash_voter_id_for_retention,
+    is_scrubbed_payload,
+    retention_hash_salt,
+    retention_hmac_key,
+    scrub_change_requests_for_voters,
+    scrub_expired_decided_requests,
+)
 from app.services.revision import allocate_revision
 from app.services.voters import (
     apply_write,
-    check_restorable,
     disallowed_changes,
     duplicate_voter_id_error,
     ensure_user_may_change,
@@ -32,13 +60,14 @@ from app.services.voters import (
     forbidden_fields_message,
     get_active,
     is_unrecoverable_soft_delete,
-    load_any,
     normalize_voter_id,
     soft_delete_voter,
     UNRECOVERABLE_VOTER_ID_MESSAGE,
     SOFT_DELETED_VOTER_ID_MESSAGE,
 )
-from app.validation import dump_dt, local_label
+from app.validation import dump_dt
+
+logger = logging.getLogger("nathavaram.approvals")
 
 ACTION_UPDATE = "update"
 ACTION_CREATE = "create"
@@ -77,8 +106,7 @@ OWN_REQUESTS_ONLY = "You can only view or cancel your own change requests"
 REVIEWER_REQUIRED = "Manager / Super Admin role required to review change requests"
 # Client-facing outcome for submit responses (DB status stays `pending`).
 SUBMIT_STATUS = "pending_approval"
-SCRUBBED_MARKER = {"_scrubbed": True, "note": "voter hard-deleted"}
-
+PENDING_EXISTS_FIELD = "pending_exists"
 
 def _now() -> str:
     return dump_dt(datetime.now(timezone.utc))
@@ -86,20 +114,14 @@ def _now() -> str:
 
 def needs_approval(user: User) -> bool:
     """Regular users queue changes; managers and admins (owner included) write voters directly."""
-    return getattr(user, "role", "") == ROLE_USER
-
-
-def can_approve_changes(user: User) -> bool:
-    return can_review_deleted(user)
+    return needs_voter_approval(user)
 
 
 def snapshot_voter(voter: Voter) -> dict[str, Any]:
     return {field: getattr(voter, field) for field in DATA_FIELDS}
 
-
 def _encode(data: dict[str, Any] | None) -> str:
     return json.dumps(data if data is not None else {}, ensure_ascii=False, sort_keys=True)
-
 
 def _decode(raw: str) -> dict[str, Any]:
     try:
@@ -109,36 +131,6 @@ def _decode(raw: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ServiceError("Corrupt change request payload", 500)
     return value
-
-
-def mask_field_value(field: str, value: Any) -> Any:
-    """Mask a single field value for API/UI output (mobile → last 4 only)."""
-    if field == "mobile":
-        if value is None or value == "":
-            return value
-        if not isinstance(value, str):
-            return value
-        return mask_issue_mobile(value)
-    return value
-
-
-def mask_change_values(values: dict[str, Any]) -> dict[str, Any]:
-    """Copy of field values with mobile masked for display/JSON (stored values stay full)."""
-    return {key: mask_field_value(key, val) for key, val in values.items()}
-
-
-def display_value(field: str, value: Any) -> str:
-    if field == "is_local":
-        if value is None or value == "":
-            return "—"
-        return local_label(bool(value))
-    if field == "mobile":
-        masked = mask_field_value("mobile", value)
-        return masked if masked else "—"
-    if value is None or value == "":
-        return "—"
-    return str(value)
-
 
 def normalize_review_note(reason: str) -> str:
     note = (reason or "").strip()
@@ -152,22 +144,6 @@ def normalize_review_note(reason: str) -> str:
         )
     return note
 
-
-def scrub_change_requests_for_voters(db: Session, voter_ids: list[str]) -> int:
-    """Strip PII from payload/snapshot of every request for these voter_ids. Keeps audit rows."""
-    ids = [normalize_voter_id(v) for v in voter_ids if v]
-    if not ids:
-        return 0
-    rows = list(
-        db.scalars(select(VoterChangeRequest).where(VoterChangeRequest.voter_id.in_(ids))).all()
-    )
-    scrubbed = _encode(SCRUBBED_MARKER)
-    for row in rows:
-        row.payload_json = scrubbed
-        row.snapshot_json = scrubbed
-    return len(rows)
-
-
 def changed_fields(voter: Voter, values: dict[str, Any]) -> dict[str, Any]:
     """Subset of `values` that actually differ from the stored voter row."""
     out: dict[str, Any] = {}
@@ -177,7 +153,6 @@ def changed_fields(voter: Voter, values: dict[str, Any]) -> dict[str, Any]:
         if getattr(voter, field) != value:
             out[field] = value
     return out
-
 
 def find_pending_for_voter(db: Session, voter_id: str | None) -> VoterChangeRequest | None:
     if not voter_id:
@@ -190,11 +165,9 @@ def find_pending_for_voter(db: Session, voter_id: str | None) -> VoterChangeRequ
         )
     ).first()
 
-
 def ensure_no_pending(db: Session, voter_id: str | None) -> None:
     if find_pending_for_voter(db, voter_id) is not None:
-        raise ServiceError(PENDING_EXISTS_MESSAGE, 409, "voter_id")
-
+        raise ServiceError(PENDING_EXISTS_MESSAGE, 409, PENDING_EXISTS_FIELD)
 
 def _add_request(
     db: Session,
@@ -224,11 +197,15 @@ def _add_request(
         else:
             db.flush()
     except IntegrityError as exc:
+        # One-pending-per-voter race (unique index).
         if commit:
             db.rollback()
-        raise ServiceError(PENDING_EXISTS_MESSAGE, 409, "voter_id") from exc
+            raise ServiceError(PENDING_EXISTS_MESSAGE, 409, PENDING_EXISTS_FIELD) from exc
+        # Sync applies inside a savepoint: re-raise so the savepoint rolls back cleanly,
+        # then _apply_guarded maps the race to pending_exists. Converting to ServiceError
+        # here would leave the nested txn aborted and turn follow-up SELECTs into server_error.
+        raise
     return row
-
 
 def submit_create(
     db: Session, data: VoterWrite, user: User, *, commit: bool = True
@@ -252,7 +229,6 @@ def submit_create(
         user=user,
         commit=commit,
     )
-
 
 def submit_update(
     db: Session,
@@ -283,7 +259,6 @@ def submit_update(
         commit=commit,
     )
 
-
 def submit_replace(
     db: Session,
     voter_id: str,
@@ -299,7 +274,6 @@ def submit_replace(
         db, voter_id, values, user, all_fields=all_fields, commit=commit
     )
 
-
 def submit_delete(
     db: Session, voter_id: str, user: User, *, commit: bool = True
 ) -> VoterChangeRequest:
@@ -314,13 +288,11 @@ def submit_delete(
         commit=commit,
     )
 
-
 def get_request(db: Session, request_id: int) -> VoterChangeRequest:
     row = db.get(VoterChangeRequest, request_id)
     if row is None:
         raise ServiceError("Change request not found", 404)
     return row
-
 
 def ensure_can_view(row: VoterChangeRequest, user: User) -> None:
     if can_approve_changes(user):
@@ -328,13 +300,12 @@ def ensure_can_view(row: VoterChangeRequest, user: User) -> None:
     if row.submitted_by != user.id:
         raise ServiceError(OWN_REQUESTS_ONLY, 403)
 
-
 def ensure_can_cancel(row: VoterChangeRequest, user: User) -> None:
-    if row.status != STATUS_PENDING:
-        raise ServiceError(NOT_PENDING_MESSAGE, 409)
+    # Ownership / reviewer check first so non-owners never learn status via 409.
     if row.submitted_by != user.id and not can_approve_changes(user):
         raise ServiceError(OWN_REQUESTS_ONLY, 403)
-
+    if row.status != STATUS_PENDING:
+        raise ServiceError(NOT_PENDING_MESSAGE, 409)
 
 def cancel_request(db: Session, request_id: int, user: User) -> VoterChangeRequest:
     row = get_request(db, request_id)
@@ -356,16 +327,28 @@ def cancel_request(db: Session, request_id: int, user: User) -> VoterChangeReque
     if claimed.rowcount != 1:
         db.rollback()
         raise ServiceError(ALREADY_REVIEWED_MESSAGE, 409)
+    _bump_voter_revision_after_decision(db, row)
     db.commit()
     db.refresh(row)
     return row
-
 
 def stale_conflicts(row: VoterChangeRequest, voter: Voter | None) -> list[dict[str, Any]]:
     """Fields whose current value no longer matches the snapshot for a proposed change."""
     payload = _decode(row.payload_json)
     snapshot = _decode(row.snapshot_json)
     conflicts: list[dict[str, Any]] = []
+
+    if is_scrubbed_payload(payload) or is_scrubbed_payload(snapshot):
+        conflicts.append(
+            {
+                "field": "voter_id",
+                "label": LABEL_BY_FIELD["voter_id"],
+                "snapshot": None,
+                "current": voter.voter_id if voter is not None else None,
+                "proposed": row.voter_id,
+            }
+        )
+        return conflicts
 
     if row.action == ACTION_CREATE:
         # Block when the id now exists as an active or soft-deleted row (would overwrite /
@@ -390,6 +373,19 @@ def stale_conflicts(row: VoterChangeRequest, voter: Voter | None) -> list[dict[s
                 "snapshot": snapshot.get("voter_id"),
                 "current": None,
                 "proposed": payload.get("voter_id") or row.voter_id,
+            }
+        )
+        return conflicts
+
+    # Update/delete onto a soft- or hard-deleted voter is stale (do not fail later with 404).
+    if voter.deleted_at is not None and row.action in {ACTION_UPDATE, ACTION_DELETE}:
+        conflicts.append(
+            {
+                "field": "deleted_at",
+                "label": "Deleted",
+                "snapshot": snapshot.get("deleted_at"),
+                "current": voter.deleted_at,
+                "proposed": payload.get("deleted_at") if row.action == ACTION_UPDATE else "delete",
             }
         )
         return conflicts
@@ -426,139 +422,24 @@ def stale_conflicts(row: VoterChangeRequest, voter: Voter | None) -> list[dict[s
         )
     return conflicts
 
+def _bump_voter_revision_after_decision(db: Session, row: VoterChangeRequest) -> None:
+    """Bump the voter's revision (no field change) so sync pull delivers the row (#73 H1).
 
-def field_diffs(row: VoterChangeRequest) -> list[dict[str, Any]]:
-    """Per-field old (snapshot) vs new (payload) for the detail view."""
-    payload = _decode(row.payload_json)
-    snapshot = _decode(row.snapshot_json)
-    if row.action == ACTION_DELETE:
-        fields = list(DATA_FIELDS)
-        diffs = []
-        for field in fields:
-            diffs.append(
-                {
-                    "field": field,
-                    "label": LABEL_BY_FIELD[field],
-                    "old": snapshot.get(field),
-                    "new": None if field != "voter_id" else snapshot.get(field),
-                    "changed": field != "voter_id",
-                }
-            )
-        return diffs
-    if row.action == ACTION_CREATE:
-        fields = list(DATA_FIELDS)
-        return [
-            {
-                "field": field,
-                "label": LABEL_BY_FIELD[field],
-                "old": None,
-                "new": payload.get(field),
-                "changed": True,
-            }
-            for field in fields
-        ]
-    # update: show every field that appears in the payload
-    diffs = []
-    for field in DATA_FIELDS:
-        if field not in payload:
-            continue
-        old = snapshot.get(field)
-        new = payload.get(field)
-        diffs.append(
-            {
-                "field": field,
-                "label": LABEL_BY_FIELD[field],
-                "old": old,
-                "new": new,
-                "changed": old != new,
-            }
-        )
-    return diffs
+    Reject/cancel do not alter voter columns; without a revision bump, phones that cleared
+    pending markers would never see a pull change and would keep the rejected local values.
+    Creates that never applied have no voter row — nothing to bump.
 
-
-def _username_map(db: Session, user_ids: set[str]) -> dict[str, str]:
-    if not user_ids:
-        return {}
-    rows = db.scalars(select(User).where(User.id.in_(user_ids))).all()
-    return {u.id: u.username for u in rows}
-
-
-def request_to_public(db: Session, row: VoterChangeRequest) -> dict[str, Any]:
-    names = _username_map(
-        db, {row.submitted_by, *( [row.reviewed_by] if row.reviewed_by else [] )}
-    )
-    payload = mask_change_values(_decode(row.payload_json))
-    snapshot = mask_change_values(_decode(row.snapshot_json))
-    return {
-        "id": row.id,
-        "voter_id": row.voter_id,
-        "action": row.action,
-        "payload": payload,
-        "snapshot": snapshot,
-        "status": row.status,
-        "submitted_by": row.submitted_by,
-        "submitted_by_username": names.get(row.submitted_by, row.submitted_by),
-        "submitted_at": row.submitted_at,
-        "reviewed_by": row.reviewed_by,
-        "reviewed_by_username": names.get(row.reviewed_by) if row.reviewed_by else None,
-        "reviewed_at": row.reviewed_at,
-        "review_note": row.review_note,
-        "diffs": [
-            {
-                **d,
-                "old": mask_change_values({d["field"]: d["old"]}).get(d["field"])
-                if d["field"] == "mobile"
-                else d["old"],
-                "new": mask_change_values({d["field"]: d["new"]}).get(d["field"])
-                if d["field"] == "mobile"
-                else d["new"],
-                "old_display": display_value(d["field"], d["old"]),
-                "new_display": display_value(d["field"], d["new"]),
-            }
-            for d in field_diffs(row)
-        ],
-    }
-
-
-def list_requests(
-    db: Session,
-    user: User,
-    *,
-    status: str | None = None,
-    mine_only: bool = False,
-    page: int = 1,
-    page_size: int = 50,
-) -> tuple[list[VoterChangeRequest], int]:
-    stmt = select(VoterChangeRequest)
-    if mine_only or not can_approve_changes(user):
-        stmt = stmt.where(VoterChangeRequest.submitted_by == user.id)
-    if status:
-        if status not in STATUSES:
-            raise ServiceError("Unknown status filter", 400, "status")
-        stmt = stmt.where(VoterChangeRequest.status == status)
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    page = max(1, page)
-    page_size = min(max(1, page_size), 100)
-    rows = list(
-        db.scalars(
-            stmt.order_by(VoterChangeRequest.submitted_at.desc(), VoterChangeRequest.id.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
-    )
-    return rows, int(total)
-
-
-def pending_count(db: Session) -> int:
-    return int(
-        db.scalar(
-            select(func.count()).select_from(VoterChangeRequest).where(
-                VoterChangeRequest.status == STATUS_PENDING
-            )
-        )
-        or 0
-    )
-
+    Only ``revision`` advances — ``updated_at`` stays put so last-write-wins is unchanged (#74).
+    """
+    if not row.voter_id:
+        return
+    key = normalize_voter_id(row.voter_id)
+    if key.startswith(HASHED_VOTER_ID_PREFIX):
+        return
+    voter = db.get(Voter, key)
+    if voter is None:
+        return
+    voter.revision = allocate_revision(db)
 
 def reject_request(
     db: Session, request_id: int, user: User, reason: str
@@ -585,10 +466,10 @@ def reject_request(
     if claimed.rowcount != 1:
         db.rollback()
         raise ServiceError(ALREADY_REVIEWED_MESSAGE, 409)
+    _bump_voter_revision_after_decision(db, row)
     db.commit()
     db.refresh(row)
     return row
-
 
 def _apply_create(db: Session, row: VoterChangeRequest, source_id: str) -> Voter:
     """Insert a new voter. Hard-deleted rows are reused as a new record; other existing ids
@@ -614,7 +495,6 @@ def _apply_create(db: Session, row: VoterChangeRequest, source_id: str) -> Voter
     voter.revision = allocate_revision(db)
     return voter
 
-
 def _apply_update(db: Session, row: VoterChangeRequest, source_id: str, reviewer: User) -> Voter:
     voter = get_active(db, row.voter_id or "")
     payload = _decode(row.payload_json)
@@ -635,12 +515,10 @@ def _apply_update(db: Session, row: VoterChangeRequest, source_id: str, reviewer
     voter.revision = allocate_revision(db)
     return voter
 
-
 def _apply_delete(db: Session, row: VoterChangeRequest, source_id: str) -> Voter:
     voter = get_active(db, row.voter_id or "")
     soft_delete_voter(db, voter, source_id, _now())
     return voter
-
 
 def approve_request(db: Session, request_id: int, user: User, source_id: str) -> VoterChangeRequest:
     if not can_approve_changes(user):
@@ -653,6 +531,14 @@ def approve_request(db: Session, request_id: int, user: User, source_id: str) ->
     ).first()
     if row is None:
         raise ServiceError("Change request not found", 404)
+
+    try:
+        payload = _decode(row.payload_json)
+    except ServiceError:
+        payload = {}
+    # Scrubbed rows are cancelled on hard-delete; still answer 410 (not generic 409).
+    if is_scrubbed_payload(payload):
+        raise ServiceError(SCRUBBED_MESSAGE, 410, "scrubbed")
     if row.status != STATUS_PENDING:
         raise ServiceError(NOT_PENDING_MESSAGE, 409)
 
@@ -697,7 +583,6 @@ def approve_request(db: Session, request_id: int, user: User, source_id: str) ->
         raise
     db.refresh(row)
     return row
-
 
 def conflict_payload(row: VoterChangeRequest, voter: Voter | None) -> dict[str, Any]:
     """API/web helper: stale conflicts with mobiles masked in every value field."""

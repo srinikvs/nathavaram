@@ -57,9 +57,18 @@
 <p class="banner">Review note: {{ row.review_note }}</p>
 {% endif %}
 
+{% if row.redacted %}
+<p class="banner" role="status">
+  Personal details for this voter are hidden because the voter was deleted.
+  Only the VoterId and request status remain visible.
+</p>
+{% endif %}
+
 <section class="card" aria-labelledby="diff-title">
   <h2 id="diff-title">Old vs. new</h2>
-  {% if diffs %}
+  {% if row.redacted %}
+  <p class="muted">Diff unavailable for a deleted voter.</p>
+  {% elif diffs %}
   <div class="table-wrap" data-top-scroll>
     <table class="register diff-table">
       <thead>

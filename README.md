@@ -103,10 +103,10 @@ All `/api` routes require a signed-in user except `POST /api/auth/login`.
 | PATCH | `/api/users/{id}` | Owner: change role, active flag, or password (a password reset forces a change at next use) |
 | GET | `/api/voters` | List one page. Query params: `page`, `page_size` only. Search filters in the URL are refused with 422 so personal data stays out of access logs |
 | POST | `/api/voters/search` | Search. JSON body: `q`, `voter_id`, `village`, `panchayath`, `mandal`, `is_local` (`Local` / `Non-Local` / `Any`), `gender` (`Male` / `Female` / `Other` / `Any`), `booth`, `ward`, `caste`, `party`, `mobile`, `page`, `page_size` |
-| POST | `/api/voters` | Create. `voter_id` is the primary key; a soft-deleted `voter_id` is revived in place |
+| POST | `/api/voters` | Create. Managers/admins get **201** + voter (`voter_id` is the primary key; a soft-deleted id is revived in place). Users get **HTTP 200** with `status: "pending_approval"` |
 | GET | `/api/voters/{voter_id}` | One active voter |
-| PATCH | `/api/voters/{voter_id}` | Partial update (managers/admins). Users get **202** + a change request (`Submitted for approval`) |
-| DELETE | `/api/voters/{voter_id}` | Soft delete for managers/admins; users get **202** + a Pending Approval delete request |
+| PATCH | `/api/voters/{voter_id}` | Partial update (managers/admins). Users get **HTTP 200** with body `status: "pending_approval"` (a change request; voters unchanged until Approve). Managers/admins get the updated voter |
+| DELETE | `/api/voters/{voter_id}` | Soft delete for managers/admins; users get **HTTP 200** + `status: "pending_approval"` |
 | GET/POST | `/api/change-requests`… | List/get/cancel own requests; managers Approve / Reject (`/approve`, `/reject`) |
 | POST | `/api/voters/import.csv` | Admin: multipart CSV import. Body field name is `file` |
 | POST | `/api/voters/import.xlsx` | Admin: multipart Excel (.xlsx) import, first sheet only. Same `file` field, 5 MB limit, columns, validation and report as CSV |
