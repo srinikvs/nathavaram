@@ -229,10 +229,13 @@ def my_requests(
 ):
     status = request.query_params.get("status") or ""
     notice = None
+    error = None
     if request.query_params.get("submitted") == "1":
         notice = approval_svc.SUBMITTED_MESSAGE
     elif request.query_params.get("cancelled") == "1":
         notice = "Request cancelled."
+    elif request.query_params.get("error") == "cancel":
+        error = "That request could not be cancelled."
     return _list_page(
         request,
         db,
@@ -241,6 +244,7 @@ def my_requests(
         mine_only=True,
         status=status,
         notice=notice,
+        error=error,
     )
 
 
@@ -260,11 +264,14 @@ def approvals_list(
     if status is None:
         status = approval_svc.STATUS_PENDING
     notice = None
+    error = None
     done = request.query_params.get("done")
     if done == "approved":
         notice = "Approved. Changes were committed to the main voter database."
     elif done == "rejected":
         notice = "Rejected. Proposed changes were discarded."
+    elif request.query_params.get("error") == "cancel":
+        error = "That request could not be cancelled."
     return _list_page(
         request,
         db,
@@ -273,6 +280,7 @@ def approvals_list(
         mine_only=False,
         status=status,
         notice=notice,
+        error=error,
     )
 
 
@@ -431,21 +439,14 @@ async def cancel_submit(
     try:
         approval_svc.cancel_request(db, request_id, user)
     except ServiceError as exc:
+        # Never render payload/diff on cancel errors (authz leak + decided-request PII).
+        if exc.status_code == 404:
+            return render(request, "404.html", {"user": user}, status_code=404)
         if exc.status_code == 403:
             return _forbidden(request, user, exc.message)
-        # Surface 404/409 instead of a silent redirect.
-        try:
-            row = approval_svc.get_request(db, request_id)
-            ctx = _detail_context(db, row, user, error=exc.message)
-            ctx["user"] = user
-            ctx["can_review"] = False
-            ctx["can_cancel"] = False
-            ctx["list_href"] = (
-                "/approvals" if "/approvals" in request.url.path else "/my-requests"
-            )
-            return render(request, "approvals/detail.html", ctx, status_code=exc.status_code)
-        except ServiceError:
-            return render(request, "404.html", {"user": user}, status_code=404)
+        # Owner of a decided request (or race): flash a generic message, no detail body.
+        list_href = "/approvals" if "/approvals" in request.url.path else "/my-requests"
+        return RedirectResponse(f"{list_href}?error=cancel", status_code=303)
     if can_approve_voter_changes(user) and "/approvals" in request.url.path:
         return RedirectResponse("/approvals?status=cancelled", status_code=303)
     return RedirectResponse("/my-requests?cancelled=1", status_code=303)

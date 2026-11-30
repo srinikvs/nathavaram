@@ -80,8 +80,9 @@ class SyncEngine(
                 val page = api.myChangeRequests(ids = chunk)
                 for (item in page.items) byId[item.id] = item
             }
-        } catch (_: Exception) {
-            // Surface by leaving markers; next sync retries. Do not invent a reject.
+        } catch (e: Exception) {
+            // Do not swallow coroutine cancellation; leave markers for a later sync otherwise.
+            if (e is kotlin.coroutines.cancellation.CancellationException) throw e
             return
         }
         db.withTransaction {

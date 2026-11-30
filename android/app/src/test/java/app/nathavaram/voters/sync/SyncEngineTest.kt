@@ -146,7 +146,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun `hard-delete cancel tombsstones the local row`() = runBlocking {
+    fun `hard-delete cancel tombstones the local row`() = runBlocking {
         val dao = db.voterDao()
         val snapshot = SyncJson.json.encodeToString(
             VoterDto.serializer(),

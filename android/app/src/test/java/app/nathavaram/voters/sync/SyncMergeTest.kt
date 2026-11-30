@@ -214,6 +214,41 @@ class SyncMergeTest {
     }
 
     @Test
+    fun `after reject without server snapshot keeps dirty unsynced draft`() {
+        val local = Fixtures.entity(firstName = "LocalEdit", party = "BJP", revision = 2, dirty = false)
+            .copy(
+                pendingChangeRequestId = 9L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = null,
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "rejected", "Wrong party", T3)
+        assertEquals(RequestDecisionKind.DRAFT_KEPT, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("LocalEdit", decision.store.single().firstName)
+        assertNull(decision.store.single().pendingChangeRequestId)
+        assertEquals("Rejected: Wrong party", decision.conflict?.message)
+    }
+
+    @Test
+    fun `after approve replaces local draft with server current record`() {
+        val server = Fixtures.dto(firstName = "ServerNormalized", party = "TDP", revision = 11)
+        val local = Fixtures.entity(firstName = "LocalEdit", party = "BJP", revision = 2, dirty = false)
+            .copy(
+                pendingChangeRequestId = 9L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = SyncJson.json.encodeToString(VoterDto.serializer(), server),
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "approved", null, T3)
+        assertEquals(RequestDecisionKind.APPROVED, decision.kind)
+        assertFalse(decision.store.single().dirty)
+        assertEquals("ServerNormalized", decision.store.single().firstName)
+        assertEquals("TDP", decision.store.single().party)
+        assertEquals(11L, decision.store.single().revision)
+        assertNull(decision.store.single().pendingChangeRequestId)
+        assertNull(decision.store.single().pendingServerJson)
+    }
+
+    @Test
     fun `after reject keeps a newer dirty draft`() {
         val server = Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 2)
         val local = Fixtures.entity(firstName = "SecondEdit", party = "INC", revision = 2, dirty = true)
@@ -230,7 +265,7 @@ class SyncMergeTest {
     }
 
     @Test
-    fun `hard-delete cancel tombsstones instead of restoring PII`() {
+    fun `hard-delete cancel tombstones instead of restoring PII`() {
         val server = Fixtures.dto(firstName = "Scrubme", mobile = "9000000066", revision = 4)
             .copy(deletedAt = T2, hardDeletedAt = T2)
         val local = Fixtures.entity(firstName = "LocalEdit", mobile = "9000000099", revision = 2, dirty = false)

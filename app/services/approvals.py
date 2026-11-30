@@ -184,39 +184,65 @@ def scrub_change_requests_for_voters(db: Session, voter_ids: list[str]) -> int:
     return len(rows)
 
 
+RETENTION_SCRUB_BATCH = 200
+
+
 def scrub_expired_decided_requests(db: Session, retention_days: int) -> int:
-    """Scrub payload/snapshot PII on decided requests older than retention_days. Keeps audit metadata."""
+    """Scrub payload/snapshot PII on decided requests older than retention_days. Keeps audit metadata.
+
+    Processes in id-keyset batches so a large table does not load everything at once.
+    """
     if retention_days < 1:
         return 0
     cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(days=retention_days))
-    rows = list(
-        db.scalars(
-            select(VoterChangeRequest).where(
-                VoterChangeRequest.status.in_(
-                    (STATUS_APPROVED, STATUS_REJECTED, STATUS_CANCELLED)
-                ),
-                func.coalesce(VoterChangeRequest.reviewed_at, VoterChangeRequest.submitted_at)
-                < cutoff,
-            )
-        ).all()
-    )
     scrubbed = _encode(SCRUBBED_MARKER)
     count = 0
-    for row in rows:
-        try:
-            payload = _decode(row.payload_json)
-        except ServiceError:
-            payload = {}
-        if is_scrubbed_payload(payload):
-            continue
-        row.payload_json = scrubbed
-        row.snapshot_json = scrubbed
-        # Free-text review notes can hold names/mobiles; clear with the payloads.
-        row.review_note = None
-        count += 1
+    after_id = 0
+    while True:
+        rows = list(
+            db.scalars(
+                select(VoterChangeRequest)
+                .where(
+                    VoterChangeRequest.id > after_id,
+                    VoterChangeRequest.status.in_(
+                        (STATUS_APPROVED, STATUS_REJECTED, STATUS_CANCELLED)
+                    ),
+                    func.coalesce(
+                        VoterChangeRequest.reviewed_at, VoterChangeRequest.submitted_at
+                    )
+                    < cutoff,
+                )
+                .order_by(VoterChangeRequest.id.asc())
+                .limit(RETENTION_SCRUB_BATCH)
+            ).all()
+        )
+        if not rows:
+            break
+        batch = 0
+        for row in rows:
+            after_id = row.id
+            try:
+                payload = _decode(row.payload_json)
+            except ServiceError:
+                payload = {}
+            if is_scrubbed_payload(payload):
+                continue
+            row.payload_json = scrubbed
+            row.snapshot_json = scrubbed
+            # Free-text review notes can hold names/mobiles; clear with the payloads.
+            row.review_note = None
+            batch += 1
+        if batch:
+            db.commit()
+            count += batch
+        if len(rows) < RETENTION_SCRUB_BATCH:
+            break
     if count:
-        db.commit()
-        logger.info("Scrubbed PII from %s decided change requests older than %s days", count, retention_days)
+        logger.info(
+            "Scrubbed PII from %s decided change requests older than %s days",
+            count,
+            retention_days,
+        )
     return count
 
 
@@ -384,10 +410,11 @@ def ensure_can_view(row: VoterChangeRequest, user: User) -> None:
 
 
 def ensure_can_cancel(row: VoterChangeRequest, user: User) -> None:
-    if row.status != STATUS_PENDING:
-        raise ServiceError(NOT_PENDING_MESSAGE, 409)
+    # Ownership / reviewer check first so non-owners never learn status via 409.
     if row.submitted_by != user.id and not can_approve_changes(user):
         raise ServiceError(OWN_REQUESTS_ONLY, 403)
+    if row.status != STATUS_PENDING:
+        raise ServiceError(NOT_PENDING_MESSAGE, 409)
 
 
 def cancel_request(db: Session, request_id: int, user: User) -> VoterChangeRequest:
@@ -582,6 +609,7 @@ def request_to_public(
     *,
     viewer: User | None = None,
     usernames: dict[str, str] | None = None,
+    deleted_voter_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     names = usernames or _username_map(
         db, {row.submitted_by, *([row.reviewed_by] if row.reviewed_by else [])}
@@ -591,11 +619,15 @@ def request_to_public(
     # Non-managers must not see personal fields of a soft-/hard-deleted voter via their request.
     # Scrubbed markers have no PII — keep them visible so audit clients can tell why data is gone.
     # Pending creates keep their payload even when a hard-deleted tombstone still occupies the id.
+    if deleted_voter_ids is not None:
+        voter_deleted = bool(row.voter_id and normalize_voter_id(row.voter_id) in deleted_voter_ids)
+    else:
+        voter_deleted = _voter_is_deleted_for_viewer(db, row)
     redact = (
         viewer is not None
         and not can_approve_changes(viewer)
         and row.action != ACTION_CREATE
-        and _voter_is_deleted_for_viewer(db, row)
+        and voter_deleted
         and not is_scrubbed_payload(raw_payload)
     )
     if redact:
@@ -612,7 +644,8 @@ def request_to_public(
             "reviewed_by": row.reviewed_by,
             "reviewed_by_username": names.get(row.reviewed_by) if row.reviewed_by else None,
             "reviewed_at": row.reviewed_at,
-            "review_note": row.review_note,
+            # Free-text notes can hold names/mobiles — hide with the payload.
+            "review_note": None,
             "diffs": [],
             "redacted": True,
         }
@@ -645,17 +678,42 @@ def request_to_public(
     }
 
 
+def _deleted_voter_ids(db: Session, voter_ids: set[str]) -> set[str]:
+    """Voter ids that are soft- or hard-deleted (one query for list redaction)."""
+    cleaned = {normalize_voter_id(v) for v in voter_ids if v}
+    if not cleaned:
+        return set()
+    rows = db.scalars(
+        select(Voter.voter_id).where(
+            Voter.voter_id.in_(cleaned),
+            Voter.deleted_at.is_not(None),
+        )
+    ).all()
+    return set(rows)
+
+
 def requests_to_public(
     db: Session, rows: list[VoterChangeRequest], *, viewer: User | None = None
 ) -> list[dict[str, Any]]:
-    """Batch-convert rows with a single username lookup (avoids N+1)."""
+    """Batch-convert rows with a single username lookup and one deleted-voter query."""
     user_ids: set[str] = set()
+    voter_ids: set[str] = set()
     for row in rows:
         user_ids.add(row.submitted_by)
         if row.reviewed_by:
             user_ids.add(row.reviewed_by)
+        if row.voter_id:
+            voter_ids.add(row.voter_id)
     names = _username_map(db, user_ids)
-    return [request_to_public(db, row, viewer=viewer, usernames=names) for row in rows]
+    deleted_ids: set[str] | None = None
+    if viewer is not None and not can_approve_changes(viewer):
+        deleted_ids = _deleted_voter_ids(db, voter_ids)
+    return [
+        request_to_public(
+            db, row, viewer=viewer, usernames=names, deleted_voter_ids=deleted_ids
+        )
+        for row in rows
+    ]
 
 
 MAX_LIST_PAGE = 10_000

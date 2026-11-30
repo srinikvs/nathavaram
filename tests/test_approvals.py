@@ -593,23 +593,35 @@ def test_soft_deleted_voter_redacts_pii_for_submitter(ctx):
     pending = ctx.client.patch(
         f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
     ).json()
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{pending['id']}/reject",
+            headers=manager,
+            json={"review_note": "Called HideMe at 9000000070"},
+        ).status_code
+        == 200
+    )
+    # Soft-delete after reject so the submitter sees a redacted decided request.
     assert ctx.client.delete(f"/api/voters/{voter['voter_id']}", headers=manager).status_code == 200
     viewed = ctx.client.get(f"/api/change-requests/{pending['id']}", headers=user)
     assert viewed.status_code == 200, viewed.text
     body = viewed.json()
     assert body["redacted"] is True
     assert body["voter_id"] == "ZZZ1000070"
-    assert body["status"] == "pending"
+    assert body["status"] == "rejected"
     assert body["payload"] == {}
     assert body["snapshot"] == {}
     assert body["diffs"] == []
+    assert body["review_note"] is None
     assert "HideMe" not in viewed.text
     assert "9000000070" not in viewed.text
+    assert "Called" not in viewed.text
     _web_login(ctx, USER, USER_PW)
     page = ctx.client.get(f"/my-requests/{pending['id']}")
     assert page.status_code == 200
     assert "deleted" in page.text.lower()
     assert "HideMe" not in page.text
+    assert "Called" not in page.text
 
 
 def test_approve_scrubbed_request_returns_410(ctx):
@@ -908,3 +920,131 @@ def test_retention_scrubs_review_note(ctx):
         assert '"_scrubbed"' in row.payload_json
     finally:
         db.close()
+
+
+def test_cancel_by_other_user_never_exposes_payload(ctx):
+    owner = make_user(ctx, USER, USER_PW, role="user")
+    other = make_user(ctx, OTHER, OTHER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000090", first_name="SecretOwner", mobile="9000000090", party="TDP")
+    submitted = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=owner, json={"party": "BJP"}
+    )
+    assert submitted.status_code == 200, submitted.text
+    pending = submitted.json()
+    rid = pending["id"]
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{rid}/approve", headers=manager
+        ).status_code
+        == 200
+    )
+    # API: ownership checked before decided status.
+    api = ctx.client.post(f"/api/change-requests/{rid}/cancel", headers=other)
+    assert api.status_code == 403, api.text
+    assert "SecretOwner" not in api.text and "BJP" not in api.text
+    # Web: forbidden — never a detail page with diffs.
+    _web_login(ctx, OTHER, OTHER_PW)
+    token = csrf_from_page(ctx.client.get("/my-requests").text)
+    web = ctx.client.post(
+        f"/my-requests/{rid}/cancel",
+        data={"csrf_token": token},
+        follow_redirects=False,
+    )
+    assert web.status_code == 403, web.text
+    assert "SecretOwner" not in web.text and "diff-table" not in web.text
+
+
+def test_cancel_decided_own_request_has_no_payload_body(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000091", first_name="KeepPrivate", party="TDP")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    rid = pending["id"]
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{rid}/reject",
+            headers=manager,
+            json={"review_note": "Nope"},
+        ).status_code
+        == 200
+    )
+    api = ctx.client.post(f"/api/change-requests/{rid}/cancel", headers=user)
+    assert api.status_code == 409, api.text
+    assert "KeepPrivate" not in api.text and "payload" not in api.text.lower()
+    _web_login(ctx, USER, USER_PW)
+    token = csrf_from_page(ctx.client.get("/my-requests").text)
+    web = ctx.client.post(
+        f"/my-requests/{rid}/cancel",
+        data={"csrf_token": token},
+        follow_redirects=False,
+    )
+    assert web.status_code == 303
+    assert web.headers["location"].startswith("/my-requests")
+    assert "KeepPrivate" not in web.text and "diff-table" not in web.text
+
+
+def test_cancel_nonexistent_request_is_404(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    api = ctx.client.post("/api/change-requests/999999/cancel", headers=user)
+    assert api.status_code == 404
+    _web_login(ctx, USER, USER_PW)
+    token = csrf_from_page(ctx.client.get("/my-requests").text)
+    web = ctx.client.post(
+        "/my-requests/999999/cancel",
+        data={"csrf_token": token},
+        follow_redirects=False,
+    )
+    assert web.status_code == 404
+    assert "diff-table" not in web.text
+
+
+def test_sync_unexpected_exception_isolates_one_item(ctx):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+
+    from app.constants import DATA_FIELDS
+    from app.services import sync as sync_svc
+
+    # Manager path so successful items apply immediately.
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    a = _admin_create(ctx, voter_id="ZZZ1000092", party="TDP")
+    b = _admin_create(ctx, voter_id="ZZZ1000093", party="TDP")
+    later = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+
+    def _change(row, party):
+        payload = {k: row[k] for k in DATA_FIELDS}
+        payload.update(
+            {
+                "party": party,
+                "updated_at": later,
+                "deleted": False,
+                "base_revision": row["revision"],
+            }
+        )
+        return payload
+
+    real = sync_svc._apply_one
+
+    def sometimes_boom(db, change, device_id, u):
+        if change.voter_id.upper() == "ZZZ1000092":
+            raise ValueError("boom without db")
+        return real(db, change, device_id, u)
+
+    with patch.object(sync_svc, "_apply_one", side_effect=sometimes_boom):
+        pushed = ctx.client.post(
+            "/api/sync/push",
+            headers=manager,
+            json={
+                "device_id": "lab-phone-item-error",
+                "changes": [_change(a, "BJP"), _change(b, "INC")],
+            },
+        )
+    assert pushed.status_code == 200, pushed.text
+    results = {r["voter_id"]: r for r in pushed.json()["results"]}
+    assert results["ZZZ1000092"]["status"] == "validation_error"
+    assert results["ZZZ1000093"]["status"] == "applied"
+    assert ctx.client.get("/api/voters/ZZZ1000092", headers=ctx.auth).json()["party"] == "TDP"
+    assert ctx.client.get("/api/voters/ZZZ1000093", headers=ctx.auth).json()["party"] == "INC"

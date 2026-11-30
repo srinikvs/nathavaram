@@ -54,7 +54,14 @@ def create_app() -> FastAPI:
             seed_admin(db, settings)
             from app.services.approvals import scrub_expired_decided_requests
 
-            scrub_expired_decided_requests(db, settings.request_retention_days)
+            try:
+                scrub_expired_decided_requests(db, settings.request_retention_days)
+            except Exception as exc:
+                logger.error(
+                    "Change-request retention scrub failed operation=retention_scrub "
+                    "exc_type=%s",
+                    type(exc).__name__,
+                )
         finally:
             db.close()
         stop_event = asyncio.Event()

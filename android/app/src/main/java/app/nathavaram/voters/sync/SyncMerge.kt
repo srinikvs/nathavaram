@@ -229,7 +229,15 @@ object SyncMerge {
             pendingServerJson = null,
         )
         if (status == "approved") {
-            return RequestDecision(RequestDecisionKind.APPROVED, store = listOf(cleared))
+            // Adopt the server's current record (refreshed on each pull while pending).
+            val fromServer = decodeServer(local.pendingServerJson)?.let(::fromDto)
+            val stored = (fromServer ?: cleared).copy(
+                dirty = false,
+                pendingChangeRequestId = null,
+                pendingApprovalStatus = null,
+                pendingServerJson = null,
+            )
+            return RequestDecision(RequestDecisionKind.APPROVED, store = listOf(stored))
         }
         if (local.dirty) {
             // Preserve the second offline draft; do not restore over it.
@@ -273,11 +281,22 @@ object SyncMerge {
                 ),
             )
         }
-        val restored = local.pendingServerJson?.let { raw ->
-            runCatching {
-                fromDto(SyncJson.json.decodeFromString(VoterDto.serializer(), raw))
-            }.getOrNull()
-        } ?: cleared.copy(dirty = false)
+        val restored = decodeServer(local.pendingServerJson)?.let(::fromDto)
+        if (restored == null) {
+            // No saved server copy (legacy pending): keep as an unsynced draft with Rejected state.
+            return RequestDecision(
+                RequestDecisionKind.DRAFT_KEPT,
+                store = listOf(cleared.copy(dirty = true)),
+                conflict = ConflictEntity(
+                    voterId = local.voterId,
+                    kind = status,
+                    message = rejectMessage(status, reviewNote),
+                    detectedAt = now,
+                    localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(local)),
+                    serverJson = null,
+                ),
+            )
+        }
         return RequestDecision(
             RequestDecisionKind.RESTORED,
             store = listOf(

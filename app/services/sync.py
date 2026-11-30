@@ -173,6 +173,19 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
             status="server_error",
             message="Temporary server error; retry this change",
         )
+    except Exception as exc:
+        # Unexpected non-DB faults must not 500 the whole batch or poison retries.
+        correlation_id = uuid.uuid4().hex
+        logger.error(
+            "Sync item_error operation=push_change exc_type=%s correlation_id=%s",
+            type(exc).__name__,
+            correlation_id,
+        )
+        return SyncResult(
+            voter_id=key or normalize_voter_id(change.voter_id),
+            status="validation_error",
+            message="This change could not be applied",
+        )
 
 
 def _stale_base(existing: Voter, base_revision: int | None) -> bool:
