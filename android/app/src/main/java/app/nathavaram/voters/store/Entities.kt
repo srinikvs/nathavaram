@@ -56,9 +56,10 @@ data class VoterEntity(
     @ColumnInfo(name = "pending_change_request_id") val pendingChangeRequestId: Long? = null,
     @ColumnInfo(name = "pending_approval_status") val pendingApprovalStatus: String? = null,
     /**
-     * Latest server voter snapshot while a request is pending (refreshed on each pull).
-     * Used to restore after Reject / Cancel. This is a second at-rest copy of voter fields;
-     * the Room database is excluded from Android backup (`allowBackup=false`).
+     * Restore snapshot while a request is pending (refreshed on each pull via
+     * [app.nathavaram.voters.sync.SyncMerge.encodeRestoreSnapshot]). Used after Reject /
+     * Cancel. Room is excluded from Android backup (`allowBackup=false`); SQLCipher (or
+     * equivalent) is still a known follow-up before loading real voter PII at rest.
      */
     @ColumnInfo(name = "pending_server_json") val pendingServerJson: String? = null,
     /**

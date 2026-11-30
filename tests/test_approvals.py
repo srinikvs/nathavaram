@@ -754,13 +754,6 @@ def test_retention_scrubs_old_decided_payloads(ctx):
         db.close()
 
 
-def test_partial_unique_index_declared_on_model():
-    from app.models import VoterChangeRequest
-
-    names = {idx.name for idx in VoterChangeRequest.__table__.indexes}
-    assert "uq_voter_change_requests_pending_voter" in names
-
-
 def test_update_onto_soft_deleted_is_stale_409(ctx):
     user = make_user(ctx, USER, USER_PW, role="user")
     manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
@@ -876,7 +869,10 @@ def test_change_requests_ids_filter(ctx):
 
 
 def test_sync_pending_create_collision_returns_pending_exists(ctx):
-    """Second user create for a voter_id that only has a pending create → pending_exists."""
+    """Second user create for a voter_id that only has a pending create → pending_exists.
+
+    The blocking request id is omitted for the second user (not theirs).
+    """
     from datetime import datetime, timezone
 
     from app.constants import DATA_FIELDS
@@ -911,7 +907,18 @@ def test_sync_pending_create_collision_returns_pending_exists(ctx):
     result = pushed.json()["results"][0]
     assert result["status"] == "pending_exists", result
     assert result["server_record"] is None
-    assert result["change_request_id"] == created.json()["id"]
+    assert result["change_request_id"] is None
+
+    # Owner's own lost-ack style retry still gets their request id.
+    owner_push = ctx.client.post(
+        "/api/sync/push",
+        headers=first,
+        json={"device_id": "lab-phone-owner-retry", "changes": [change]},
+    )
+    assert owner_push.status_code == 200, owner_push.text
+    owner_result = owner_push.json()["results"][0]
+    assert owner_result["status"] == "pending_exists"
+    assert owner_result["change_request_id"] == created.json()["id"]
 
 
 def test_pending_exists_includes_blocking_request_id(ctx):
@@ -1116,7 +1123,64 @@ def test_sync_unexpected_exception_isolates_one_item(ctx):
         )
     assert pushed.status_code == 200, pushed.text
     results = {r["voter_id"]: r for r in pushed.json()["results"]}
-    assert results["ZZZ1000092"]["status"] == "validation_error"
+    assert results["ZZZ1000092"]["status"] == "server_error"
     assert results["ZZZ1000093"]["status"] == "applied"
     assert ctx.client.get("/api/voters/ZZZ1000092", headers=ctx.auth).json()["party"] == "TDP"
     assert ctx.client.get("/api/voters/ZZZ1000093", headers=ctx.auth).json()["party"] == "INC"
+
+
+def test_create_then_approve_then_soft_delete_redacts_for_submitter(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    created = ctx.client.post(
+        "/api/voters",
+        headers=user,
+        json=voter_payload(voter_id="ZZZ1000094", first_name="CreatePii", mobile="9000000094"),
+    )
+    assert created.status_code == 200, created.text
+    rid = created.json()["id"]
+    assert (
+        ctx.client.post(f"/api/change-requests/{rid}/approve", headers=manager).status_code == 200
+    )
+    assert ctx.client.delete("/api/voters/ZZZ1000094", headers=manager).status_code == 200
+    viewed = ctx.client.get(f"/api/change-requests/{rid}", headers=user)
+    assert viewed.status_code == 200, viewed.text
+    body = viewed.json()
+    assert body["redacted"] is True
+    assert body["payload"] == {}
+    assert body["snapshot"] == {}
+    assert body["diffs"] == []
+    assert "CreatePii" not in viewed.text
+    assert "9000000094" not in viewed.text
+    _web_login(ctx, USER, USER_PW)
+    page = ctx.client.get(f"/my-requests/{rid}")
+    assert page.status_code == 200
+    assert "CreatePii" not in page.text
+
+
+def test_partial_unique_index_matches_migration_0014():
+    """Model index name, columns, uniqueness, and WHERE must match alembic 0014."""
+    from pathlib import Path
+
+    from sqlalchemy import Index
+
+    from app.models import VoterChangeRequest
+
+    model_idx = next(
+        a
+        for a in VoterChangeRequest.__table_args__
+        if isinstance(a, Index) and a.name == "uq_voter_change_requests_pending_voter"
+    )
+    assert model_idx.unique is True
+    assert [c.name for c in model_idx.columns] == ["voter_id"]
+    sqlite_where = str(model_idx.dialect_options["sqlite"]["where"])
+    pg_where = str(model_idx.dialect_options["postgresql"]["where"])
+    predicate = "status = 'pending' AND voter_id IS NOT NULL"
+    assert predicate in sqlite_where
+    assert predicate in pg_where
+
+    migration = Path("alembic/versions/0014_voter_change_requests.py").read_text()
+    assert '"uq_voter_change_requests_pending_voter"' in migration
+    assert '["voter_id"]' in migration
+    assert predicate in migration
+    assert "unique=True" in migration

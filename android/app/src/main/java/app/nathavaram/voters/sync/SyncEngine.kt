@@ -165,7 +165,8 @@ class SyncEngine(
         if (decision.kind == PushKind.APPLIED) conflictDao.delete(voterId)
         when (decision.kind) {
             PushKind.APPLIED, PushKind.PENDING_APPROVAL -> tally.applied++
-            PushKind.CONFLICT, PushKind.FORBIDDEN, PushKind.PENDING_EXISTS -> tally.conflicts++
+            PushKind.CONFLICT, PushKind.CONFLICT_DRAFT_KEPT, PushKind.FORBIDDEN, PushKind.PENDING_EXISTS ->
+                tally.conflicts++
             PushKind.VALIDATION_ERROR -> tally.validationErrors++
             PushKind.SERVER_ERROR -> tally.serverErrors++
             PushKind.UNKNOWN -> Unit

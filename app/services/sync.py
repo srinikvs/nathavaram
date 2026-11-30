@@ -183,17 +183,18 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
             message="Temporary server error; retry this change",
         )
     except Exception as exc:
-        # Unexpected non-DB faults must not 500 the whole batch or poison retries.
+        # Unexpected non-DB faults must not 500 the whole batch. Treat as retryable
+        # server_error (not validation_error) so the phone keeps the draft dirty.
         correlation_id = uuid.uuid4().hex
         logger.error(
-            "Sync item_error operation=push_change exc_type=%s correlation_id=%s",
+            "Sync server_error operation=push_change_unexpected exc_type=%s correlation_id=%s",
             type(exc).__name__,
             correlation_id,
         )
         return SyncResult(
             voter_id=key or normalize_voter_id(change.voter_id),
-            status="validation_error",
-            message="This change could not be applied",
+            status="server_error",
+            message="Temporary server error; retry this change",
         )
 
 
@@ -217,17 +218,22 @@ def _pending_exists_result(
 ) -> SyncResult:
     """pending_exists for any collision, with or without an existing voter row.
 
-    Always includes the blocking request id when found so a lost-ack client can link.
+    Include ``change_request_id`` only when the blocking request belongs to the caller
+    (or the caller is a Manager/Admin). Never leak another user's request id.
     """
     pending = approval_svc.find_pending_for_voter(db, voter_id or None)
     existing = db.get(Voter, voter_id) if voter_id else None
+    request_id = None
+    if pending is not None:
+        if pending.submitted_by == user.id or approval_svc.can_approve_changes(user):
+            request_id = pending.id
     return SyncResult(
         voter_id=voter_id,
         status="pending_exists",
         message=message,
         server_revision=existing.revision if existing is not None else None,
         server_record=_visible_record(existing, user) if existing is not None else None,
-        change_request_id=pending.id if pending is not None else None,
+        change_request_id=request_id,
     )
 
 

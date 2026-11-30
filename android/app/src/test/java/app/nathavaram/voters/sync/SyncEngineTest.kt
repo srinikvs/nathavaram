@@ -213,7 +213,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun `pending_exists without server record keeps dirty and does not clear on later syncs`() = runBlocking {
+    fun `pending_exists lost-ack with owned id links and stops re-push`() = runBlocking {
         val dao = db.voterDao()
         dao.upsert(
             Fixtures.entity(VOTER_1, "CreateMe", dirty = true, updatedAt = T3, revision = 0)
@@ -234,7 +234,6 @@ class SyncEngineTest {
                 ),
             )
         }
-        // First sync: lost-ack style pending_exists with request id → link, stop re-pushing.
         engine().run()
         val linked = dao.get(VOTER_1)!!
         assertEquals(44L, linked.pendingChangeRequestId)
@@ -247,6 +246,104 @@ class SyncEngineTest {
         engine().run()
         assertEquals("no re-push loop after linking the blocking request", 1, api.pushRequests.size)
         assertTrue(dao.get(VOTER_1)!!.dirty.not())
+    }
+
+    @Test
+    fun `edit while pending then pending_exists keeps draft dirty through approve`() = runBlocking {
+        val dao = db.voterDao()
+        val serverJson = SyncJson.json.encodeToString(
+            VoterDto.serializer(),
+            Fixtures.dto(firstName = "ServerA", party = "TDP", revision = 2),
+        )
+        // Draft B: localRevision 3 > pendingSubmittedRevision 2, already linked to request 201.
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "DraftB", dirty = true, updatedAt = T3, party = "INC", revision = 2)
+                .copy(
+                    localRevision = 3L,
+                    pendingSubmittedRevision = 2L,
+                    pendingChangeRequestId = 201L,
+                    pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                    pendingServerJson = serverJson,
+                ),
+        )
+        api.onPush = {
+            PushResponse(
+                FakeSyncApi.SERVER_TIME,
+                2,
+                listOf(
+                    PushResult(
+                        voterId = VOTER_1,
+                        status = ResultStatus.PENDING_EXISTS,
+                        message = "already pending",
+                        serverRevision = 2,
+                        serverRecord = Fixtures.dto(firstName = "ServerA", revision = 2),
+                        changeRequestId = 201L,
+                    ),
+                ),
+            )
+        }
+        engine().run()
+        val afterExists = dao.get(VOTER_1)!!
+        assertTrue(afterExists.dirty)
+        assertEquals("DraftB", afterExists.firstName)
+        assertEquals(2L, afterExists.pendingSubmittedRevision)
+        assertEquals(201L, afterExists.pendingChangeRequestId)
+
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        api.myRequests = ChangeRequestPageDto(items = listOf(ChangeRequestDto(201L, "approved")))
+        engine().run()
+        val afterApprove = dao.get(VOTER_1)!!
+        assertEquals("DraftB", afterApprove.firstName)
+        assertTrue(afterApprove.dirty)
+        assertNull(afterApprove.pendingChangeRequestId)
+        assertEquals(SyncMerge.APPROVED_NEWER_EDIT_NOTE, db.conflictDao().get(VOTER_1)!!.message)
+    }
+
+    @Test
+    fun `edit while pending then pending_exists keeps draft dirty through reject`() = runBlocking {
+        val dao = db.voterDao()
+        val serverJson = SyncJson.json.encodeToString(
+            VoterDto.serializer(),
+            Fixtures.dto(firstName = "ServerA", party = "TDP", revision = 2),
+        )
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "DraftB", dirty = true, updatedAt = T3, party = "INC", revision = 2)
+                .copy(
+                    localRevision = 3L,
+                    pendingSubmittedRevision = 2L,
+                    pendingChangeRequestId = 202L,
+                    pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                    pendingServerJson = serverJson,
+                ),
+        )
+        api.onPush = {
+            PushResponse(
+                FakeSyncApi.SERVER_TIME,
+                2,
+                listOf(
+                    PushResult(
+                        voterId = VOTER_1,
+                        status = ResultStatus.PENDING_EXISTS,
+                        message = "already pending",
+                        changeRequestId = 202L,
+                        serverRecord = Fixtures.dto(firstName = "ServerA", revision = 2),
+                    ),
+                ),
+            )
+        }
+        engine().run()
+        assertTrue(dao.get(VOTER_1)!!.dirty)
+        assertEquals(2L, dao.get(VOTER_1)!!.pendingSubmittedRevision)
+
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        api.myRequests = ChangeRequestPageDto(
+            items = listOf(ChangeRequestDto(202L, "rejected", reviewNote = "Nope")),
+        )
+        engine().run()
+        val afterReject = dao.get(VOTER_1)!!
+        assertEquals("DraftB", afterReject.firstName)
+        assertTrue(afterReject.dirty)
+        assertNull(afterReject.pendingChangeRequestId)
     }
 
     @Test

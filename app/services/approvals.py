@@ -37,7 +37,7 @@ from app.services.voters import (
     UNRECOVERABLE_VOTER_ID_MESSAGE,
     SOFT_DELETED_VOTER_ID_MESSAGE,
 )
-from app.validation import dump_dt, local_label
+from app.validation import dump_dt, local_label, parse_dt
 
 logger = logging.getLogger("nathavaram.approvals")
 
@@ -82,6 +82,8 @@ SCRUBBED_MARKER = {"_scrubbed": True, "note": "voter hard-deleted"}
 SCRUBBED_MESSAGE = "This change request was scrubbed after the voter was permanently deleted"
 HARD_DELETE_CANCEL_NOTE = "Cancelled: voter permanently deleted"
 PENDING_EXISTS_FIELD = "pending_exists"
+# Non-user actor recorded when hard-delete cancels/scrubs pending requests.
+SYSTEM_REVIEWER_ID = "system"
 
 
 def _now() -> str:
@@ -178,6 +180,7 @@ def scrub_change_requests_for_voters(db: Session, voter_ids: list[str]) -> int:
         if row.status == STATUS_PENDING:
             row.status = STATUS_CANCELLED
             row.reviewed_at = now
+            row.reviewed_by = SYSTEM_REVIEWER_ID
             row.review_note = HARD_DELETE_CANCEL_NOTE
         else:
             row.review_note = None
@@ -211,6 +214,8 @@ def scrub_expired_decided_requests(db: Session, retention_days: int) -> int:
                         VoterChangeRequest.reviewed_at, VoterChangeRequest.submitted_at
                     )
                     < cutoff,
+                    # Skip rows already retention-/hard-delete scrubbed.
+                    VoterChangeRequest.payload_json != scrubbed,
                 )
                 .order_by(VoterChangeRequest.id.asc())
                 .limit(RETENTION_SCRUB_BATCH)
@@ -592,18 +597,22 @@ def _username_map(db: Session, user_ids: set[str]) -> dict[str, str]:
     return {u.id: u.username for u in rows}
 
 
-def _voter_is_deleted_for_viewer(db: Session, row: VoterChangeRequest) -> bool:
-    """True when the linked voter is soft- or hard-deleted.
-
-    A missing voter (typical for a pending create) is not treated as deleted —
-    the submitter still needs to see their proposed payload.
-    """
+def _voter_deleted_at(db: Session, row: VoterChangeRequest) -> str | None:
+    """``deleted_at`` of the linked voter, or None when missing / still active."""
     if not row.voter_id:
-        return False
+        return None
     voter = db.get(Voter, normalize_voter_id(row.voter_id))
     if voter is None:
-        return False
-    return voter.deleted_at is not None
+        return None
+    return voter.deleted_at
+
+
+def _submitted_before_deletion(submitted_at: str, deleted_at: str) -> bool:
+    """True when the request was filed before the voter was soft-/hard-deleted."""
+    try:
+        return parse_dt(submitted_at) < parse_dt(deleted_at)
+    except (TypeError, ValueError):
+        return True
 
 
 def request_to_public(
@@ -612,25 +621,27 @@ def request_to_public(
     *,
     viewer: User | None = None,
     usernames: dict[str, str] | None = None,
-    deleted_voter_ids: set[str] | None = None,
+    deleted_voter_times: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     names = usernames or _username_map(
         db, {row.submitted_by, *([row.reviewed_by] if row.reviewed_by else [])}
     )
     raw_payload = _decode(row.payload_json)
     raw_snapshot = _decode(row.snapshot_json)
-    # Non-managers must not see personal fields of a soft-/hard-deleted voter via their request.
-    # Scrubbed markers have no PII — keep them visible so audit clients can tell why data is gone.
-    # Pending creates keep their payload even when a hard-deleted tombstone still occupies the id.
-    if deleted_voter_ids is not None:
-        voter_deleted = bool(row.voter_id and normalize_voter_id(row.voter_id) in deleted_voter_ids)
+    # Non-managers must not see personal fields of a soft-/hard-deleted voter via their
+    # request (including creates that were approved then deleted). A create submitted
+    # after a hard-delete tombstone keeps its payload (submitted_at >= deleted_at).
+    if deleted_voter_times is not None:
+        deleted_at = (
+            deleted_voter_times.get(normalize_voter_id(row.voter_id)) if row.voter_id else None
+        )
     else:
-        voter_deleted = _voter_is_deleted_for_viewer(db, row)
+        deleted_at = _voter_deleted_at(db, row)
     redact = (
         viewer is not None
         and not can_approve_changes(viewer)
-        and row.action != ACTION_CREATE
-        and voter_deleted
+        and deleted_at is not None
+        and _submitted_before_deletion(row.submitted_at, deleted_at)
         and not is_scrubbed_payload(raw_payload)
     )
     if redact:
@@ -645,7 +656,7 @@ def request_to_public(
             "submitted_by_username": names.get(row.submitted_by, row.submitted_by),
             "submitted_at": row.submitted_at,
             "reviewed_by": row.reviewed_by,
-            "reviewed_by_username": names.get(row.reviewed_by) if row.reviewed_by else None,
+            "reviewed_by_username": _reviewer_username(names, row.reviewed_by),
             "reviewed_at": row.reviewed_at,
             # Free-text notes can hold names/mobiles — hide with the payload.
             "review_note": None,
@@ -665,7 +676,7 @@ def request_to_public(
         "submitted_by_username": names.get(row.submitted_by, row.submitted_by),
         "submitted_at": row.submitted_at,
         "reviewed_by": row.reviewed_by,
-        "reviewed_by_username": names.get(row.reviewed_by) if row.reviewed_by else None,
+        "reviewed_by_username": _reviewer_username(names, row.reviewed_by),
         "reviewed_at": row.reviewed_at,
         "review_note": row.review_note,
         "diffs": [
@@ -681,18 +692,26 @@ def request_to_public(
     }
 
 
-def _deleted_voter_ids(db: Session, voter_ids: set[str]) -> set[str]:
-    """Voter ids that are soft- or hard-deleted (one query for list redaction)."""
+def _reviewer_username(names: dict[str, str], reviewed_by: str | None) -> str | None:
+    if reviewed_by is None:
+        return None
+    if reviewed_by == SYSTEM_REVIEWER_ID:
+        return "System"
+    return names.get(reviewed_by)
+
+
+def _deleted_voter_times(db: Session, voter_ids: set[str]) -> dict[str, str]:
+    """voter_id → deleted_at for soft-/hard-deleted voters (list redaction)."""
     cleaned = {normalize_voter_id(v) for v in voter_ids if v}
     if not cleaned:
-        return set()
-    rows = db.scalars(
-        select(Voter.voter_id).where(
+        return {}
+    rows = db.execute(
+        select(Voter.voter_id, Voter.deleted_at).where(
             Voter.voter_id.in_(cleaned),
             Voter.deleted_at.is_not(None),
         )
     ).all()
-    return set(rows)
+    return {vid: deleted_at for vid, deleted_at in rows if deleted_at}
 
 
 def requests_to_public(
@@ -708,12 +727,12 @@ def requests_to_public(
         if row.voter_id:
             voter_ids.add(row.voter_id)
     names = _username_map(db, user_ids)
-    deleted_ids: set[str] | None = None
+    deleted_times: dict[str, str] | None = None
     if viewer is not None and not can_approve_changes(viewer):
-        deleted_ids = _deleted_voter_ids(db, voter_ids)
+        deleted_times = _deleted_voter_times(db, voter_ids)
     return [
         request_to_public(
-            db, row, viewer=viewer, usernames=names, deleted_voter_ids=deleted_ids
+            db, row, viewer=viewer, usernames=names, deleted_voter_times=deleted_times
         )
         for row in rows
     ]

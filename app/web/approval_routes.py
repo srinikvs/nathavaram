@@ -108,6 +108,42 @@ def _parse_page(request: Request) -> int:
         return 1
 
 
+def _list_context(
+    *,
+    user,
+    title: str,
+    mine_only: bool,
+    status: str | None,
+    items: list,
+    total: int,
+    page: int,
+    notice: str | None,
+    error: str | None,
+) -> dict:
+    """Shared template keys for Approvals / My requests list renders."""
+    return {
+        "user": user,
+        "title": title,
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": PAGE_SIZE,
+        "has_prev": page > 1 and total > 0,
+        "has_next": page * PAGE_SIZE < total,
+        "status": status or "",
+        "status_filters": STATUS_FILTERS,
+        "mine_only": mine_only,
+        "notice": notice,
+        "error": error,
+        "pending_label": approval_svc.PENDING_STATUS_LABEL,
+        "approve_label": approval_svc.APPROVE_LABEL,
+        "reject_label": approval_svc.REJECT_LABEL,
+        "submitter_role": approval_svc.ROLE_SUBMITTER_LABEL,
+        "reviewer_role": approval_svc.ROLE_REVIEWER_LABEL,
+        "list_base": "/my-requests" if mine_only else "/approvals",
+    }
+
+
 def _list_page(
     request: Request,
     db: Session,
@@ -126,27 +162,17 @@ def _list_page(
         return render(
             request,
             "approvals/list.html",
-            {
-                "user": user,
-                "title": title,
-                "items": [],
-                "total": 0,
-                "page": 1,
-                "page_size": PAGE_SIZE,
-                "has_prev": False,
-                "has_next": False,
-                "status": status,
-                "status_filters": STATUS_FILTERS,
-                "mine_only": mine_only,
-                "notice": notice,
-                "error": "Unknown status filter",
-                "pending_label": approval_svc.PENDING_STATUS_LABEL,
-                "approve_label": approval_svc.APPROVE_LABEL,
-                "reject_label": approval_svc.REJECT_LABEL,
-                "submitter_role": approval_svc.ROLE_SUBMITTER_LABEL,
-                "reviewer_role": approval_svc.ROLE_REVIEWER_LABEL,
-                "list_base": "/my-requests" if mine_only else "/approvals",
-            },
+            _list_context(
+                user=user,
+                title=title,
+                mine_only=mine_only,
+                status=status,
+                items=[],
+                total=0,
+                page=1,
+                notice=notice,
+                error="Unknown status filter",
+            ),
             status_code=400,
         )
     try:
@@ -163,27 +189,17 @@ def _list_page(
         return render(
             request,
             "approvals/list.html",
-            {
-                "user": user,
-                "title": title,
-                "items": [],
-                "total": 0,
-                "page": page,
-                "page_size": PAGE_SIZE,
-                "has_prev": False,
-                "has_next": False,
-                "status": status or "",
-                "status_filters": STATUS_FILTERS,
-                "mine_only": mine_only,
-                "notice": notice,
-                "error": exc.message,
-                "pending_label": approval_svc.PENDING_STATUS_LABEL,
-                "approve_label": approval_svc.APPROVE_LABEL,
-                "reject_label": approval_svc.REJECT_LABEL,
-                "submitter_role": approval_svc.ROLE_SUBMITTER_LABEL,
-                "reviewer_role": approval_svc.ROLE_REVIEWER_LABEL,
-                "list_base": "/my-requests" if mine_only else "/approvals",
-            },
+            _list_context(
+                user=user,
+                title=title,
+                mine_only=mine_only,
+                status=status,
+                items=[],
+                total=0,
+                page=page,
+                notice=notice,
+                error=exc.message,
+            ),
             status_code=exc.status_code,
         )
     publics = approval_svc.requests_to_public(db, rows, viewer=user)
@@ -192,31 +208,20 @@ def _list_page(
         public["status_label"] = _status_label(str(public["status"]))
         public["action_label"] = _action_label(str(public["action"]))
         items.append(public)
-    page_count = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE) if total else 1
     return render(
         request,
         "approvals/list.html",
-        {
-            "user": user,
-            "title": title,
-            "items": items,
-            "total": total,
-            "page": page,
-            "page_size": PAGE_SIZE,
-            "has_prev": page > 1,
-            "has_next": page * PAGE_SIZE < total,
-            "status": status or "",
-            "status_filters": STATUS_FILTERS,
-            "mine_only": mine_only,
-            "notice": notice,
-            "error": error,
-            "pending_label": approval_svc.PENDING_STATUS_LABEL,
-            "approve_label": approval_svc.APPROVE_LABEL,
-            "reject_label": approval_svc.REJECT_LABEL,
-            "submitter_role": approval_svc.ROLE_SUBMITTER_LABEL,
-            "reviewer_role": approval_svc.ROLE_REVIEWER_LABEL,
-            "list_base": "/my-requests" if mine_only else "/approvals",
-        },
+        _list_context(
+            user=user,
+            title=title,
+            mine_only=mine_only,
+            status=status,
+            items=items,
+            total=total,
+            page=page,
+            notice=notice,
+            error=error,
+        ),
         status_code=status_code,
     )
 

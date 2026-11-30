@@ -57,6 +57,11 @@ Sync behavior:
 - If the phone clock differs from `server_time` by more than 5 minutes, the search screen shows a warning.
 - HTTP 403 with code `password_change_required` (at `detail.code` or top-level `code`) is a forced password change, not a generic error. Login or sync stops (no retry), sign-in and the search screen show a message to change the password on the web change-password page and sign in again, and the flag clears on the next successful sync or sign-in. There is no in-app change-password screen. Any other 403 stays a plain HTTP error. Parsing is in `net/PasswordChangeRequired.kt`, text in `ui/ErrorMessages.kt`.
 
+## Local database version
+
+Room schema is **version 7** (`local_revision` / `pending_submitted_revision` for compare-and-set
+against server-driven writes). Migrations 1→2 … 6→7 are registered in `VotersApp`.
+
 ## Upgrading the local database (v2 → v3)
 
 `Migrations.MIGRATION_2_3` rebuilds the `voters` table so `voter_id` is the primary key, mirroring server migration `0007`: `bs_no_2024`, `surname`, `c_city` become `booth_s_no`, `last_name`, `current_city`; `address` becomes `street` with a leading `H.No <n>,` split into `house_no`; `panchayath` and `mandal` are added; `gender`, `permanent_address` and `profession` are **dropped** (their values are not kept). Dirty rows keep their flag and revision, so pending edits still sync. If two rows ever shared a `voter_id` the newest `updated_at` is kept. The `conflicts` review notes are cleared because they were stored in the old shape. This app version needs the server version that has migration `0007`; an older app cannot sync with it.
