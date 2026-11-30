@@ -678,4 +678,115 @@ class SyncEngineTest {
 
         assertFalse(engine().run().clockSkew)
     }
+
+    @Test
+    fun `stale-snapshot approve keeps submitted values until pull applies server row`() = runBlocking {
+        val dao = db.voterDao()
+        // pendingServerJson is the pre-approval server row (stale), not the approved result.
+        val staleJson = SyncJson.json.encodeToString(
+            VoterDto.serializer(),
+            Fixtures.dto(firstName = "StaleOld", party = "TDP", revision = 2),
+        )
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "SubmittedEdit", dirty = false, updatedAt = T2, party = "BJP", revision = 2)
+                .copy(
+                    localRevision = 4L,
+                    pendingSubmittedRevision = 4L,
+                    pendingChangeRequestId = 70L,
+                    pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                    pendingServerJson = staleJson,
+                ),
+        )
+        api.myRequests = ChangeRequestPageDto(items = listOf(ChangeRequestDto(70L, "approved")))
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        // No pull page yet — simulate failed/empty pull after settle.
+        api.pages.clear()
+        engine().run()
+        val afterApprove = dao.get(VOTER_1)!!
+        assertEquals("SubmittedEdit", afterApprove.firstName)
+        assertEquals("BJP", afterApprove.party)
+        assertFalse(afterApprove.dirty)
+        assertNull(afterApprove.pendingChangeRequestId)
+        assertNull(afterApprove.pendingServerJson)
+
+        // Next sync pull delivers the authoritative approved row.
+        api.pages += page(
+            Fixtures.dto(firstName = "ApprovedNorm", party = "BJP", revision = 11, updatedAt = T3),
+            hasMore = false,
+            serverRevision = 11,
+        )
+        dao.putState(SyncStateEntity(serverRevision = 0))
+        engine().run()
+        val afterPull = dao.get(VOTER_1)!!
+        assertEquals("ApprovedNorm", afterPull.firstName)
+        assertEquals(11L, afterPull.revision)
+        assertFalse(afterPull.dirty)
+    }
+
+    @Test
+    fun `absent pending id clears after consecutive successful misses`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "PendingMe", dirty = false, revision = 2)
+                .copy(
+                    pendingChangeRequestId = 404L,
+                    pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                    pendingSubmittedRevision = 1L,
+                    pendingAbsentCount = 0,
+                ),
+        )
+        api.myRequests = ChangeRequestPageDto(items = emptyList())
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        engine().run()
+        assertEquals(1, dao.get(VOTER_1)!!.pendingAbsentCount)
+        assertEquals(404L, dao.get(VOTER_1)!!.pendingChangeRequestId)
+
+        engine().run()
+        val cleared = dao.get(VOTER_1)!!
+        assertNull(cleared.pendingChangeRequestId)
+        assertEquals(0, cleared.pendingAbsentCount)
+        assertEquals(SyncMerge.PENDING_STATUS_UNKNOWN_NOTE, db.conflictDao().get(VOTER_1)!!.message)
+    }
+
+    @Test
+    fun `settle fetch failure increments settleErrors and leaves pending intact`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "PendingMe", dirty = false, revision = 2)
+                .copy(pendingChangeRequestId = 55L, pendingApprovalStatus = ResultStatus.PENDING_APPROVAL),
+        )
+        api.onMyRequests = { throw java.io.IOException("network down") }
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        val summary = engine().run()
+        assertEquals(1, summary.settleErrors)
+        assertEquals(55L, dao.get(VOTER_1)!!.pendingChangeRequestId)
+    }
+
+    @Test
+    fun `pending refresh chunks request ids above 100`() = runBlocking {
+        val dao = db.voterDao()
+        val ids = (1L..101L).toList()
+        for (id in ids) {
+            val voterId = "ZZZ%07d".format(id)
+            dao.upsert(
+                Fixtures.entity(voterId, "P$id", dirty = false, revision = 1)
+                    .copy(
+                        pendingChangeRequestId = id,
+                        pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                    ),
+            )
+        }
+        api.onMyRequests = { requested ->
+            ChangeRequestPageDto(
+                items = (requested ?: emptyList()).map { ChangeRequestDto(it, "pending") },
+            )
+        }
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 1, emptyList()) }
+        engine().run()
+        assertEquals(2, api.requestedIds.size)
+        assertEquals(100, api.requestedIds[0]!!.size)
+        assertEquals(1, api.requestedIds[1]!!.size)
+        val seen = api.requestedIds.mapNotNull { it }.flatten().toSet()
+        assertEquals(ids.toSet(), seen)
+    }
 }

@@ -183,8 +183,10 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
             message="Temporary server error; retry this change",
         )
     except Exception as exc:
-        # Unexpected non-DB faults must not 500 the whole batch. Treat as retryable
-        # server_error (not validation_error) so the phone keeps the draft dirty.
+        # Unexpected non-DB faults must not 500 the whole batch. Mapped to server_error so the
+        # phone keeps the draft dirty and retries. Deterministic bugs will retry forever until
+        # fixed — operators watch logs for operation=push_change_unexpected + exc_type +
+        # correlation_id (PII-free). SQLAlchemyError stays on its own branch above.
         correlation_id = uuid.uuid4().hex
         logger.error(
             "Sync server_error operation=push_change_unexpected exc_type=%s correlation_id=%s",

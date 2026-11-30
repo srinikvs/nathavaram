@@ -52,6 +52,13 @@ object SyncMerge {
     const val APPROVED_NEWER_EDIT_NOTE =
         "Approved, but your newer edit was kept — review and resubmit."
 
+    /** Shown when a pending request id is missing from successive settle responses. */
+    const val PENDING_STATUS_UNKNOWN_NOTE =
+        "Pending request status unknown — check My requests on the web, then sync again."
+
+    /** Consecutive successful settle responses without this request id before clearing. */
+    const val PENDING_ABSENT_LIMIT = 2
+
     private val DIGIT_RUN = Regex("""\d{4,}""")
 
     fun toPushChange(e: VoterEntity): PushChange = PushChange(
@@ -293,6 +300,7 @@ object SyncMerge {
             pendingApprovalStatus = null,
             pendingServerJson = null,
             pendingSubmittedRevision = null,
+            pendingAbsentCount = 0,
         )
 
         if (status == "approved") {
@@ -304,15 +312,12 @@ object SyncMerge {
                 localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(local)),
                 serverJson = local.pendingServerJson,
             )
-            val fromServer = decodeServer(local.pendingServerJson)?.let {
-                fromDto(it, local.localRevision)
-            }
-            val matched = (fromServer ?: clearedMarkers.copy(dirty = true)).copy(
-                dirty = fromServer == null, // no snapshot: stay dirty until pull confirms
-                pendingChangeRequestId = null,
-                pendingApprovalStatus = null,
-                pendingServerJson = null,
-                pendingSubmittedRevision = null,
+            // #70: never write pendingServerJson as committed — it predates the approval.
+            // Clear markers only; keep the submitted local field values until pull applies
+            // the authoritative approved row (dirty=false so pull can overwrite).
+            val matched = clearedMarkers.copy(
+                dirty = false,
+                pendingAbsentCount = 0,
             )
             // SyncCas also refuses approve when local.dirty (#68), even if revisions match.
             return SyncCas.Proposal(

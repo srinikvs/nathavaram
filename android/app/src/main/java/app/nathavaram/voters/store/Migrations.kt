@@ -151,6 +151,20 @@ object Migrations {
         db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_submitted_revision` INTEGER")
     }
 
+    /**
+     * v7 -> v8. Count consecutive settle responses that omit a pending request id
+     * so stuck Pending markers clear after [app.nathavaram.voters.sync.SyncMerge.PENDING_ABSENT_LIMIT].
+     */
+    val MIGRATION_7_8: Migration = object : Migration(7, 8) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            migrateV7ToV8(db)
+        }
+    }
+
+    internal fun migrateV7ToV8(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_absent_count` INTEGER NOT NULL DEFAULT 0")
+    }
+
     private const val HOUSE_PREFIX = "H.No "
     private const val HOUSE_NO_MAX = 64
 

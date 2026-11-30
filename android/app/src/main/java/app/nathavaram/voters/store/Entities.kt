@@ -67,6 +67,11 @@ data class VoterEntity(
      * Approve/reject CAS against this so a newer local edit (higher [localRevision]) is kept.
      */
     @ColumnInfo(name = "pending_submitted_revision") val pendingSubmittedRevision: Long? = null,
+    /**
+     * Consecutive successful settle responses that omitted [pendingChangeRequestId].
+     * After [app.nathavaram.voters.sync.SyncMerge.PENDING_ABSENT_LIMIT], markers clear with a note.
+     */
+    @ColumnInfo(name = "pending_absent_count", defaultValue = "0") val pendingAbsentCount: Int = 0,
 )
 
 /** Lightweight projection for compare-and-set captures before a pull. */

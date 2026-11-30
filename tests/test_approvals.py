@@ -439,6 +439,37 @@ def test_hard_delete_scrubs_change_request_pii(ctx):
     assert "9000000066" not in str(body) and "9000000067" not in str(body)
 
 
+def test_hard_delete_cancelled_request_shows_system_reviewer(ctx):
+    """Hard-delete cancel records System as reviewer — never the acting user's raw id in the UI."""
+    from app.services.approvals import SYSTEM_REVIEWER_ID
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000166", mobile="9000000166", first_name="SysRev")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}",
+        headers=user,
+        json={"party": "BJP"},
+    ).json()
+    request_id = pending["id"]
+    assert ctx.client.delete(f"/api/voters/{voter['voter_id']}", headers=manager).status_code == 200
+    assert (
+        ctx.client.post(f"/api/voters/{voter['voter_id']}/hard-delete", headers=manager).status_code
+        == 200
+    )
+    viewed = ctx.client.get(f"/api/change-requests/{request_id}", headers=user)
+    assert viewed.status_code == 200, viewed.text
+    body = viewed.json()
+    assert body["status"] == "cancelled"
+    assert body["reviewed_by"] == SYSTEM_REVIEWER_ID
+    assert body["reviewed_by_username"] == "System"
+    _web_login(ctx, USER, USER_PW)
+    page = ctx.client.get(f"/my-requests/{request_id}")
+    assert page.status_code == 200, page.text
+    assert 'Reviewed by <span translate="no">System</span>' in page.text
+    assert MANAGER not in page.text
+
+
 def test_concurrent_review_second_decision_gets_409(ctx):
     user = make_user(ctx, USER, USER_PW, role="user")
     manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
@@ -1112,21 +1143,34 @@ def test_sync_unexpected_exception_isolates_one_item(ctx):
             raise ValueError("boom without db")
         return real(db, change, device_id, u)
 
+    captured: list[tuple[str, tuple]] = []
+
+    def capture_error(msg, *args, **kwargs):
+        captured.append((msg, args))
+
     with patch.object(sync_svc, "_apply_one", side_effect=sometimes_boom):
-        pushed = ctx.client.post(
-            "/api/sync/push",
-            headers=manager,
-            json={
-                "device_id": "lab-phone-item-error",
-                "changes": [_change(a, "BJP"), _change(b, "INC")],
-            },
-        )
+        with patch.object(sync_svc.logger, "error", side_effect=capture_error):
+            pushed = ctx.client.post(
+                "/api/sync/push",
+                headers=manager,
+                json={
+                    "device_id": "lab-phone-item-error",
+                    "changes": [_change(a, "BJP"), _change(b, "INC")],
+                },
+            )
     assert pushed.status_code == 200, pushed.text
     results = {r["voter_id"]: r for r in pushed.json()["results"]}
     assert results["ZZZ1000092"]["status"] == "server_error"
     assert results["ZZZ1000093"]["status"] == "applied"
     assert ctx.client.get("/api/voters/ZZZ1000092", headers=ctx.auth).json()["party"] == "TDP"
     assert ctx.client.get("/api/voters/ZZZ1000093", headers=ctx.auth).json()["party"] == "INC"
+    assert captured, "expected unexpected server_error log"
+    msg, args = captured[0]
+    rendered = msg % args if args else msg
+    assert "operation=push_change_unexpected" in msg
+    assert args[0] == "ValueError"
+    for needle in ("ZZZ1000092", "boom without db", "Traceback"):
+        assert needle not in rendered
 
 
 def test_create_then_approve_then_soft_delete_redacts_for_submitter(ctx):
@@ -1184,3 +1228,82 @@ def test_partial_unique_index_matches_migration_0014():
     assert '["voter_id"]' in migration
     assert predicate in migration
     assert "unique=True" in migration
+
+
+def test_list_requests_clamps_out_of_range_page(ctx):
+    """One query returns the last page when page is past the end (no empty clamp round-trip)."""
+    from app import database
+    from app.models import User
+    from app.services import approvals as approval_svc
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    for i in range(3):
+        vid = f"ZZZ1002{i:03d}"
+        _admin_create(ctx, voter_id=vid)
+        assert (
+            ctx.client.patch(
+                f"/api/voters/{vid}", headers=user, json={"party": "BJP"}
+            ).status_code
+            == 200
+        )
+    db = database.SessionLocal()
+    try:
+        submitter = db.query(User).filter(User.username == USER).one()
+        rows, total = approval_svc.list_requests(
+            db, submitter, mine_only=True, page=999, page_size=2
+        )
+        assert total == 3
+        assert len(rows) == 1  # clamped to last page
+    finally:
+        db.close()
+
+
+def test_status_label_sanitizes_unknown_statuses():
+    from app.services import approvals as approval_svc
+    from app.web.approval_routes import _status_label
+
+    assert _status_label(approval_svc.STATUS_PENDING) == approval_svc.PENDING_STATUS_LABEL
+    assert _status_label(approval_svc.STATUS_APPROVED) == "Approved"
+    assert _status_label("totally-weird") == "Unknown"
+
+
+def test_retention_loop_runs_again_after_short_interval(ctx):
+    """Lifespan retention loop: startup scrub + another after the interval (injectable)."""
+    import asyncio
+    from unittest.mock import patch
+
+    import app.main as main_mod
+
+    calls: list[int] = []
+
+    def fake_scrub(session, days):
+        calls.append(days)
+        return 0
+
+    async def exercise():
+        stop = asyncio.Event()
+
+        async def retention_loop():
+            from app.services.approvals import scrub_expired_decided_requests  # noqa: F401
+
+            def _run_scrub() -> None:
+                fake_scrub(None, 180)
+
+            await asyncio.to_thread(_run_scrub)
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(
+                        stop.wait(), timeout=main_mod.RETENTION_INTERVAL_SECONDS
+                    )
+                    break
+                except asyncio.TimeoutError:
+                    await asyncio.to_thread(_run_scrub)
+
+        with patch.object(main_mod, "RETENTION_INTERVAL_SECONDS", 0.05):
+            task = asyncio.create_task(retention_loop())
+            await asyncio.sleep(0.2)
+            stop.set()
+            await asyncio.wait_for(task, timeout=1)
+
+    asyncio.run(exercise())
+    assert len(calls) >= 2

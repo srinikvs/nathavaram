@@ -2,6 +2,7 @@ package app.nathavaram.voters.sync
 
 import androidx.room.withTransaction
 import app.nathavaram.voters.store.AppDatabase
+import app.nathavaram.voters.store.ConflictEntity
 import app.nathavaram.voters.store.SyncStateEntity
 import app.nathavaram.voters.domain.ClockSkew
 import app.nathavaram.voters.domain.Timestamps
@@ -29,6 +30,8 @@ data class SyncSummary(
     val pulled: Int = 0,
     val clockSkew: Boolean = false,
     val serverErrors: Int = 0,
+    /** Failures while settling pending request status (network/parse); not push server_error. */
+    val settleErrors: Int = 0,
 ) {
     val needsAttention: Boolean get() = conflicts + validationErrors > 0
 }
@@ -58,6 +61,7 @@ class SyncEngine(
         var pulled = 0
         var clockSkew = false
         var serverErrors = 0
+        var settleErrors = 0
     }
 
     /** Snapshot of a row's CAS gate before a network call. */
@@ -71,11 +75,12 @@ class SyncEngine(
     suspend fun run(): SyncSummary {
         val tally = Tally()
         push(tally)
-        refreshPendingApprovals()
+        refreshPendingApprovals(tally)
         pull(tally)
         return SyncSummary(
             tally.applied, tally.conflicts,
             tally.validationErrors, tally.pulled, tally.clockSkew, tally.serverErrors,
+            tally.settleErrors,
         )
     }
 
@@ -84,8 +89,12 @@ class SyncEngine(
      * Captures each row's expected [localRevision] (submitted revision) before the network call;
      * after the response, re-reads the live row and apply via [SyncCas] so an edit saved while
      * the request was in flight is never overwritten.
+     *
+     * Ids missing from a successful response increment [VoterEntity.pendingAbsentCount]; after
+     * [SyncMerge.PENDING_ABSENT_LIMIT] the markers clear with a Review note. Settle fetch
+     * failures increment [Tally.settleErrors] instead of failing silently.
      */
-    private suspend fun refreshPendingApprovals() {
+    private suspend fun refreshPendingApprovals(tally: Tally) {
         val pending = dao.pendingApprovalRows()
         if (pending.isEmpty()) return
         val ids = pending.mapNotNull { it.pendingChangeRequestId }.distinct()
@@ -106,14 +115,25 @@ class SyncEngine(
             }
         } catch (e: Exception) {
             if (e is kotlin.coroutines.cancellation.CancellationException) throw e
+            tally.settleErrors++
             return
         }
         db.withTransaction {
             for (cap in captured) {
                 val requestId = cap.requestId ?: continue
-                val remote = byId[requestId] ?: continue
+                val remote = byId[requestId]
+                if (remote == null) {
+                    settleAbsentRequest(cap.voterId, requestId)
+                    continue
+                }
                 when (remote.status) {
-                    "pending" -> Unit
+                    "pending" -> {
+                        val live = dao.get(cap.voterId) ?: continue
+                        if (live.pendingChangeRequestId != requestId) continue
+                        if (live.pendingAbsentCount != 0) {
+                            dao.upsert(live.copy(pendingAbsentCount = 0))
+                        }
+                    }
                     "approved", "rejected", "cancelled" -> {
                         // Always re-read inside the transaction (#68): a save during the
                         // network call must not be overwritten by the stale pre-call snapshot.
@@ -133,6 +153,39 @@ class SyncEngine(
                 }
             }
         }
+    }
+
+    /** Track consecutive absences; clear stuck Pending markers after the limit. */
+    private suspend fun settleAbsentRequest(voterId: String, requestId: Long) {
+        val live = dao.get(voterId) ?: return
+        if (live.pendingChangeRequestId != requestId) return
+        val next = live.pendingAbsentCount + 1
+        if (next < SyncMerge.PENDING_ABSENT_LIMIT) {
+            dao.upsert(live.copy(pendingAbsentCount = next))
+            return
+        }
+        dao.upsert(
+            live.copy(
+                pendingChangeRequestId = null,
+                pendingApprovalStatus = null,
+                pendingServerJson = null,
+                pendingSubmittedRevision = null,
+                pendingAbsentCount = 0,
+            ),
+        )
+        conflictDao.upsert(
+            ConflictEntity(
+                voterId = voterId,
+                kind = "pending_status_unknown",
+                message = SyncMerge.PENDING_STATUS_UNKNOWN_NOTE,
+                detectedAt = now(),
+                localJson = SyncJson.json.encodeToString(
+                    VoterDto.serializer(),
+                    SyncMerge.toDto(live),
+                ),
+                serverJson = live.pendingServerJson,
+            ),
+        )
     }
 
     private suspend fun push(tally: Tally) {

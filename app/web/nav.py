@@ -24,6 +24,7 @@ class NavItem:
     coming_soon: bool = False
     is_logout: bool = False
     badge_key: str | None = None
+    is_heading: bool = False  # Non-clickable sub-heading (Approvals under Admin).
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,10 @@ class NavSection:
 
 def _soon(label: str, path: str, audience: str = ALL) -> NavItem:
     return NavItem(label, path, audience, coming_soon=True)
+
+
+def _heading(label: str, audience: str = ALL) -> NavItem:
+    return NavItem(label, "", audience, is_heading=True)
 
 
 NAV_SECTIONS: tuple[NavSection, ...] = (
@@ -62,8 +67,10 @@ NAV_SECTIONS: tuple[NavSection, ...] = (
     NavSection(
         "Admin",
         (
-            # Approvals is Manager/Admin/owner (same as MANAGER audience), not admin-only.
+            # Approvals stays under Admin (Veera); sub-heading groups review vs tools.
+            _heading("Review", MANAGER),
             NavItem("Approvals", "/approvals", MANAGER, badge_key="pending_approvals"),
+            _heading("Tools", ADMIN),
             NavItem("Master Data", "/master-data", ADMIN),
             _soon("Survey Report", "/survey-report", ADMIN),
             NavItem("Import CSV / Excel", "/import", ADMIN),
@@ -96,7 +103,7 @@ def active_path(current_path: str) -> str | None:
     best: str | None = None
     for section in NAV_SECTIONS:
         for item in section.items:
-            if item.is_logout or item.path == "/":
+            if item.is_logout or item.is_heading or item.path == "/" or not item.path:
                 continue
             owns = current_path == item.path or current_path.startswith(item.path + "/")
             if owns and (best is None or len(item.path) > len(best)):

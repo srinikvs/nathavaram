@@ -87,14 +87,10 @@ class SyncCasMatrixTest(
                 assertEquals(caseName, "", decision.store.single().firstName)
             }
             Action.APPROVE -> {
+                // Keep submitted local fields; never write pendingServerJson as committed (#70).
                 assertEquals(caseName, RequestDecisionKind.APPROVED, decision.kind)
-                if (serverPresent) {
-                    assertFalse(caseName, decision.store.single().dirty)
-                    assertEquals(caseName, "ServerCopy", decision.store.single().firstName)
-                } else {
-                    assertTrue(caseName, decision.store.single().dirty)
-                    assertEquals(caseName, "Submitted", decision.store.single().firstName)
-                }
+                assertFalse(caseName, decision.store.single().dirty)
+                assertEquals(caseName, "Submitted", decision.store.single().firstName)
             }
             else -> {
                 if (serverPresent) {

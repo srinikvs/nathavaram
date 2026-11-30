@@ -54,6 +54,7 @@ object SyncCas {
                     pendingApprovalStatus = null,
                     pendingServerJson = null,
                     pendingSubmittedRevision = null,
+                    pendingAbsentCount = 0,
                 )
             } else {
                 current.copy(dirty = true)

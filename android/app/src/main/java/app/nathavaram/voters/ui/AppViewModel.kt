@@ -68,6 +68,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val baseUrl: String get() = settings.baseUrl
     val clockSkew: Boolean get() = settings.clockSkew
+    val settleErrors: Int get() = settings.settleErrors
 
     /** Owner/admin: every field but VoterId is editable. Otherwise only Party, Caste, Mobile, HouseNo and Street. */
     val canEditAllFields: Boolean get() = settings.canEditAllFields

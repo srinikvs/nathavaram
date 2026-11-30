@@ -765,9 +765,10 @@ def list_requests(
         if not cleaned:
             return [], 0
         stmt = stmt.where(VoterChangeRequest.id.in_(cleaned))
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    page = min(max(1, page), MAX_LIST_PAGE)
+    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
     page_size = min(max(1, page_size), 100)
+    page_count = max(1, (total + page_size - 1) // page_size) if total else 1
+    page = min(max(1, page), page_count, MAX_LIST_PAGE)
     rows = list(
         db.scalars(
             stmt.order_by(VoterChangeRequest.submitted_at.desc(), VoterChangeRequest.id.desc())
@@ -775,7 +776,7 @@ def list_requests(
             .limit(page_size)
         ).all()
     )
-    return rows, int(total)
+    return rows, total
 
 
 def pending_count(db: Session) -> int:

@@ -33,6 +33,9 @@ from app.web.templates import render
 
 logger = logging.getLogger("nathavaram")
 
+# Interval between retention scrubs after the startup pass. Tests patch this down.
+RETENTION_INTERVAL_SECONDS = 24 * 3600
+
 
 def create_app() -> FastAPI:
     settings = load_settings()
@@ -59,7 +62,7 @@ def create_app() -> FastAPI:
         retention_stop = asyncio.Event()
 
         async def retention_loop():
-            """Startup + daily scrub of decided change-request PII (off the event loop)."""
+            """Startup + periodic scrub of decided change-request PII (off the event loop)."""
             from app.services.approvals import scrub_expired_decided_requests
 
             def _run_scrub() -> None:
@@ -82,7 +85,9 @@ def create_app() -> FastAPI:
                 )
             while not retention_stop.is_set():
                 try:
-                    await asyncio.wait_for(retention_stop.wait(), timeout=24 * 3600)
+                    await asyncio.wait_for(
+                        retention_stop.wait(), timeout=RETENTION_INTERVAL_SECONDS
+                    )
                     break
                 except asyncio.TimeoutError:
                     try:
@@ -103,7 +108,20 @@ def create_app() -> FastAPI:
             retention_stop.set()
             try:
                 await asyncio.wait_for(retention_task, timeout=2)
-            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+            except asyncio.TimeoutError:
+                retention_task.cancel()
+                try:
+                    await retention_task
+                except asyncio.CancelledError:
+                    pass
+            except asyncio.CancelledError:
+                retention_task.cancel()
+                try:
+                    await retention_task
+                except asyncio.CancelledError:
+                    pass
+                raise
+            except Exception:
                 retention_task.cancel()
                 try:
                     await retention_task
@@ -118,6 +136,13 @@ def create_app() -> FastAPI:
                     await scheduler_task
                 except asyncio.CancelledError:
                     pass
+            except asyncio.CancelledError:
+                scheduler_task.cancel()
+                try:
+                    await scheduler_task
+                except asyncio.CancelledError:
+                    pass
+                raise
             except Exception:
                 scheduler_task.cancel()
                 try:

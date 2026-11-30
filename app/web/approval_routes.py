@@ -39,7 +39,7 @@ def _status_label(status: str) -> str:
         approval_svc.STATUS_APPROVED: "Approved",
         approval_svc.STATUS_REJECTED: "Rejected",
         approval_svc.STATUS_CANCELLED: "Cancelled",
-    }.get(status, status)
+    }.get(status, "Unknown")
 
 
 def _action_label(action: str) -> str:
@@ -176,15 +176,12 @@ def _list_page(
             status_code=400,
         )
     try:
-        # Count first so an out-of-range page is clamped before the data query.
-        _, total = approval_svc.list_requests(
-            db, user, status=status or None, mine_only=mine_only, page=1, page_size=PAGE_SIZE
-        )
-        page_count = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE) if total else 1
-        page = min(page, page_count)
+        # list_requests clamps an out-of-range page against total in one round-trip.
         rows, total = approval_svc.list_requests(
             db, user, status=status or None, mine_only=mine_only, page=page, page_size=PAGE_SIZE
         )
+        page_count = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE) if total else 1
+        page = min(page, page_count)
     except ServiceError as exc:
         return render(
             request,

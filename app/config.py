@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import AliasChoices, Field
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,10 +63,7 @@ class Settings(BaseSettings):
     # Env: NATHAVARAM_REQUEST_RETENTION_DAYS (default 180). Audit metadata is kept.
     request_retention_days: int = Field(
         default=180,
-        validation_alias=AliasChoices(
-            "NATHAVARAM_REQUEST_RETENTION_DAYS",
-            "request_retention_days",
-        ),
+        validation_alias="NATHAVARAM_REQUEST_RETENTION_DAYS",
     )
 
 

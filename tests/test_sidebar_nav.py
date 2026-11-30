@@ -113,6 +113,7 @@ def test_manager_sees_approvals_under_admin_with_badge_support(ctx):
         'class="sidebar-title">', 1
     )[0]
     assert 'href="/approvals"' in admin_block
+    assert 'class="sidebar-subtitle">Review</' in admin_block
     assert 'href="/approvals"' not in voters_block
     assert 'href="/my-requests"' not in _hrefs(sidebar)
     assert _current(ctx.client.get("/approvals").text) == ["/approvals"]

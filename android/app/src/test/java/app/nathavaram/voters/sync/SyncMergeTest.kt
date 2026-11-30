@@ -260,24 +260,26 @@ class SyncMergeTest {
     }
 
     @Test
-    fun `after approve replaces local draft with server current record`() {
-        val server = Fixtures.dto(firstName = "ServerNormalized", party = "TDP", revision = 11)
-        val local = Fixtures.entity(firstName = "LocalEdit", party = "BJP", revision = 2, dirty = false)
+    fun `after approve clears markers without applying stale pendingServerJson`() {
+        // Snapshot predates approval (old server values). Must not become the committed row.
+        val stale = Fixtures.dto(firstName = "StaleOld", party = "TDP", revision = 2)
+        val local = Fixtures.entity(firstName = "SubmittedEdit", party = "BJP", revision = 2, dirty = false)
             .copy(
                 localRevision = 5L,
                 pendingSubmittedRevision = 5L,
                 pendingChangeRequestId = 9L,
                 pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
-                pendingServerJson = SyncJson.json.encodeToString(VoterDto.serializer(), server),
+                pendingServerJson = SyncJson.json.encodeToString(VoterDto.serializer(), stale),
             )
         val decision = SyncMerge.afterRequestDecided(local, "approved", null, T3)
         assertEquals(RequestDecisionKind.APPROVED, decision.kind)
         assertFalse(decision.store.single().dirty)
-        assertEquals("ServerNormalized", decision.store.single().firstName)
-        assertEquals("TDP", decision.store.single().party)
-        assertEquals(11L, decision.store.single().revision)
+        assertEquals("SubmittedEdit", decision.store.single().firstName)
+        assertEquals("BJP", decision.store.single().party)
+        assertEquals(2L, decision.store.single().revision)
         assertNull(decision.store.single().pendingChangeRequestId)
         assertNull(decision.store.single().pendingServerJson)
+        assertEquals(0, decision.store.single().pendingAbsentCount)
     }
 
     @Test

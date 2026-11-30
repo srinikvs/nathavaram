@@ -17,6 +17,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         return try {
             val summary = container.newSyncEngine().run()
             container.settings.clockSkew = summary.clockSkew
+            container.settings.settleErrors = summary.settleErrors
             container.settings.lastSyncAt = Timestamps.now()
             container.settings.passwordChangeRequired = false
             Result.success()

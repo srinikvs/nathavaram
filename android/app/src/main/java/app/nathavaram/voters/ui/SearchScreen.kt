@@ -52,6 +52,12 @@ fun SearchScreen(vm: AppViewModel) {
                 color = MaterialTheme.colorScheme.error,
             )
         }
+        if (vm.settleErrors > 0) {
+            Text(
+                "Could not refresh pending approval status. Sync again when the network is stable.",
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         OutlinedTextField(
             value = query,
             onValueChange = { vm.query.value = it },
