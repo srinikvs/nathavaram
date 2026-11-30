@@ -19,6 +19,9 @@
   {% for line in errors %}<p>{{ line }}</p>{% endfor %}
 </div>
 {% endif %}
+{% if perms.needs_approval %}
+<p class="banner" id="approval-hint">As <strong>User / Data Entry</strong>, saving creates a <strong>Pending Approval</strong> request. Existing voter data remains unchanged until a Manager / Super Admin Approves.</p>
+{% endif %}
 {% if locked_any %}
 <p class="banner" id="role-hint">Your role can edit the fields that are not greyed out. The others are read-only; ask an admin to change them.</p>
 {% endif %}

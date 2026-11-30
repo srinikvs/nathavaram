@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.permissions import can_review_deleted, is_admin
+from app.permissions import can_review_deleted, is_admin, needs_voter_approval
 
 ALL = "all"
 MANAGER = "manager"  # manager or admin
 ADMIN = "admin"
+USER = "user"  # regular user only (not manager/admin)
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class NavItem:
     audience: str = ALL
     coming_soon: bool = False
     is_logout: bool = False
+    badge_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,8 @@ NAV_SECTIONS: tuple[NavSection, ...] = (
         "Voters",
         (
             NavItem("Voters List", "/voters"),
+            NavItem("My requests", "/my-requests", USER),
+            NavItem("Approvals", "/approvals", MANAGER, badge_key="pending_approvals"),
             NavItem("Deleted voters", "/voters/deleted", MANAGER),
             _soon("Generate Slips", "/slips"),
             NavItem("Reports", "/reports"),
@@ -77,6 +81,8 @@ COMING_SOON_PAGES: dict[str, NavItem] = {
 def can_see(user, item: NavItem) -> bool:
     if item.audience == ALL:
         return True
+    if item.audience == USER:
+        return needs_voter_approval(user)
     if item.audience == MANAGER:
         return can_review_deleted(user)
     return is_admin(user)

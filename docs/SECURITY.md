@@ -55,12 +55,15 @@ The web UI has no top nav links; navigation lives in the left sidebar (`app/web/
 
 Three roles on `users.role`, enforced in `app/permissions.py` and on every route and sync push (navigation links are cosmetic):
 
-| Capability | `user` | `manager` | `admin` (owner included) |
+| Capability | `user` (User / Data Entry) | `manager` | `admin` / owner (Super Admin) |
 |---|---|---|---|
-| Sign in, search, view, create voters | yes | yes | yes |
-| Edit `USER_EDITABLE_FIELDS` on a voter (14 fields: Booth, Ward, Booth S.No, Ward S.No, RelativeName, HouseNo, Age, Street, Mobile, Village, Panchayath, Current City, Local/Non-Local, Party) | yes | yes | yes |
+| Sign in, search, view voters | yes | yes | yes |
+| Create / edit / soft-delete (immediate write to `voters`) | no — queues **Pending Approval** | yes | yes |
+| Edit `USER_EDITABLE_FIELDS` (14 fields) when writing | via request only | yes | yes |
 | Edit FirstName, LastName, Gender, Caste, Mandal, Constituency | no | no | yes |
-| Soft delete (single and bulk) | yes | yes | yes |
+| My requests page / cancel own pending request | yes | yes (own) | yes (own) |
+| Approvals: Approve / Reject with reason | no | yes | yes |
+| Soft delete bulk | no | yes | yes |
 | Deleted voters page, restore | no | yes | yes |
 | Hard delete (permanent, strips personal data) | no | yes | yes |
 | Import, export, Master Data | no | no | yes |

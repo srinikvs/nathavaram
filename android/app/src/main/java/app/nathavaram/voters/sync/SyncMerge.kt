@@ -101,6 +101,15 @@ object SyncMerge {
             // The server refused a field the user role may not change. It applied nothing, so the
             // server row replaces the local edit and the operator sees the reason.
             ResultStatus.FORBIDDEN -> serverWins(PushKind.FORBIDDEN, ResultStatus.FORBIDDEN, local, pushed, result, now)
+            // Queued for Pending Approval: voters unchanged; show the server row and note.
+            ResultStatus.PENDING_APPROVAL -> serverWins(
+                PushKind.FORBIDDEN,
+                ResultStatus.PENDING_APPROVAL,
+                local,
+                pushed,
+                result,
+                now,
+            )
             ResultStatus.VALIDATION_ERROR -> PushDecision(
                 PushKind.VALIDATION_ERROR,
                 conflict = conflictNote(pushed.voterId, ResultStatus.VALIDATION_ERROR, result, local ?: pushed, null, now),

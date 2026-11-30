@@ -86,14 +86,27 @@ def _push(ctx, headers, changes) -> dict:
 
 
 def test_user_can_update_every_user_editable_field(ctx):
+    """Users queue a Pending Approval; voters stay unchanged until a manager approves."""
     user = make_user(ctx)
+    manager = make_user(ctx, "field.mgr", "field-mgr-123", role="manager")
     voter = _create(ctx)
 
     patched = ctx.client.patch(f"/api/voters/{voter['voter_id']}", headers=user, json=ALLOWED_CHANGES)
 
-    assert patched.status_code == 200, patched.text
+    assert patched.status_code == 202, patched.text
+    body = patched.json()
+    assert body["status"] == "pending" and body["action"] == "update"
     for field, value in ALLOWED_CHANGES.items():
-        assert patched.json()[field] == value
+        if field == "mobile":
+            assert body["payload"][field].endswith("0077")  # masked in API responses
+            continue
+        assert body["payload"][field] == value
+    assert _get(ctx, voter["voter_id"]) == voter
+    approved = ctx.client.post(f"/api/change-requests/{body['id']}/approve", headers=manager)
+    assert approved.status_code == 200, approved.text
+    stored = _get(ctx, voter["voter_id"])
+    for field, value in ALLOWED_CHANGES.items():
+        assert stored[field] == value
 
 
 def test_user_editable_fields_are_exactly_the_fourteen_listed_fields():
@@ -141,9 +154,10 @@ def test_user_may_echo_unchanged_locked_fields(ctx):
 
     patched = ctx.client.patch(f"/api/voters/{voter['voter_id']}", headers=user, json={**echo, "party": "BJP"})
 
-    assert patched.status_code == 200, patched.text
-    assert patched.json()["party"] == "BJP"
-    assert patched.json()["first_name"] == voter["first_name"]
+    assert patched.status_code == 202, patched.text
+    assert patched.json()["payload"]["party"] == "BJP"
+    assert "first_name" not in patched.json()["payload"]
+    assert _get(ctx, voter["voter_id"])["party"] == voter["party"]
 
 
 @pytest.mark.parametrize("field", sorted(LOCKED_CHANGES))
@@ -184,12 +198,22 @@ def test_voter_id_cannot_change_via_edit_api_for_any_role(ctx, role):
 
 def test_user_create_behaviour_is_unchanged_and_accepts_the_new_fields(ctx):
     user = make_user(ctx)
+    manager = make_user(ctx, "create.mgr", "create-mgr-12", role="manager")
 
     created = ctx.client.post("/api/voters", headers=user, json=voter_payload())
 
-    assert created.status_code == 201, created.text
+    assert created.status_code == 202, created.text
     body = created.json()
-    assert (body["village"], body["panchayath"], body["is_local"]) == (
+    assert body["action"] == "create" and body["status"] == "pending"
+    assert (body["payload"]["village"], body["payload"]["panchayath"], body["payload"]["is_local"]) == (
+        "Samplevillage",
+        "Samplepanchayath",
+        True,
+    )
+    assert ctx.client.get(f"/api/voters/{voter_payload()['voter_id']}", headers=ctx.auth).status_code == 404
+    assert ctx.client.post(f"/api/change-requests/{body['id']}/approve", headers=manager).status_code == 200
+    stored = ctx.client.get(f"/api/voters/{voter_payload()['voter_id']}", headers=ctx.auth).json()
+    assert (stored["village"], stored["panchayath"], stored["is_local"]) == (
         "Samplevillage",
         "Samplepanchayath",
         True,
@@ -201,11 +225,20 @@ def test_user_create_behaviour_is_unchanged_and_accepts_the_new_fields(ctx):
 
 def test_sync_user_can_change_allowed_fields_with_a_full_snapshot(ctx):
     user = make_user(ctx)
+    manager = make_user(ctx, "sync.mgr", "sync-mgr-1234", role="manager")
     voter = _create(ctx)
 
     result = _push(ctx, user, [_snapshot(voter, **ALLOWED_CHANGES)])["results"][0]
 
-    assert result["status"] == "applied", result
+    assert result["status"] == "pending_approval", result
+    assert result["change_request_id"]
+    assert _get(ctx, voter["voter_id"]) == voter
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{result['change_request_id']}/approve", headers=manager
+        ).status_code
+        == 200
+    )
     for field, value in ALLOWED_CHANGES.items():
         assert _get(ctx, voter["voter_id"])[field] == value
 
@@ -234,9 +267,9 @@ def test_sync_batch_rejects_only_the_forbidden_change(ctx):
         [_snapshot(first, first_name="Changedname"), _snapshot(second, party="BJP")],
     )["results"]
 
-    assert [item["status"] for item in results] == ["forbidden", "applied"]
+    assert [item["status"] for item in results] == ["forbidden", "pending_approval"]
     assert _get(ctx, first["voter_id"])["first_name"] == first["first_name"]
-    assert _get(ctx, second["voter_id"])["party"] == "BJP"
+    assert _get(ctx, second["voter_id"])["party"] == second["party"]
 
 
 def test_sync_unchanged_locked_fields_are_not_a_violation(ctx):
@@ -245,8 +278,9 @@ def test_sync_unchanged_locked_fields_are_not_a_violation(ctx):
 
     result = _push(ctx, user, [_snapshot(voter, party="INC")])["results"][0]
 
-    assert result["status"] == "applied"
+    assert result["status"] == "pending_approval"
     assert result["server_record"]["first_name"] == voter["first_name"]
+    assert result["server_record"]["party"] == voter["party"]
 
 
 def test_sync_admin_can_change_locked_fields(ctx):
@@ -267,44 +301,68 @@ def test_sync_with_another_voter_id_creates_a_separate_record_for_any_role(ctx, 
 
     result = _push(ctx, headers, [_snapshot(voter, voter_id="ZZZ9999999")])["results"][0]
 
-    assert result["status"] == "applied"
-    assert result["voter_id"] == "ZZZ9999999"
+    if role == "admin":
+        assert result["status"] == "applied"
+        assert result["voter_id"] == "ZZZ9999999"
+        assert ctx.client.get("/api/voters/ZZZ9999999", headers=ctx.auth).status_code == 200
+    else:
+        assert result["status"] == "pending_approval"
+        assert result["voter_id"] == "ZZZ9999999"
+        assert ctx.client.get("/api/voters/ZZZ9999999", headers=ctx.auth).status_code == 404
     assert _get(ctx, voter["voter_id"]) == voter  # the original is untouched
 
 
 def test_sync_user_soft_delete_is_applied_and_a_user_gets_a_stripped_tombstone(ctx):
+    """User sync delete queues Pending Approval; voters stay until a manager Approves."""
     user = make_user(ctx)
+    manager = make_user(ctx, "del.mgr", "del-mgr-12345", role="manager")
     voter = _create(ctx)
 
     result = _push(ctx, user, [{"voter_id": voter["voter_id"], "updated_at": _later(), "deleted": True}])[
         "results"
     ][0]
 
-    assert result["status"] == "applied", result
-    tombstone = result["server_record"]
-    assert tombstone["deleted_at"] is not None
-    for field in DATA_FIELDS:
-        if field in {"voter_id", "first_name", "is_local"}:
-            continue
-        assert tombstone[field] is None, field  # a user never receives a deleted voter's personal fields
-
-    # The row itself keeps every field: a manager or admin pull still sees them.
+    assert result["status"] == "pending_approval", result
+    assert result["server_record"]["deleted_at"] is None
+    assert _get(ctx, voter["voter_id"]) == voter
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{result['change_request_id']}/approve", headers=manager
+        ).status_code
+        == 200
+    )
     pulled = ctx.client.get("/api/sync/pull?since=0", headers=ctx.auth).json()["changes"]
     kept = next(row for row in pulled if row["voter_id"] == voter["voter_id"])
     assert kept["deleted_at"] is not None
     for field in DATA_FIELDS:
         assert kept[field] == voter[field], field
+    user_pull = ctx.client.get("/api/sync/pull?since=0", headers=user).json()["changes"]
+    tombstone = next(row for row in user_pull if row["voter_id"] == voter["voter_id"])
+    assert tombstone["deleted_at"] is not None
+    for field in DATA_FIELDS:
+        if field in {"voter_id", "first_name", "is_local"}:
+            continue
+        assert tombstone[field] is None, field
 
 
 def test_sync_user_can_still_create_a_new_voter(ctx):
     user = make_user(ctx)
+    manager = make_user(ctx, "new.mgr", "new-mgr-12345", role="manager")
     body = voter_payload(voter_id="ZZZ1000003", mobile="9000000023")
     body.update(updated_at=_later(), deleted=False)
 
     result = _push(ctx, user, [body])["results"][0]
 
-    assert result["status"] == "applied", result
-    assert result["server_record"]["village"] == "Samplevillage"
+    assert result["status"] == "pending_approval", result
+    assert result["change_request_id"]
+    assert ctx.client.get("/api/voters/ZZZ1000003", headers=ctx.auth).status_code == 404
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{result['change_request_id']}/approve", headers=manager
+        ).status_code
+        == 200
+    )
+    assert ctx.client.get("/api/voters/ZZZ1000003", headers=ctx.auth).json()["village"] == "Samplevillage"
 
 
 # --- Web edit form -----------------------------------------------------------
@@ -367,6 +425,7 @@ def _edit_post(ctx, voter: dict, **fields) -> object:
 def test_web_user_post_changes_every_user_editable_field(ctx):
     voter = _create(ctx)
     make_user(ctx)
+    manager = make_user(ctx, "web.mgr", "web-mgr-12345", role="manager")
     _web_login(ctx, USER_NAME, USER_PASSWORD)
     # What a browser sends: read-only text inputs are posted unchanged, disabled selects are not.
     read_only = {field: voter[field] for field in ("first_name", "last_name", "mandal", "constituency", "caste")}
@@ -376,6 +435,11 @@ def test_web_user_post_changes_every_user_editable_field(ctx):
     saved = _edit_post(ctx, voter, **read_only, **web_changes)
 
     assert saved.status_code == 303, saved.text
+    assert "/my-requests" in saved.headers["location"]
+    assert _get(ctx, voter["voter_id"]) == voter  # unchanged until Approve
+    listed = ctx.client.get("/api/change-requests?status=pending", headers=manager).json()["items"]
+    match = next(item for item in listed if item["voter_id"] == voter["voter_id"])
+    assert ctx.client.post(f"/api/change-requests/{match['id']}/approve", headers=manager).status_code == 200
     stored = _get(ctx, voter["voter_id"])
     for field, value in ALLOWED_CHANGES.items():
         assert stored[field] == value, field

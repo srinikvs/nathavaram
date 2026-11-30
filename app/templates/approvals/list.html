@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · Nathavaram{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ title }}</h1>
+    <p class="lede">
+      {% if mine_only %}
+      Changes you submitted as <strong>{{ submitter_role }}</strong>. Existing voter data stays unchanged until a {{ reviewer_role }} Approves.
+      {% else %}
+      Review proposed voter changes. Compare old vs. new values, then <strong>{{ approve_label }}</strong> or <strong>{{ reject_label }}</strong>.
+      {% endif %}
+    </p>
+  </div>
+  {% if mine_only %}
+  <a class="button ghost" href="/voters">Back to voters</a>
+  {% else %}
+  <a class="button ghost" href="/voters">Back to voters</a>
+  {% endif %}
+</div>
+{% if notice %}<p class="banner ok" role="status">{{ notice }}</p>{% endif %}
+{% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
+<nav class="tabs" aria-label="Filter by status">
+  {% for value, label in status_filters %}
+  <a href="{{ '/my-requests' if mine_only else '/approvals' }}{% if value %}?status={{ value }}{% endif %}"{% if status == value %} aria-current="page"{% endif %}>{{ label }}</a>
+  {% endfor %}
+</nav>
+{% if items %}
+<div class="table-wrap" data-top-scroll>
+  <table class="register">
+    <thead>
+      <tr>
+        <th>Id</th>
+        <th>VoterId</th>
+        <th>Action</th>
+        <th>Status</th>
+        {% if not mine_only %}<th>Submitted by</th>{% endif %}
+        <th>Submitted</th>
+        <th>Review note</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in items %}
+      <tr>
+        <td data-label="Id">
+          <a href="{{ '/my-requests/' ~ item.id if mine_only else '/approvals/' ~ item.id }}">#{{ item.id }}</a>
+        </td>
+        <td data-label="VoterId" translate="no">{{ item.voter_id or '—' }}</td>
+        <td data-label="Action">{{ item.action_label }}</td>
+        <td data-label="Status">
+          <span class="status-badge status-{{ item.status }}">{{ item.status_label }}</span>
+        </td>
+        {% if not mine_only %}
+        <td data-label="Submitted by" translate="no">{{ item.submitted_by_username }}</td>
+        {% endif %}
+        <td data-label="Submitted">{{ item.submitted_at|ist }}</td>
+        <td data-label="Review note">{{ item.review_note or '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<p class="muted">{{ total }} request{% if total != 1 %}s{% endif %}.</p>
+{% else %}
+<p class="banner">No requests in this view.</p>
+{% endif %}
+{% endblock %}

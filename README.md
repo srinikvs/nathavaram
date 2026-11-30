@@ -58,11 +58,11 @@ To point the same image at PostgreSQL, set `DATABASE_URL` to a `postgresql+psyco
 
 | Role | Can do |
 | --- | --- |
-| `user` | Sign in, search, add, view, and edit single voters, reports, sync |
-| `admin` | Everything a user can do, plus bulk operations: CSV/Excel export, CSV import, delete |
-| owner (an `admin` with the `is_owner` flag) | Everything an admin can do, plus user management at `/users` or `/api/users` |
+| `user` (User / Data Entry) | Sign in, search, view voters, reports, sync. Create / edit / soft-delete submit a **Pending Approval** request (`voter_change_requests`); the main `voters` table is unchanged until a Manager / Super Admin Approves. See **My requests**. |
+| `manager` | Same as a user, but edits apply immediately. Reviews Approvals (Approve / Reject), Deleted voters, restore, hard delete |
+| `admin` / owner (Super Admin) | Everything a manager can do, plus CSV/Excel import/export, Master Data, and (owner) user management at `/users` |
 
-A regular user gets 403 for export, import, delete, and user management. An admin who is not the owner gets 403 for user management only. The owner is the admin created from `ADMIN_USERNAME`; later admins are not owners.
+A regular user gets 403 for export, import, bulk edit/delete, Approvals review, and user management. See [docs/SECURITY.md](docs/SECURITY.md) and [docs/SCHEMA.md](docs/SCHEMA.md) for the change-request table.
 
 Login is throttled (5 failures per 5 minutes per IP and per username, then 429 with `Retry-After`), and new or reset accounts must change their password before doing anything else. Details: [docs/SECURITY.md](docs/SECURITY.md).
 
@@ -105,8 +105,9 @@ All `/api` routes require a signed-in user except `POST /api/auth/login`.
 | POST | `/api/voters/search` | Search. JSON body: `q`, `voter_id`, `village`, `panchayath`, `mandal`, `is_local` (`Local` / `Non-Local` / `Any`), `gender` (`Male` / `Female` / `Other` / `Any`), `booth`, `ward`, `caste`, `party`, `mobile`, `page`, `page_size` |
 | POST | `/api/voters` | Create. `voter_id` is the primary key; a soft-deleted `voter_id` is revived in place |
 | GET | `/api/voters/{voter_id}` | One active voter |
-| PATCH | `/api/voters/{voter_id}` | Partial update |
-| DELETE | `/api/voters/{voter_id}` | Admin: soft delete. The row is stripped of personal fields |
+| PATCH | `/api/voters/{voter_id}` | Partial update (managers/admins). Users get **202** + a change request (`Submitted for approval`) |
+| DELETE | `/api/voters/{voter_id}` | Soft delete for managers/admins; users get **202** + a Pending Approval delete request |
+| GET/POST | `/api/change-requests`… | List/get/cancel own requests; managers Approve / Reject (`/approve`, `/reject`) |
 | POST | `/api/voters/import.csv` | Admin: multipart CSV import. Body field name is `file` |
 | POST | `/api/voters/import.xlsx` | Admin: multipart Excel (.xlsx) import, first sheet only. Same `file` field, 5 MB limit, columns, validation and report as CSV |
 | POST | `/api/voters/export.csv` | Admin: CSV of the active rows matching the filters in the optional JSON body |

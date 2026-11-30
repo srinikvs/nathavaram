@@ -3,12 +3,23 @@
 {% block content %}
 <section class="login-card">
   <h1>Soft delete this voter?</h1>
+  {% if voter %}
   <p class="lede" translate="no">{{ voter.first_name }} {{ voter.last_name or '' }} · {{ voter.voter_id }}</p>
+  {% endif %}
+  {% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
+  {% if perms.needs_approval %}
+  <p>As <strong>User / Data Entry</strong>, this submits a <strong>Pending Approval</strong> request. Existing voter data stays unchanged until a Manager / Super Admin Approves.</p>
+  {% else %}
   <p>The voter leaves the active list, search, and reports. Every field is kept, so a manager or admin can restore the voter exactly as it is. The row also stays in the database so other devices can sync the removal.</p>
+  {% endif %}
+  {% if voter %}
   <form method="post" action="/voters/{{ voter.voter_id }}/delete" class="actions">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="danger">Soft delete</button>
+    <button type="submit" class="danger">{% if perms.needs_approval %}Submit for approval{% else %}Soft delete{% endif %}</button>
     <a class="button ghost" href="/voters/{{ voter.voter_id }}/edit">Keep</a>
   </form>
+  {% else %}
+  <a class="button ghost" href="/voters">Back to list</a>
+  {% endif %}
 </section>
 {% endblock %}

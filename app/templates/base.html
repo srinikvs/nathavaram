@@ -39,7 +39,7 @@
         </form>
         {% else %}
         <a class="sidebar-link{% if item.coming_soon %} is-soon{% endif %}" href="{{ item.path }}"{% if active == item.path %} aria-current="page"{% endif %}>
-          <span class="sidebar-label">{{ item.label }}</span>{% if item.coming_soon %} <span class="soon-badge">Coming soon</span>{% endif %}
+          <span class="sidebar-label">{{ item.label }}</span>{% if item.coming_soon %} <span class="soon-badge">Coming soon</span>{% endif %}{% if item.badge_key and nav_badges.get(item.badge_key) %}<span class="nav-count-badge" aria-label="{{ nav_badges[item.badge_key] }} pending">{{ nav_badges[item.badge_key] }}</span>{% endif %}
         </a>
         {% endif %}
         {% endfor %}

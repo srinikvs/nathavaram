@@ -12,7 +12,7 @@ accepted only in a POST body. GET /api/voters takes pagination only.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
@@ -21,12 +21,13 @@ from app.database import get_db
 from app.deps import require_admin, require_manager, require_user, source_for
 from app.errors import ServiceError
 from app.models import User
-from app.permissions import can_edit_all_fields, can_soft_delete
+from app.permissions import can_edit_all_fields, can_soft_delete, needs_voter_approval
 from app.schemas import (
     BulkResult,
     BulkVoterDelete,
     BulkVoterEdit,
     BulkVoterHardDelete,
+    ChangeRequestPublic,
     DeletedVoterPage,
     VoterPage,
     VoterPatch,
@@ -34,6 +35,7 @@ from app.schemas import (
     VoterSearch,
     VoterWrite,
 )
+from app.services import approvals as approval_svc
 from app.services.bulk import (
     bulk_delete_voters,
     bulk_edit_voters,
@@ -101,17 +103,28 @@ def post_search(
     return _page(db, body)
 
 
-@router.post("", response_model=VoterPublic, status_code=201)
+@router.post("")
 def post_voter(
     body: VoterWrite,
     db: Session = Depends(get_db),
     user: User = Depends(require_user),
-) -> VoterPublic:
+):
     try:
+        if needs_voter_approval(user):
+            row = approval_svc.submit_create(db, body, user)
+            data = approval_svc.request_to_public(db, row)
+            data["message"] = approval_svc.SUBMITTED_MESSAGE
+            return JSONResponse(
+                content=ChangeRequestPublic.model_validate(data).model_dump(),
+                status_code=202,
+            )
         voter = create_voter(db, body, source_for(user), user)
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-    return voter_to_public(voter)
+    return JSONResponse(
+        content=voter_to_public(voter).model_dump(),
+        status_code=201,
+    )
 
 
 @router.get("/deleted", response_model=DeletedVoterPage)
@@ -137,6 +150,14 @@ def post_bulk_edit(
     db: Session = Depends(get_db),
     user: User = Depends(require_user),
 ) -> BulkResult:
+    if needs_voter_approval(user):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Bulk edit is not available for User / Data Entry. Edit one voter at a time; "
+                "each change is submitted for Pending Approval."
+            ),
+        )
     try:
         voters = bulk_edit_voters(
             db,
@@ -156,9 +177,17 @@ def post_bulk_delete(
     db: Session = Depends(get_db),
     user: User = Depends(require_user),
 ) -> BulkResult:
-    """Soft delete for every role that may soft delete. Nothing is removed from the database."""
+    """Soft delete for manager/admin. Users must submit a single-voter delete for approval."""
     if not can_soft_delete(user):
         raise HTTPException(status_code=403, detail="Your role cannot delete voters")
+    if needs_voter_approval(user):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Bulk delete is not available for User / Data Entry. Delete one voter at a time; "
+                "each request is submitted for Pending Approval."
+            ),
+        )
     try:
         ids = normalize_ids(body.voter_ids)
         count = bulk_delete_voters(db, ids, source_for(user), confirm=body.confirm)
@@ -252,14 +281,25 @@ def get_voter(
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
-@router.patch("/{voter_id}", response_model=VoterPublic)
+@router.patch("/{voter_id}")
 def patch_voter(
     voter_id: str,
     body: VoterPatch,
     db: Session = Depends(get_db),
     user: User = Depends(require_user),
-) -> VoterPublic:
+):
     try:
+        if needs_voter_approval(user):
+            changes = body.model_dump(exclude_unset=True)
+            row = approval_svc.submit_update(
+                db, voter_id, changes, user, all_fields=can_edit_all_fields(user)
+            )
+            data = approval_svc.request_to_public(db, row)
+            data["message"] = approval_svc.SUBMITTED_MESSAGE
+            return JSONResponse(
+                content=ChangeRequestPublic.model_validate(data).model_dump(),
+                status_code=202,
+            )
         updated = update_voter(
             db, voter_id, body, source_for(user), all_fields=can_edit_all_fields(user)
         )
@@ -268,16 +308,24 @@ def patch_voter(
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
-@router.delete("/{voter_id}", response_model=VoterPublic)
+@router.delete("/{voter_id}")
 def delete_voter(
     voter_id: str,
     db: Session = Depends(get_db),
     user: User = Depends(require_user),
-) -> VoterPublic:
-    """Soft delete (any role). Every field is kept; a manager or admin can restore it."""
+):
+    """Soft delete. Managers/admins apply immediately; users submit a pending request."""
     if not can_soft_delete(user):
         raise HTTPException(status_code=403, detail="Your role cannot delete voters")
     try:
+        if needs_voter_approval(user):
+            row = approval_svc.submit_delete(db, voter_id, user)
+            data = approval_svc.request_to_public(db, row)
+            data["message"] = approval_svc.SUBMITTED_MESSAGE
+            return JSONResponse(
+                content=ChangeRequestPublic.model_validate(data).model_dump(),
+                status_code=202,
+            )
         return voter_to_public(soft_delete(db, voter_id, source_for(user)))
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

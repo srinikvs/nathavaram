@@ -58,8 +58,9 @@ def test_user_role_cannot_manage_users_but_can_add_voters(ctx):
     assert ctx.client.get("/api/users", headers=headers).status_code == 403
     admin_id = ctx.client.get("/api/auth/me", headers=ctx.auth).json()["id"]
     assert ctx.client.patch(f"/api/users/{admin_id}", headers=headers, json={"role": "user"}).status_code == 403
-    added =ctx.client.post("/api/voters", headers=headers, json=voter_payload())
-    assert added.status_code == 201, added.text
+    added = ctx.client.post("/api/voters", headers=headers, json=voter_payload())
+    assert added.status_code == 202, added.text  # User / Data Entry → Pending Approval
+    assert added.json()["status"] == "pending"
 
 
 def test_cannot_demote_the_only_admin(ctx):

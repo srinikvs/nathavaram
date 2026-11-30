@@ -174,9 +174,29 @@ Pre-PR-19 tombstones (unrecoverable): rows soft-deleted before PR #19 were strip
 
 Re-using a VoterId after a hard delete: the key is the primary key, so the same VoterId can be created again (the create path revives the row in place with the new payload and clears both markers). That is a new record, never a restore of the old data.
 
+## Voter change requests (Pending Approval)
+
+Migration `0014_voter_change_requests` adds `voter_change_requests` (additive only; no voter rows are rewritten):
+
+| Column | Meaning |
+| --- | --- |
+| `id` | Primary key |
+| `voter_id` | Existing or proposed VoterId (nullable only if missing; creates store the proposed id) |
+| `action` | `update` \| `create` \| `delete` |
+| `payload_json` | Proposed field values (JSON) |
+| `snapshot_json` | Voter field values at submit time (empty for create) |
+| `status` | `pending` \| `approved` \| `rejected` \| `cancelled` |
+| `submitted_by` / `submitted_at` | User id and UTC timestamp |
+| `reviewed_by` / `reviewed_at` / `review_note` | Set on Approve, Reject, or Cancel |
+
+One **Pending Approval** per `voter_id` at a time (partial unique index). Requests are never hard-deleted. A User / Data Entry submit does not touch `voters`; Approve applies the payload in a transaction (same validation, Local default, mobile rules, soft-delete semantics). If current values differ from the snapshot for a changed field, Approve is blocked (stale) but Reject is still allowed. Mobiles in request API/UI payloads are masked to the last 4 digits.
+
+Web: `/my-requests` (users), `/approvals` (Manager / Super Admin, pending-count badge). JSON: `/api/change-requests`. Sync push by a `user` returns status `pending_approval` and queues a request.
+
 ## Migrations
 
 - `0010_manager_role`: widens `users.role` to allow `manager` (SQLite rebuilds the table and copies every row; PostgreSQL replaces the named check), and adds nullable `voters.hard_deleted_at`. No existing user or voter row is changed. Downgrade refuses while a manager account exists.
+- `0014_voter_change_requests`: adds `voter_change_requests` only (see above).
 
 ## Age bands used by reports
 

@@ -20,10 +20,11 @@ from app import database
 from app.database import dispose_db, ensure_sqlite_parent, get_db, init_db
 from app.deps import csrf_guard
 from app.migrate import run_migrations
-from app.routers import auth, campaigns, issues, master_data, reports, sync, users, voters
+from app.routers import approvals, auth, campaigns, issues, master_data, reports, sync, users, voters
 from app.services.bootstrap import seed_admin
 from app.services.campaign_scheduler import scheduler_loop
 from app.services.throttle import LoginThrottle
+from app.web.approval_routes import router as approval_web_router
 from app.web.campaign_routes import router as campaign_web_router
 from app.web.issue_routes import router as issue_web_router
 from app.web.routes import LoginRequired, PasswordChangeRequired
@@ -133,12 +134,14 @@ def create_app() -> FastAPI:
     app.include_router(auth.router)
     app.include_router(users.router)
     app.include_router(voters.router)
+    app.include_router(approvals.router)
     app.include_router(reports.router)
     app.include_router(master_data.router)
     app.include_router(sync.router)
     app.include_router(issues.router)
     app.include_router(campaigns.router)
     app.include_router(web_router)
+    app.include_router(approval_web_router)
     app.include_router(issue_web_router)
     app.include_router(campaign_web_router)
     app.mount("/static", StaticFiles(directory=str(ROOT / "app" / "static")), name="static")

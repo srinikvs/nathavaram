@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+{% block title %}Request #{{ row.id }} · Nathavaram{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Change request #{{ row.id }}</h1>
+    <p class="lede">
+      {{ row.action_label }} · VoterId
+      <span translate="no">{{ row.voter_id or '—' }}</span>
+      · <span class="status-badge status-{{ row.status }}">{{ row.status_label }}</span>
+    </p>
+  </div>
+  <a class="button ghost" href="{{ list_href }}">Back to list</a>
+</div>
+
+<ol class="approval-steps" aria-label="Approval workflow">
+  {% for step in steps %}
+  <li class="approval-step is-{{ step.kind }}{% if step.current %} is-current{% endif %}{% if step.done %} is-done{% endif %}">
+    <span class="approval-step-label">{{ step.label }}</span>
+    <span class="approval-step-hint">{{ step.hint }}</span>
+  </li>
+  {% endfor %}
+</ol>
+
+<section class="approval-roles" aria-label="Roles in this workflow">
+  <p>
+    <span class="role-badge">{{ submitter_role }} Role</span>
+    creates or updates voter information.
+  </p>
+  <p>
+    <span class="status-badge status-pending">{{ pending_label }}</span>
+    — <strong>{{ approval_created }}</strong>: changes are stored separately; existing voter data remains unchanged.
+  </p>
+  <p>
+    <span class="role-badge role-reviewer">{{ reviewer_role }}</span>
+    reviews proposed changes and compares old vs. new values.
+  </p>
+</section>
+
+{% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
+{% if conflicts %}
+<div class="banner bad" role="alert">
+  <p>Conflict with current voter data (stale request). You may still {{ reject_label }}.</p>
+  <ul class="conflict-list">
+    {% for c in conflicts %}
+    <li>
+      <strong>{{ c.label }}</strong>:
+      snapshot {{ c.snapshot_display }} → current {{ c.current_display }}
+      (proposed {{ c.proposed_display }})
+    </li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+{% if row.review_note %}
+<p class="banner">Review note: {{ row.review_note }}</p>
+{% endif %}
+
+<section class="card" aria-labelledby="diff-title">
+  <h2 id="diff-title">Old vs. new</h2>
+  {% if diffs %}
+  <div class="table-wrap" data-top-scroll>
+    <table class="register diff-table">
+      <thead>
+        <tr>
+          <th>Field</th>
+          <th>Old</th>
+          <th>New</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for d in diffs %}
+        <tr class="{% if d.changed %}is-changed{% endif %}">
+          <td data-label="Field">{{ d.label }}</td>
+          <td data-label="Old" translate="no">{{ d.old_display }}</td>
+          <td data-label="New" translate="no">{{ d.new_display }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No field differences recorded.</p>
+  {% endif %}
+</section>
+
+{% if can_review %}
+<section class="approval-actions" aria-label="Review actions">
+  <form method="post" action="/approvals/{{ row.id }}/approve" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="button approve-btn" data-confirm="{{ approve_label }} and commit these changes to the main voter database?">{{ approve_label }}</button>
+  </form>
+  <form method="post" action="/approvals/{{ row.id }}/reject" class="reject-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="review_note">Reason to {{ reject_label }} <abbr title="required">*</abbr></label>
+    <textarea id="review_note" name="review_note" required maxlength="2000" rows="3">{{ reject_note or '' }}</textarea>
+    <button type="submit" class="button reject-btn">{{ reject_label }}</button>
+  </form>
+</section>
+{% endif %}
+
+{% if can_cancel %}
+<form method="post" action="{{ list_href }}/{{ row.id }}/cancel" class="inline-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit" class="button ghost" data-confirm="Cancel this Pending Approval request?">Cancel request</button>
+</form>
+{% endif %}
+
+<p class="muted">
+  Submitted by <span translate="no">{{ row.submitted_by_username }}</span>
+  ({{ submitter_role }}) at {{ row.submitted_at|ist }}.
+  {% if row.reviewed_by_username %}
+  Reviewed by <span translate="no">{{ row.reviewed_by_username }}</span>
+  at {{ row.reviewed_at|ist }}.
+  {% endif %}
+</p>
+{% endblock %}

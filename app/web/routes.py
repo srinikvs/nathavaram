@@ -48,7 +48,9 @@ from app.permissions import (
     can_review_deleted,
     can_soft_delete,
     is_admin,
+    needs_voter_approval,
 )
+from app.services import approvals as approval_svc
 from app.services.bulk import (
     bulk_delete_voters,
     bulk_edit_voters,
@@ -566,6 +568,9 @@ async def new_voter_submit(request: Request, db: Session = Depends(get_db), user
             status_code=400,
         )
     try:
+        if needs_voter_approval(user):
+            approval_svc.submit_create(db, data, user)
+            return RedirectResponse("/my-requests?submitted=1", status_code=303)
         voter = create_voter(db, data, source_for(user), user)
     except ServiceError as exc:
         return render(
@@ -654,6 +659,11 @@ async def edit_voter_submit(
             status_code=400,
         )
     try:
+        if needs_voter_approval(user):
+            approval_svc.submit_replace(
+                db, voter_id, data, user, all_fields=all_fields
+            )
+            return RedirectResponse("/my-requests?submitted=1", status_code=303)
         replace_voter(db, voter_id, data, source_for(user), all_fields=all_fields)
     except ServiceError as exc:
         return render(
@@ -696,8 +706,22 @@ def delete_submit(
     if not can_soft_delete(user):
         return _forbidden(request, user, NO_ACCESS_PAGE_MESSAGE)
     try:
+        if needs_voter_approval(user):
+            approval_svc.submit_delete(db, voter_id, user)
+            return RedirectResponse("/my-requests?submitted=1", status_code=303)
         soft_delete(db, voter_id, source_for(user))
-    except ServiceError:
+    except ServiceError as exc:
+        if needs_voter_approval(user):
+            return render(
+                request,
+                "voters/delete.html",
+                {
+                    "user": user,
+                    "voter": get_active(db, voter_id) if exc.status_code != 404 else None,
+                    "error": exc.message,
+                },
+                status_code=exc.status_code,
+            )
         return RedirectResponse("/voters", status_code=303)
     return RedirectResponse("/voters?removed=1", status_code=303)
 
@@ -732,8 +756,15 @@ def _bulk_edit_page(request: Request, user, ids, values, errors, status_code=200
 async def bulk_edit_submit(request: Request, db: Session = Depends(get_db), user=Depends(web_user)):
     """Step 1 (no `apply`): show the field chooser. Step 2 (`apply=1`): validate and save.
 
-    Every role may use this; the service refuses fields the role may not change (403).
+    Managers and admins apply immediately. Users must edit one voter at a time for approval.
     """
+    if needs_voter_approval(user):
+        return _forbidden(
+            request,
+            user,
+            "Bulk edit is not available for User / Data Entry. Edit one voter at a time; "
+            "each change is submitted for Pending Approval.",
+        )
     form = await request.form()
     ids = _selected_ids(form)
     try:
@@ -757,6 +788,13 @@ async def bulk_edit_submit(request: Request, db: Session = Depends(get_db), user
 @router.post("/voters/bulk-delete")
 async def bulk_delete_submit(request: Request, db: Session = Depends(get_db), user=Depends(web_user)):
     """Step 1 shows the count and asks; only a second post with confirm=yes soft deletes."""
+    if needs_voter_approval(user):
+        return _forbidden(
+            request,
+            user,
+            "Bulk delete is not available for User / Data Entry. Delete one voter at a time; "
+            "each request is submitted for Pending Approval.",
+        )
     if not can_soft_delete(user):
         return _forbidden(request, user, NO_ACCESS_PAGE_MESSAGE)
     form = await request.form()

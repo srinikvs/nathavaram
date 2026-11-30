@@ -19,6 +19,12 @@ object ResultStatus {
 
     /** The user role tried to change a field only an owner/admin may change (or to delete). Nothing was applied. */
     const val FORBIDDEN = "forbidden"
+
+    /**
+     * A regular user change was queued for Manager / Super Admin approval.
+     * Nothing was written to voters; treat like [FORBIDDEN] on the device.
+     */
+    const val PENDING_APPROVAL = "pending_approval"
 }
 
 /** A voter as the server returns it (pull changes and `server_record`). `voter_id` is the key. */

@@ -533,6 +533,8 @@ class SyncResult(BaseModel):
     message: str | None = None
     server_revision: int | None = None
     server_record: VoterPublic | None = None
+    # Set when status is pending_approval so a client can open the request later.
+    change_request_id: int | None = None
 
 
 class SyncPushResponse(BaseModel):
@@ -606,3 +608,44 @@ class BulkVoterHardDelete(BaseModel):
 class BulkResult(BaseModel):
     count: int
     voter_ids: list[str]
+
+
+class ChangeRequestDiff(BaseModel):
+    field: str
+    label: str
+    old: object | None = None
+    new: object | None = None
+    changed: bool = True
+    old_display: str | None = None
+    new_display: str | None = None
+
+
+class ChangeRequestPublic(BaseModel):
+    id: int
+    voter_id: str | None = None
+    action: str
+    payload: dict[str, object]
+    snapshot: dict[str, object]
+    status: str
+    submitted_by: str
+    submitted_by_username: str
+    submitted_at: str
+    reviewed_by: str | None = None
+    reviewed_by_username: str | None = None
+    reviewed_at: str | None = None
+    review_note: str | None = None
+    diffs: list[ChangeRequestDiff] = []
+    message: str | None = None
+
+
+class ChangeRequestPage(BaseModel):
+    items: list[ChangeRequestPublic]
+    total: int
+    page: int
+    page_size: int
+
+
+class ChangeRequestReject(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    review_note: str = Field(min_length=1, max_length=2000)

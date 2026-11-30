@@ -142,13 +142,26 @@ def _push(ctx, headers, changes) -> list[dict]:
 
 @pytest.mark.parametrize("role", ["user", "manager", "admin"])
 def test_soft_delete_by_every_role_keeps_every_field_and_hides_the_row(ctx, role):
-    headers = _roles(ctx)[role]
+    roles = _roles(ctx)
+    headers = roles[role]
     voter = _create(ctx)
 
     removed = _soft_delete(ctx, voter["voter_id"], headers)
 
-    assert removed.status_code == 200, removed.text
-    body = removed.json()
+    if role == "user":
+        assert removed.status_code == 202, removed.text
+        assert removed.json()["action"] == "delete" and removed.json()["status"] == "pending"
+        assert _get(ctx, voter["voter_id"]).status_code == 200
+        assert (
+            ctx.client.post(
+                f"/api/change-requests/{removed.json()['id']}/approve", headers=roles["manager"]
+            ).status_code
+            == 200
+        )
+        body = ctx.client.get("/api/voters/deleted", headers=roles["manager"]).json()["items"][0]
+    else:
+        assert removed.status_code == 200, removed.text
+        body = removed.json()
     assert body["deleted_at"] is not None and body["hard_deleted_at"] is None
     for field in DATA_FIELDS:
         assert body[field] == voter[field], field
@@ -172,7 +185,7 @@ def test_soft_delete_stays_on_the_sync_pull_with_its_fields(ctx):
 def test_deleted_list_is_403_for_user_and_shows_kept_data_for_manager_and_admin(ctx):
     roles = _roles(ctx)
     voter = _create(ctx, village="Hidden Village")
-    _soft_delete(ctx, voter["voter_id"], roles["user"])
+    _soft_delete(ctx, voter["voter_id"], roles["manager"])
 
     assert ctx.client.get("/api/voters/deleted", headers=roles["user"]).status_code == 403
     assert _deleted_ids(ctx, roles["manager"]) == [voter["voter_id"]]
@@ -216,7 +229,7 @@ def test_active_voters_page_has_no_hard_delete_and_details_404_for_a_deleted_vot
 def test_restore_brings_back_the_exact_row(ctx, role):
     roles = _roles(ctx)
     voter = _create(ctx, party="YSRCP", village="Restore Village")
-    removed = _soft_delete(ctx, voter["voter_id"], roles["user"]).json()
+    removed = _soft_delete(ctx, voter["voter_id"], roles["manager"]).json()
 
     restored = ctx.client.post(f"/api/voters/{voter['voter_id']}/restore", headers=roles[role])
 
@@ -233,7 +246,7 @@ def test_restore_brings_back_the_exact_row(ctx, role):
 def test_user_cannot_restore_and_gets_403(ctx):
     roles = _roles(ctx)
     voter = _create(ctx)
-    _soft_delete(ctx, voter["voter_id"], roles["user"])
+    _soft_delete(ctx, voter["voter_id"], roles["manager"])
 
     denied = ctx.client.post(f"/api/voters/{voter['voter_id']}/restore", headers=roles["user"])
 
@@ -269,7 +282,7 @@ def test_web_restore_returns_the_voter_to_the_active_list(ctx):
 def test_hard_delete_strips_personal_data_and_keeps_a_sync_marker(ctx):
     roles = _roles(ctx)
     voter = _create(ctx)
-    _soft_delete(ctx, voter["voter_id"], roles["user"])
+    _soft_delete(ctx, voter["voter_id"], roles["manager"])
 
     hard = ctx.client.post(f"/api/voters/{voter['voter_id']}/hard-delete", headers=roles["manager"])
 
@@ -309,7 +322,7 @@ def test_hard_delete_requires_a_soft_deleted_voter(ctx):
 def test_user_gets_403_on_hard_delete(ctx):
     roles = _roles(ctx)
     voter = _create(ctx)
-    _soft_delete(ctx, voter["voter_id"], roles["user"])
+    _soft_delete(ctx, voter["voter_id"], roles["manager"])
 
     response = ctx.client.post(f"/api/voters/{voter['voter_id']}/hard-delete", headers=roles["user"])
 
@@ -370,7 +383,7 @@ def test_bulk_hard_delete_applies_to_soft_deleted_voters_when_confirmed(ctx):
 def test_bulk_hard_delete_is_403_for_user(ctx):
     roles = _roles(ctx)
     voter = _create(ctx)
-    _soft_delete(ctx, voter["voter_id"], roles["user"])
+    _soft_delete(ctx, voter["voter_id"], roles["manager"])
 
     response = ctx.client.post(
         "/api/voters/bulk-hard-delete",
@@ -394,6 +407,12 @@ def test_bulk_delete_is_soft_for_every_role_and_needs_confirm(ctx, role):
         "/api/voters/bulk-delete", headers=headers, json={"voter_ids": [voter["voter_id"]], "confirm": True}
     )
 
+    if role == "user":
+        assert no_confirm.status_code == 403
+        assert done.status_code == 403
+        assert "Pending Approval" in done.json()["detail"]
+        assert _get(ctx, voter["voter_id"]).status_code == 200
+        return
     assert no_confirm.status_code == 400
     assert done.status_code == 200, done.text
     assert voter["voter_id"] in _deleted_ids(ctx, ctx.auth)
@@ -417,6 +436,12 @@ def test_user_and_manager_bulk_edit_only_user_editable_fields(ctx, role):
         json={"voter_ids": [voter["voter_id"]], "values": {"first_name": "Changedname", "party": "INC"}},
     )
 
+    if role == "user":
+        assert allowed.status_code == 403
+        assert "Pending Approval" in allowed.json()["detail"]
+        assert blocked.status_code == 403
+        assert _get(ctx, voter["voter_id"]).json()["party"] == "TDP"
+        return
     assert allowed.status_code == 200, allowed.text
     assert blocked.status_code == 403
     assert "cannot change" in blocked.json()["detail"]
@@ -526,11 +551,11 @@ def test_sync_user_soft_delete_applies_and_keeps_fields(ctx):
 
     results = _push(ctx, roles["user"], [{"voter_id": voter["voter_id"], "updated_at": _later(), "deleted": True}])
 
-    assert results[0]["status"] == "applied", results
-    # A user's device gets the stripped tombstone back, not the personal fields it just deleted.
-    assert results[0]["server_record"]["deleted_at"] is not None
-    assert results[0]["server_record"]["first_name"] == ""
-    assert results[0]["server_record"]["mobile"] is None
+    assert results[0]["status"] == "pending_approval", results
+    # Voters unchanged; device sees the still-active server row until Approve.
+    assert results[0]["server_record"]["deleted_at"] is None
+    assert results[0]["server_record"]["first_name"] == voter["first_name"]
+    assert _get(ctx, voter["voter_id"]).status_code == 200
 
 
 def test_sync_user_cannot_restore_a_soft_deleted_voter(ctx):
@@ -666,9 +691,19 @@ def test_user_create_with_a_hard_deleted_voter_id_is_a_new_record_not_a_restore(
 
     created = ctx.client.post("/api/voters", headers=roles["user"], json=voter_payload(first_name="Fresh"))
 
-    assert created.status_code == 201, created.text
-    assert created.json()["first_name"] == "Fresh"
-    assert created.json()["hard_deleted_at"] is None and created.json()["deleted_at"] is None
+    assert created.status_code == 202, created.text
+    assert created.json()["action"] == "create"
+    assert created.json()["payload"]["first_name"] == "Fresh"
+    assert ctx.client.get(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).status_code == 404
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{created.json()['id']}/approve", headers=roles["manager"]
+        ).status_code
+        == 200
+    )
+    body = ctx.client.get(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).json()
+    assert body["first_name"] == "Fresh"
+    assert body["hard_deleted_at"] is None and body["deleted_at"] is None
 
 
 def test_sync_change_after_hard_delete_creates_a_new_record_not_a_restore(ctx):
