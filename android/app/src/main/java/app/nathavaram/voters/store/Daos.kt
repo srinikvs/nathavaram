@@ -24,6 +24,15 @@ interface VoterDao {
     @Query("SELECT * FROM voters WHERE dirty = 1 ORDER BY updated_at")
     suspend fun dirtyRows(): List<VoterEntity>
 
+    @Query(
+        """
+        SELECT * FROM voters
+        WHERE pending_change_request_id IS NOT NULL
+        ORDER BY updated_at
+        """,
+    )
+    suspend fun pendingApprovalRows(): List<VoterEntity>
+
     @Query("SELECT COUNT(*) FROM voters WHERE dirty = 1")
     fun dirtyCount(): Flow<Int>
 

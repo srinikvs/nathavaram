@@ -11,6 +11,8 @@ import java.time.Instant
 interface SyncApi {
     suspend fun pull(since: Long, limit: Int): PullResponse
     suspend fun push(request: PushRequest): PushResponse
+    /** Used to clear local Pending approval after Approve / Reject / Cancel. */
+    suspend fun changeRequest(id: Long): ChangeRequestDto
 }
 
 data class SyncSummary(
@@ -45,11 +47,43 @@ class SyncEngine(
     suspend fun run(): SyncSummary {
         val tally = Tally()
         push(tally)
+        refreshPendingApprovals()
         pull(tally)
         return SyncSummary(
             tally.applied, tally.conflicts,
             tally.validationErrors, tally.pulled, tally.clockSkew,
         )
+    }
+
+    /**
+     * After a User edit is queued, the local row keeps the edit with pending markers.
+     * Approve advances the voter revision (pull applies it). Reject / cancel leaves the
+     * voter unchanged, so we poll the change-request status and clear the markers.
+     */
+    private suspend fun refreshPendingApprovals() {
+        for (row in dao.pendingApprovalRows()) {
+            val requestId = row.pendingChangeRequestId ?: continue
+            val status = try {
+                api.changeRequest(requestId).status
+            } catch (_: Exception) {
+                continue
+            }
+            when (status) {
+                "pending" -> Unit
+                "approved" -> dao.upsert(
+                    row.copy(pendingChangeRequestId = null, pendingApprovalStatus = null),
+                )
+                else -> dao.upsert(
+                    // Rejected or cancelled: keep the local values, mark dirty so the operator
+                    // can fix and push again after cancelling is no longer blocking.
+                    row.copy(
+                        pendingChangeRequestId = null,
+                        pendingApprovalStatus = null,
+                        dirty = true,
+                    ),
+                )
+            }
+        }
     }
 
     private suspend fun push(tally: Tally) {
@@ -73,7 +107,7 @@ class SyncEngine(
         decision.conflict?.let { conflictDao.upsert(it) }
         if (decision.kind == PushKind.APPLIED) conflictDao.delete(voterId)
         when (decision.kind) {
-            PushKind.APPLIED -> tally.applied++
+            PushKind.APPLIED, PushKind.PENDING_APPROVAL -> tally.applied++
             PushKind.CONFLICT, PushKind.FORBIDDEN -> tally.conflicts++
             PushKind.VALIDATION_ERROR -> tally.validationErrors++
             PushKind.UNKNOWN -> Unit

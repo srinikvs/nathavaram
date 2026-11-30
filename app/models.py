@@ -27,7 +27,7 @@ class Base(DeclarativeBase):
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (
-        CheckConstraint("role IN ('admin', 'user')", name="ck_users_role"),
+        CheckConstraint("role IN ('admin', 'manager', 'user')", name="ck_users_role"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -335,3 +335,38 @@ class CampaignIdempotencyKey(Base):
         ForeignKey("campaigns.id", ondelete="CASCADE"), nullable=False, index=True
     )
     created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+_CHANGE_ACTION_SQL = "'update', 'create', 'delete'"
+_CHANGE_STATUS_SQL = "'pending', 'approved', 'rejected', 'cancelled'"
+
+
+class VoterChangeRequest(Base):
+    """A proposed voter create/update/delete waiting for manager or admin review.
+
+    Regular users never write the voters table directly: their edits land here first.
+    Requests are kept forever (approve/reject/cancel only change status).
+    """
+
+    __tablename__ = "voter_change_requests"
+    __table_args__ = (
+        CheckConstraint(
+            f"action IN ({_CHANGE_ACTION_SQL})", name="ck_voter_change_requests_action"
+        ),
+        CheckConstraint(
+            f"status IN ({_CHANGE_STATUS_SQL})", name="ck_voter_change_requests_status"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # Proposed or existing VoterId. Null only if a create somehow lacks one (not used in practice).
+    voter_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    snapshot_json: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    submitted_by: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    submitted_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    reviewed_by: Mapped[str | None] = mapped_column(String(36))
+    reviewed_at: Mapped[str | None] = mapped_column(String(32))
+    review_note: Mapped[str | None] = mapped_column(Text)

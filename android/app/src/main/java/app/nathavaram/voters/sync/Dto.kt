@@ -19,6 +19,13 @@ object ResultStatus {
 
     /** The user role tried to change a field only an owner/admin may change (or to delete). Nothing was applied. */
     const val FORBIDDEN = "forbidden"
+
+    /**
+     * A regular user change was queued for Manager / Super Admin approval.
+     * Nothing was written to voters. Keep the local edit, store [PushResult.changeRequestId],
+     * and show Pending approval until the request is approved or rejected.
+     */
+    const val PENDING_APPROVAL = "pending_approval"
 }
 
 /** A voter as the server returns it (pull changes and `server_record`). `voter_id` is the key. */
@@ -93,6 +100,14 @@ data class PushResult(
     val message: String? = null,
     @SerialName("server_revision") val serverRevision: Long? = null,
     @SerialName("server_record") val serverRecord: VoterDto? = null,
+    @SerialName("change_request_id") val changeRequestId: Long? = null,
+)
+
+/** Minimal change-request view so sync can clear local pending state after review. */
+@Serializable
+data class ChangeRequestDto(
+    val id: Long,
+    val status: String,
 )
 
 @Serializable

@@ -81,7 +81,12 @@ fun SearchScreen(vm: AppViewModel) {
                     val name = listOfNotNull(voter.firstName, voter.lastName).joinToString(" ")
                     Text(name, style = MaterialTheme.typography.titleMedium)
                     val place = listOfNotNull(voter.houseNo, voter.street, voter.village).joinToString(", ").ifEmpty { "-" }
-                    Text("${voter.voterId} · $place" + if (voter.dirty) " · not synced" else "")
+                    val syncNote = when {
+                        voter.pendingApprovalStatus != null -> " · Pending approval"
+                        voter.dirty -> " · not synced"
+                        else -> ""
+                    }
+                    Text("${voter.voterId} · $place$syncNote")
                 }
                 HorizontalDivider()
             }

@@ -9,7 +9,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.config import ROOT
 from app.constants import GENDERS, PARTIES, USER_EDITABLE_FIELDS
-from app.permissions import permission_flags
+from app.permissions import can_approve_voter_changes, permission_flags
 from app.security import csrf_token_for
 from app.validation import parse_dt
 from app.web.nav import active_path, sections_for
@@ -41,12 +41,39 @@ templates.env.filters["ist"] = format_ist
 templates.env.filters["display"] = display
 
 
+def _nav_badges(user) -> dict[str, int]:
+    """Pending Approvals count for the sidebar badge (managers/admins only)."""
+    if user is None or not can_approve_voter_changes(user):
+        return {}
+    try:
+        from app import database
+        from app.services.approvals import pending_count
+
+        if database.SessionLocal is None:
+            return {}
+        db = database.SessionLocal()
+        try:
+            count = pending_count(db)
+        finally:
+            db.close()
+    except Exception:
+        return {}
+    return {"pending_approvals": count} if count else {}
+
+
 def render(request: Request, name: str, context: dict, status_code: int = 200):
     settings = request.app.state.settings
     session_token = request.cookies.get(settings.cookie_name)
     csrf_token = csrf_token_for(session_token, settings) if session_token else ""
     perms = permission_flags(context.get("user"))
-    payload = {"request": request, "csrf_token": csrf_token, "perms": perms, **context}
+    user = context.get("user")
+    payload = {
+        "request": request,
+        "csrf_token": csrf_token,
+        "perms": perms,
+        "nav_badges": context.get("nav_badges") or _nav_badges(user),
+        **context,
+    }
     # Starlette 0.41 names the request argument first. Fall back for older builds.
     try:
         return templates.TemplateResponse(request, name, payload, status_code=status_code)

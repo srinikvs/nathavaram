@@ -32,6 +32,7 @@ private class FakeSyncApi : SyncApi {
     val pullSince = mutableListOf<Long>()
     val pages = mutableListOf<PullResponse>()
     var onPush: (PushRequest) -> PushResponse = { PushResponse(SERVER_TIME, 1, emptyList()) }
+    var changeRequests: MutableMap<Long, ChangeRequestDto> = mutableMapOf()
 
     override suspend fun push(request: PushRequest): PushResponse {
         pushRequests += request
@@ -42,6 +43,9 @@ private class FakeSyncApi : SyncApi {
         pullSince += since
         return if (pages.isEmpty()) PullResponse(SERVER_TIME, since, since, false, emptyList()) else pages.removeAt(0)
     }
+
+    override suspend fun changeRequest(id: Long): ChangeRequestDto =
+        changeRequests[id] ?: ChangeRequestDto(id = id, status = "pending")
 
     companion object {
         const val SERVER_TIME = "2026-11-11T12:00:00.000000Z"
@@ -72,6 +76,45 @@ class SyncEngineTest {
 
     private fun page(vararg changes: VoterDto, hasMore: Boolean, serverRevision: Long = 99) =
         PullResponse(FakeSyncApi.SERVER_TIME, serverRevision, 0, hasMore, changes.toList())
+
+    @Test
+    fun `pending_approval keeps local edit and clears markers after reject`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(Fixtures.entity(VOTER_1, "LocalEdit", dirty = true, updatedAt = T3, party = "BJP", revision = 2))
+        api.onPush = {
+            PushResponse(
+                FakeSyncApi.SERVER_TIME,
+                2,
+                listOf(
+                    PushResult(
+                        voterId = VOTER_1,
+                        status = ResultStatus.PENDING_APPROVAL,
+                        message = "Submitted for approval",
+                        serverRevision = 2,
+                        serverRecord = Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 2),
+                        changeRequestId = 99L,
+                    ),
+                ),
+            )
+        }
+        api.changeRequests[99L] = ChangeRequestDto(id = 99L, status = "pending")
+        engine().run()
+        val pending = dao.get(VOTER_1)!!
+        assertEquals("LocalEdit", pending.firstName)
+        assertEquals("BJP", pending.party)
+        assertFalse(pending.dirty)
+        assertEquals(99L, pending.pendingChangeRequestId)
+        assertEquals(ResultStatus.PENDING_APPROVAL, pending.pendingApprovalStatus)
+
+        api.changeRequests[99L] = ChangeRequestDto(id = 99L, status = "rejected")
+        api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
+        engine().run()
+        val afterReject = dao.get(VOTER_1)!!
+        assertNull(afterReject.pendingChangeRequestId)
+        assertNull(afterReject.pendingApprovalStatus)
+        assertTrue(afterReject.dirty)
+        assertEquals("LocalEdit", afterReject.firstName)
+    }
 
     @Test
     fun `one conflict does not drop the rest of the batch`() = runBlocking {

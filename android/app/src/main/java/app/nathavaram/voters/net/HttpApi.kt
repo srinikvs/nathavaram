@@ -1,5 +1,6 @@
 package app.nathavaram.voters.net
 
+import app.nathavaram.voters.sync.ChangeRequestDto
 import app.nathavaram.voters.sync.LoginRequest
 import app.nathavaram.voters.sync.LoginResponse
 import app.nathavaram.voters.sync.PullResponse
@@ -68,6 +69,13 @@ class HttpApi(
         val http = authed(Request.Builder().url(url("api/sync/push")).post(body))
         return execute(http, sentBearer = true) {
             SyncJson.json.decodeFromString(PushResponse.serializer(), it)
+        }
+    }
+
+    override suspend fun changeRequest(id: Long): ChangeRequestDto {
+        val http = authed(Request.Builder().url(url("api/change-requests/$id")).get())
+        return execute(http, sentBearer = true) {
+            SyncJson.json.decodeFromString(ChangeRequestDto.serializer(), it)
         }
     }
 

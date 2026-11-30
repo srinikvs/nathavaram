@@ -78,6 +78,8 @@ def test_owner_sees_all_sections_in_order_with_every_link(ctx):
     assert _titles(sidebar) == SECTION_TITLES
     expected = {
         "/voters",
+        "/approvals",
+        "/voters/deleted",
         "/reports",
         "/issues",
         "/master-data",
@@ -87,6 +89,7 @@ def test_owner_sees_all_sections_in_order_with_every_link(ctx):
         *CAMPAIGN_PATHS,
     }
     assert expected | set(SOON_PATHS) <= _hrefs(sidebar)
+    assert "/my-requests" not in _hrefs(sidebar)
     assert 'action="/logout"' in sidebar
     assert "Log out" in sidebar
     assert "Coming soon" in sidebar
@@ -98,8 +101,8 @@ def test_regular_user_does_not_see_admin_links(ctx):
     sidebar = _sidebar(ctx.client.get("/voters").text)
 
     hrefs = _hrefs(sidebar)
-    assert not hrefs & set(ADMIN_ONLY_PATHS + ["/users"])
-    assert {"/voters", "/reports", "/change-password", "/dashboard", "/slips"} <= hrefs
+    assert not hrefs & set(ADMIN_ONLY_PATHS + ["/users", "/approvals", "/voters/deleted"])
+    assert {"/voters", "/my-requests", "/reports", "/change-password", "/dashboard", "/slips"} <= hrefs
     assert 'action="/logout"' in sidebar
     assert _titles(sidebar) == SECTION_TITLES
 
@@ -109,7 +112,7 @@ def test_non_owner_admin_sees_admin_links_and_users(ctx):
 
     hrefs = _hrefs(_sidebar(ctx.client.get("/voters").text))
 
-    assert set(ADMIN_ONLY_PATHS) | {"/users", "/voters/deleted"} <= hrefs
+    assert set(ADMIN_ONLY_PATHS) | {"/users", "/voters/deleted", "/approvals"} <= hrefs
 
 
 @pytest.mark.parametrize("path", ADMIN_ONLY_PATHS + ["/users", "/voters/deleted"])

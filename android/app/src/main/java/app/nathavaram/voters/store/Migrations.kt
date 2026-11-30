@@ -113,6 +113,18 @@ object Migrations {
         }
     }
 
+    /**
+     * v4 -> v5. Adds local pending-approval tracking so a User sync that returns
+     * `pending_approval` keeps the local edit and shows "Pending approval" instead of
+     * silently replacing the row with the unchanged server record.
+     */
+    val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_change_request_id` INTEGER")
+            db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_approval_status` TEXT")
+        }
+    }
+
     private const val HOUSE_PREFIX = "H.No "
     private const val HOUSE_NO_MAX = 64
 

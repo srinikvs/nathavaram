@@ -462,3 +462,53 @@ abbr { text-decoration: none; color: var(--chili); }
   border: 1px solid var(--line); background: var(--paper-2); border-radius: 6px;
   padding: 4px 8px; cursor: pointer; font: inherit;
 }
+
+/* Voter change-request Approvals (Pending Approval workflow) */
+.nav-count-badge {
+  flex-shrink: 0; min-width: 1.4rem; text-align: center;
+  font-size: 0.72rem; font-weight: 700; letter-spacing: 0.02em;
+  background: var(--chili); color: #fff; border-radius: 999px;
+  padding: 1px 7px; line-height: 1.4;
+}
+.status-badge, .role-badge {
+  display: inline-block; font-size: 0.78rem; font-weight: 700;
+  letter-spacing: 0.02em; border-radius: 6px; padding: 2px 8px;
+  border: 1px solid var(--line); background: var(--paper-2);
+}
+.status-pending { background: #fff4e0; border-color: #e0b45a; color: #7a4e00; }
+.status-approved { background: var(--ok); border-color: #6a9a5a; color: #1f4d1a; }
+.status-rejected { background: #fde8e4; border-color: #d9897a; color: #8a2a1a; }
+.status-cancelled { background: #eee; color: var(--muted); }
+.role-badge { background: #e8eef5; border-color: #8aa0b8; color: #1f3a5f; }
+.role-badge.role-reviewer { background: #e7f2ea; border-color: #6a9a5a; color: #1f4d1a; }
+.approval-steps {
+  list-style: none; margin: 0 0 18px; padding: 0;
+  display: flex; flex-wrap: wrap; gap: 8px;
+}
+.approval-step {
+  flex: 1 1 140px; min-width: 120px; border: 1px solid var(--line);
+  border-radius: 8px; padding: 10px 12px; background: var(--paper-2);
+  opacity: 0.65;
+}
+.approval-step.is-current, .approval-step.is-done { opacity: 1; }
+.approval-step.is-pending { border-color: #e0b45a; background: #fff4e0; }
+.approval-step.is-ok { border-color: #6a9a5a; background: var(--ok); }
+.approval-step.is-bad { border-color: #d9897a; background: #fde8e4; }
+.approval-step-label { display: block; font-weight: 700; }
+.approval-step-hint { display: block; font-size: 0.82rem; color: var(--muted); margin-top: 2px; }
+.approval-roles { display: grid; gap: 8px; margin-bottom: 16px; }
+.approval-roles p { margin: 0; }
+.approval-actions {
+  display: grid; gap: 16px; margin: 18px 0;
+  grid-template-columns: 1fr;
+}
+@media (min-width: 720px) {
+  .approval-actions { grid-template-columns: auto 1fr; align-items: start; }
+}
+.approve-btn { background: #2f6b3a; border-color: #2f6b3a; color: #fff; }
+.approve-btn:hover { filter: brightness(1.05); }
+.reject-btn { background: var(--chili); border-color: var(--chili); color: #fff; }
+.reject-form { display: grid; gap: 8px; }
+.diff-table tr.is-changed td { background: #fff8e8; }
+.conflict-list { margin: 8px 0 0; padding-left: 1.2rem; }
+.inline-form { display: inline-block; margin: 0; }

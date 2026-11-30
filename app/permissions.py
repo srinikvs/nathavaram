@@ -6,14 +6,18 @@ these helpers on the server.
 
 | Capability                              | user | manager | admin |
 |-----------------------------------------|------|---------|-------|
-| Create voter (all fields)               |  yes |   yes   |  yes  |
-| Edit USER_EDITABLE_FIELDS               |  yes |   yes   |  yes  |
+| Create / edit / soft-delete voters      |  yes*|   yes   |  yes  |
+| Edit USER_EDITABLE_FIELDS (direct)      |  no* |   yes   |  yes  |
 | Edit every other field (not VoterId)    |  no  |   no    |  yes  |
-| Soft delete (single and bulk)           |  yes |   yes   |  yes  |
+| Soft delete applies immediately         |  no* |   yes   |  yes  |
 | See Deleted voters, restore             |  no  |   yes   |  yes  |
 | Hard delete (permanent, PII removed)    |  no  |   yes   |  yes  |
+| Approve / reject change requests        |  no  |   yes   |  yes  |
 | Import, export, Master Data            |  no  |   no    |  yes  |
 | Manage user accounts                    |  no  |   no    |  yes  |
+
+*A regular `user` may submit create / edit / soft-delete as a pending change request; the
+voters table is updated only when a manager or admin approves it.
 """
 
 from __future__ import annotations
@@ -39,6 +43,16 @@ def is_owner(user) -> bool:
 def can_edit_all_fields(user) -> bool:
     """Admin (and so the owner) may edit every voter field except VoterId."""
     return is_admin(user)
+
+
+def needs_voter_approval(user) -> bool:
+    """True when create/edit/soft-delete must be queued instead of writing voters."""
+    return _role(user) == ROLE_USER
+
+
+def can_approve_voter_changes(user) -> bool:
+    """Manager or admin may approve or reject pending voter change requests."""
+    return _role(user) in REVIEW_ROLES
 
 
 def can_soft_delete(user) -> bool:
@@ -92,6 +106,8 @@ def permission_flags(user) -> dict[str, bool]:
         "admin": is_admin(user),
         "owner": is_owner(user),
         "edit_all": can_edit_all_fields(user),
+        "needs_approval": needs_voter_approval(user),
+        "approve_changes": can_approve_voter_changes(user),
         "soft_delete": can_soft_delete(user),
         "review_deleted": can_review_deleted(user),
         "restore": can_restore(user),

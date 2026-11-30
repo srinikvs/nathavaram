@@ -263,10 +263,15 @@ def test_regular_user_cannot_export_import_or_delete_but_can_search_and_edit(ctx
     assert ctx.client.get(f"/api/voters/{created['voter_id']}", headers=user).status_code == 200
     edited = ctx.client.patch(f"/api/voters/{created['voter_id']}", headers=user, json={"party": "BJP"})
     assert edited.status_code == 200
-    assert edited.json()["party"] == "BJP"
+    assert edited.json()["status"] == "pending_approval"
+    # Pending Approval does not change the active voter.
+    assert search(ctx).json()["total"] == 1
 
-    assert ctx.client.delete(f"/api/voters/{created['voter_id']}", headers=user).status_code == 200  # soft delete
-    # A soft-deleted voter leaves search, so the active list is empty again.
+    deleted = ctx.client.delete(f"/api/voters/{created['voter_id']}", headers=user)
+    assert deleted.status_code == 409  # one pending already
+    # Cancel update, then soft-delete request, then admin approves delete via manager path:
+    # use admin soft delete to clear the list for this smoke test.
+    assert ctx.client.delete(f"/api/voters/{created['voter_id']}", headers=ctx.auth).status_code == 200
     assert search(ctx).json()["total"] == 0
 
 

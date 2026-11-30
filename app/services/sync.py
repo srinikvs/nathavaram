@@ -31,7 +31,12 @@ from sqlalchemy.orm import Session
 from app.constants import DATA_FIELDS, SYNC_BATCH_LIMIT
 from app.errors import ServiceError
 from app.models import User, Voter
-from app.permissions import can_edit_all_fields, can_restore, can_review_deleted
+from app.permissions import (
+    can_edit_all_fields,
+    can_restore,
+    can_review_deleted,
+    needs_voter_approval,
+)
 from app.schemas import (
     SyncChange,
     SyncPullResponse,
@@ -41,6 +46,7 @@ from app.schemas import (
     VoterPublic,
     VoterWrite,
 )
+from app.services import approvals as approval_svc
 from app.services.revision import allocate_revision, current_revision
 from app.services.voters import (
     UNRECOVERABLE_RESTORE_MESSAGE,
@@ -122,7 +128,8 @@ def push_changes(db: Session, body: SyncPushRequest, user: User) -> SyncPushResp
 
 
 def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) -> SyncResult:
-    """Apply one change inside a savepoint; a database error rejects only this change."""
+    """Apply one change inside a savepoint; a failure rejects only this change, never the batch."""
+    key = normalize_voter_id(change.voter_id) if change.voter_id else ""
     try:
         with db.begin_nested():
             return _apply_one(db, change, device_id, user)
@@ -136,6 +143,21 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
             message="Another change for this VoterId was stored first",
             server_revision=winner.revision if winner is not None else None,
             server_record=_visible_record(winner, user) if winner is not None else None,
+        )
+    except ServiceError as exc:
+        existing = db.get(Voter, key) if key else None
+        if existing is not None:
+            return _forbidden(existing, user, exc.message)
+        return SyncResult(
+            voter_id=key or normalize_voter_id(change.voter_id),
+            status="forbidden" if exc.status_code in {403, 409} else "validation_error",
+            message=exc.message,
+        )
+    except Exception:
+        return SyncResult(
+            voter_id=key or normalize_voter_id(change.voter_id),
+            status="validation_error",
+            message="Change could not be applied",
         )
 
 
@@ -151,6 +173,24 @@ def _forbidden(existing: Voter, user: User, message: str) -> SyncResult:
         message=message,
         server_revision=existing.revision,
         server_record=_visible_record(existing, user),
+    )
+
+
+def _pending_approval(
+    voter_id: str,
+    user: User,
+    request_id: int,
+    *,
+    existing: Voter | None = None,
+) -> SyncResult:
+    """User change queued for review. Nothing written to voters; treat like forbidden on device."""
+    return SyncResult(
+        voter_id=voter_id,
+        status="pending_approval",
+        message=approval_svc.SUBMITTED_MESSAGE,
+        server_revision=existing.revision if existing is not None else None,
+        server_record=_visible_record(existing, user) if existing is not None else None,
+        change_request_id=request_id,
     )
 
 
@@ -195,6 +235,16 @@ def _apply_one(db: Session, change: SyncChange, device_id: str, user: User) -> S
                 created = dump_dt(check_client_timestamp(change.created_at))
             except ValueError as exc:
                 return SyncResult(voter_id=voter_key, status="validation_error", message=str(exc))
+        if needs_voter_approval(user):
+            try:
+                row = approval_svc.submit_create(db, snapshot, user, commit=False)
+            except ServiceError as exc:
+                return SyncResult(
+                    voter_id=voter_key,
+                    status="forbidden" if exc.status_code in {403, 409} else "validation_error",
+                    message=exc.message,
+                )
+            return _pending_approval(voter_key, user, row.id)
         voter = Voter(
             voter_id=voter_key,
             created_at=created,
@@ -258,6 +308,12 @@ def _apply_delete(
         return _conflict(existing, user, "Server record has the same updated_at and is still active")
     if existing.deleted_at is None and _stale_base(existing, base_revision):
         return _conflict(existing, user, "Server record changed after base_revision")
+    if needs_voter_approval(user):
+        try:
+            row = approval_svc.submit_delete(db, record_id, user, commit=False)
+        except ServiceError as exc:
+            return _forbidden(existing, user, exc.message)
+        return _pending_approval(record_id, user, row.id, existing=existing)
     stamp = dump_dt(incoming)
     existing.deleted_at = stamp
     existing.updated_at = stamp
@@ -314,6 +370,19 @@ def _merge_existing(
             blocked = disallowed_changes(existing, {f: getattr(snapshot, f) for f in DATA_FIELDS})
             if blocked:
                 return _forbidden(existing, user, forbidden_fields_message(blocked))
+    if needs_voter_approval(user):
+        # Soft-deleted revive is a restore: users cannot queue that (submit_create path
+        # already refuses soft-deleted ids; keep the same rule here).
+        if existing.deleted_at is not None:
+            return _forbidden(existing, user, RESTORE_FORBIDDEN_MESSAGE)
+        try:
+            values = {field: getattr(snapshot, field) for field in DATA_FIELDS}
+            row = approval_svc.submit_update(
+                db, existing.voter_id, values, user, all_fields=False, commit=False
+            )
+        except ServiceError as exc:
+            return _forbidden(existing, user, exc.message)
+        return _pending_approval(existing.voter_id, user, row.id, existing=existing)
     _write_snapshot(existing, snapshot)
     existing.deleted_at = None
     existing.hard_deleted_at = None

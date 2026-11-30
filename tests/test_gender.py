@@ -176,7 +176,9 @@ def test_regular_user_echoing_the_stored_gender_back_is_not_refused(ctx):
     )
 
     assert patched.status_code == 200, patched.text
-    assert patched.json()["gender"] == "Male"
+    assert "gender" not in patched.json()["payload"]
+    assert patched.json()["payload"]["party"] == "BJP"
+    assert _get(ctx, voter["voter_id"])["gender"] == "Male"
 
 
 def test_sync_push_stores_a_canonical_gender_and_rejects_an_invalid_one(ctx):
@@ -311,12 +313,18 @@ def test_web_user_post_cannot_change_gender(ctx):
 def test_web_user_edit_without_the_disabled_gender_keeps_it(ctx):
     voter = _create(ctx, gender="Male")
     make_user(ctx)
+    manager = make_user(ctx, "gender.mgr", "gender-mgr-12", role="manager")
     _web_login(ctx, USER_NAME, USER_PASSWORD)
     posted = {key: value for key, value in _posted_row(voter, party="BJP").items() if key != "gender"}
 
     saved = _edit_post(ctx, voter["voter_id"], **posted)  # a disabled select is not posted
 
     assert saved.status_code == 303, saved.text
+    assert "/my-requests" in saved.headers["location"]
+    assert _get(ctx, voter["voter_id"])["party"] == "TDP"  # pending until Approve
+    pending = ctx.client.get("/api/change-requests?status=pending", headers=manager).json()["items"]
+    match = next(item for item in pending if item["voter_id"] == voter["voter_id"])
+    assert ctx.client.post(f"/api/change-requests/{match['id']}/approve", headers=manager).status_code == 200
     stored = _get(ctx, voter["voter_id"])
     assert stored["gender"] == "Male" and stored["party"] == "BJP"
 
