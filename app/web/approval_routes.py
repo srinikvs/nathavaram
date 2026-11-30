@@ -327,6 +327,7 @@ async def reject_submit(
     form = await request.form()
     reason = str(form.get("review_note") or "")
     try:
+        # Same length/required rules as the JSON API (normalize_review_note).
         approval_svc.reject_request(db, request_id, user, reason)
     except ServiceError as exc:
         row = approval_svc.get_request(db, request_id)

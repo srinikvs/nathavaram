@@ -93,9 +93,9 @@ def test_user_can_update_every_user_editable_field(ctx):
 
     patched = ctx.client.patch(f"/api/voters/{voter['voter_id']}", headers=user, json=ALLOWED_CHANGES)
 
-    assert patched.status_code == 202, patched.text
+    assert patched.status_code == 200, patched.text
     body = patched.json()
-    assert body["status"] == "pending" and body["action"] == "update"
+    assert body["status"] == "pending_approval" and body["action"] == "update"
     for field, value in ALLOWED_CHANGES.items():
         if field == "mobile":
             assert body["payload"][field].endswith("0077")  # masked in API responses
@@ -154,7 +154,7 @@ def test_user_may_echo_unchanged_locked_fields(ctx):
 
     patched = ctx.client.patch(f"/api/voters/{voter['voter_id']}", headers=user, json={**echo, "party": "BJP"})
 
-    assert patched.status_code == 202, patched.text
+    assert patched.status_code == 200, patched.text
     assert patched.json()["payload"]["party"] == "BJP"
     assert "first_name" not in patched.json()["payload"]
     assert _get(ctx, voter["voter_id"])["party"] == voter["party"]
@@ -202,9 +202,9 @@ def test_user_create_behaviour_is_unchanged_and_accepts_the_new_fields(ctx):
 
     created = ctx.client.post("/api/voters", headers=user, json=voter_payload())
 
-    assert created.status_code == 202, created.text
+    assert created.status_code == 200, created.text
     body = created.json()
-    assert body["action"] == "create" and body["status"] == "pending"
+    assert body["action"] == "create" and body["status"] == "pending_approval"
     assert (body["payload"]["village"], body["payload"]["panchayath"], body["payload"]["is_local"]) == (
         "Samplevillage",
         "Samplepanchayath",

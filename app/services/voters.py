@@ -287,12 +287,14 @@ def check_hard_deletable(voter: Voter) -> None:
 
 
 def hard_delete(db: Session, voter_id: str, source_id: str) -> Voter:
+    from app.services.approvals import scrub_change_requests_for_voters
     from app.services.campaigns import scrub_recipient_mobiles_for_voters
 
     voter = load_any(db, voter_id)
     check_hard_deletable(voter)
     hard_delete_voter(db, voter, source_id, _now())
     scrub_recipient_mobiles_for_voters(db, [voter_id])
+    scrub_change_requests_for_voters(db, [voter_id])
     db.commit()
     db.refresh(voter)
     return voter

@@ -4,7 +4,7 @@ import app.nathavaram.voters.store.ConflictEntity
 import app.nathavaram.voters.store.VoterEntity
 import app.nathavaram.voters.domain.Timestamps
 
-enum class PushKind { APPLIED, CONFLICT, FORBIDDEN, VALIDATION_ERROR, UNKNOWN }
+enum class PushKind { APPLIED, CONFLICT, FORBIDDEN, PENDING_APPROVAL, VALIDATION_ERROR, UNKNOWN }
 
 /** What to write after one push result. Pure data, so the rules can be unit tested. */
 data class PushDecision(
@@ -56,6 +56,7 @@ object SyncMerge {
             mandal = dto.mandal, currentCity = dto.currentCity, isLocal = dto.isLocal,
             party = dto.party, constituency = dto.constituency, createdAt = dto.createdAt, updatedAt = dto.updatedAt,
             revision = dto.revision, deletedAt = null, sourceId = dto.sourceId, dirty = false,
+            pendingChangeRequestId = null, pendingApprovalStatus = null,
         )
 
     /**
@@ -71,16 +72,25 @@ object SyncMerge {
         deletedAt = dto.deletedAt,
         sourceId = dto.sourceId,
         dirty = false,
+        pendingChangeRequestId = null,
+        pendingApprovalStatus = null,
     )
 
     /**
      * A still-dirty local row that is newer than the pulled one is not overwritten, because it
      * still has to be pushed. Its revision moves up to the one just seen, so the push carries a
      * current `base_revision` and wins by `updated_at` instead of being rejected as stale.
+     *
+     * A row waiting on Pending Approval also keeps its local edit while the server revision has
+     * not moved (reject leaves the voter unchanged). When the server revision advances, the
+     * pull wins and clears the pending markers (typical after Approve).
      */
     fun applyPulled(local: VoterEntity?, dto: VoterDto): PullDecision {
         if (local != null && local.dirty && Timestamps.isNewer(local.updatedAt, dto.updatedAt)) {
             return PullDecision(local.copy(revision = maxOf(local.revision, dto.revision)), keptLocal = true)
+        }
+        if (local != null && local.pendingApprovalStatus != null && dto.revision <= local.revision) {
+            return PullDecision(local, keptLocal = true)
         }
         return PullDecision(fromDto(dto), keptLocal = false)
     }
@@ -88,6 +98,7 @@ object SyncMerge {
     /**
      * [local] is the row as stored now (null if it vanished), [pushed] the snapshot that was sent.
      * Server wins on `conflict` and `forbidden`; the operator gets a [ConflictEntity].
+     * `pending_approval` keeps the local edit and records the change-request id.
      */
     fun applyPushResult(
         local: VoterEntity?,
@@ -101,21 +112,32 @@ object SyncMerge {
             // The server refused a field the user role may not change. It applied nothing, so the
             // server row replaces the local edit and the operator sees the reason.
             ResultStatus.FORBIDDEN -> serverWins(PushKind.FORBIDDEN, ResultStatus.FORBIDDEN, local, pushed, result, now)
-            // Queued for Pending Approval: voters unchanged; show the server row and note.
-            ResultStatus.PENDING_APPROVAL -> serverWins(
-                PushKind.FORBIDDEN,
-                ResultStatus.PENDING_APPROVAL,
-                local,
-                pushed,
-                result,
-                now,
-            )
+            ResultStatus.PENDING_APPROVAL -> pendingApproval(local, pushed, result)
             ResultStatus.VALIDATION_ERROR -> PushDecision(
                 PushKind.VALIDATION_ERROR,
                 conflict = conflictNote(pushed.voterId, ResultStatus.VALIDATION_ERROR, result, local ?: pushed, null, now),
             )
             else -> PushDecision(PushKind.UNKNOWN)
         }
+    }
+
+    /**
+     * Keep the local edit, clear dirty (do not re-push), and store the pending request id/status
+     * so the UI can show "Pending approval". Do not replace with [PushResult.serverRecord].
+     */
+    private fun pendingApproval(
+        local: VoterEntity?,
+        pushed: VoterEntity,
+        result: PushResult,
+    ): PushDecision {
+        val current = local ?: pushed
+        val kept = current.copy(
+            dirty = false,
+            revision = maxOf(current.revision, result.serverRevision ?: current.revision),
+            pendingChangeRequestId = result.changeRequestId,
+            pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+        )
+        return PushDecision(PushKind.PENDING_APPROVAL, store = listOf(kept))
     }
 
     private fun serverWins(
@@ -145,7 +167,12 @@ object SyncMerge {
                 store = listOf(local.copy(revision = maxOf(local.revision, seen), dirty = true)),
             )
         }
-        val clean = record?.let(::fromDto) ?: local.copy(revision = seen, dirty = false)
+        val clean = record?.let(::fromDto) ?: local.copy(
+            revision = seen,
+            dirty = false,
+            pendingChangeRequestId = null,
+            pendingApprovalStatus = null,
+        )
         return PushDecision(PushKind.APPLIED, store = listOf(clean))
     }
 

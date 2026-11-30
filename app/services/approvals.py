@@ -11,7 +11,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -68,9 +68,16 @@ STALE_MESSAGE = (
     "Reject it and ask the User / Data Entry to re-check, or cancel and resubmit."
 )
 REJECT_REASON_REQUIRED = "A rejection reason is required"
+REVIEW_NOTE_MAX = 2000
 NOT_PENDING_MESSAGE = "Only a Pending Approval request can be reviewed or cancelled"
+ALREADY_REVIEWED_MESSAGE = (
+    "This request was already reviewed by someone else. Refresh and check its status."
+)
 OWN_REQUESTS_ONLY = "You can only view or cancel your own change requests"
 REVIEWER_REQUIRED = "Manager / Super Admin role required to review change requests"
+# Client-facing outcome for submit responses (DB status stays `pending`).
+SUBMIT_STATUS = "pending_approval"
+SCRUBBED_MARKER = {"_scrubbed": True, "note": "voter hard-deleted"}
 
 
 def _now() -> str:
@@ -104,12 +111,20 @@ def _decode(raw: str) -> dict[str, Any]:
     return value
 
 
+def mask_field_value(field: str, value: Any) -> Any:
+    """Mask a single field value for API/UI output (mobile → last 4 only)."""
+    if field == "mobile":
+        if value is None or value == "":
+            return value
+        if not isinstance(value, str):
+            return value
+        return mask_issue_mobile(value)
+    return value
+
+
 def mask_change_values(values: dict[str, Any]) -> dict[str, Any]:
     """Copy of field values with mobile masked for display/JSON (stored values stay full)."""
-    out = dict(values)
-    if "mobile" in out:
-        out["mobile"] = mask_issue_mobile(out["mobile"] if out["mobile"] is not None else None)
-    return out
+    return {key: mask_field_value(key, val) for key, val in values.items()}
 
 
 def display_value(field: str, value: Any) -> str:
@@ -118,11 +133,39 @@ def display_value(field: str, value: Any) -> str:
             return "—"
         return local_label(bool(value))
     if field == "mobile":
-        masked = mask_issue_mobile(value if isinstance(value, str) else None)
+        masked = mask_field_value("mobile", value)
         return masked if masked else "—"
     if value is None or value == "":
         return "—"
     return str(value)
+
+
+def normalize_review_note(reason: str) -> str:
+    note = (reason or "").strip()
+    if not note:
+        raise ServiceError(REJECT_REASON_REQUIRED, 400, "review_note")
+    if len(note) > REVIEW_NOTE_MAX:
+        raise ServiceError(
+            f"Rejection reason must be at most {REVIEW_NOTE_MAX} characters",
+            400,
+            "review_note",
+        )
+    return note
+
+
+def scrub_change_requests_for_voters(db: Session, voter_ids: list[str]) -> int:
+    """Strip PII from payload/snapshot of every request for these voter_ids. Keeps audit rows."""
+    ids = [normalize_voter_id(v) for v in voter_ids if v]
+    if not ids:
+        return 0
+    rows = list(
+        db.scalars(select(VoterChangeRequest).where(VoterChangeRequest.voter_id.in_(ids))).all()
+    )
+    scrubbed = _encode(SCRUBBED_MARKER)
+    for row in rows:
+        row.payload_json = scrubbed
+        row.snapshot_json = scrubbed
+    return len(rows)
 
 
 def changed_fields(voter: Voter, values: dict[str, Any]) -> dict[str, Any]:
@@ -296,10 +339,23 @@ def ensure_can_cancel(row: VoterChangeRequest, user: User) -> None:
 def cancel_request(db: Session, request_id: int, user: User) -> VoterChangeRequest:
     row = get_request(db, request_id)
     ensure_can_cancel(row, user)
-    row.status = STATUS_CANCELLED
-    row.reviewed_by = user.id
-    row.reviewed_at = _now()
-    row.review_note = row.review_note or "Cancelled by submitter"
+    note = row.review_note or "Cancelled by submitter"
+    claimed = db.execute(
+        update(VoterChangeRequest)
+        .where(
+            VoterChangeRequest.id == request_id,
+            VoterChangeRequest.status == STATUS_PENDING,
+        )
+        .values(
+            status=STATUS_CANCELLED,
+            reviewed_by=user.id,
+            reviewed_at=_now(),
+            review_note=note,
+        )
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        raise ServiceError(ALREADY_REVIEWED_MESSAGE, 409)
     db.commit()
     db.refresh(row)
     return row
@@ -312,14 +368,16 @@ def stale_conflicts(row: VoterChangeRequest, voter: Voter | None) -> list[dict[s
     conflicts: list[dict[str, Any]] = []
 
     if row.action == ACTION_CREATE:
-        if voter is not None and voter.deleted_at is None:
+        # Block when the id now exists as an active or soft-deleted row (would overwrite /
+        # resurrect). A hard-deleted row may still be approved as a brand-new record.
+        if voter is not None and voter.hard_deleted_at is None:
             conflicts.append(
                 {
                     "field": "voter_id",
                     "label": LABEL_BY_FIELD["voter_id"],
                     "snapshot": snapshot.get("voter_id"),
                     "current": voter.voter_id,
-                    "proposed": payload.get("voter_id"),
+                    "proposed": payload.get("voter_id") or row.voter_id,
                 }
             )
         return conflicts
@@ -507,37 +565,45 @@ def reject_request(
 ) -> VoterChangeRequest:
     if not can_approve_changes(user):
         raise ServiceError(REVIEWER_REQUIRED, 403)
-    note = (reason or "").strip()
-    if not note:
-        raise ServiceError(REJECT_REASON_REQUIRED, 400, "review_note")
+    note = normalize_review_note(reason)
     row = get_request(db, request_id)
     if row.status != STATUS_PENDING:
         raise ServiceError(NOT_PENDING_MESSAGE, 409)
-    row.status = STATUS_REJECTED
-    row.reviewed_by = user.id
-    row.reviewed_at = _now()
-    row.review_note = note
+    claimed = db.execute(
+        update(VoterChangeRequest)
+        .where(
+            VoterChangeRequest.id == request_id,
+            VoterChangeRequest.status == STATUS_PENDING,
+        )
+        .values(
+            status=STATUS_REJECTED,
+            reviewed_by=user.id,
+            reviewed_at=_now(),
+            review_note=note,
+        )
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        raise ServiceError(ALREADY_REVIEWED_MESSAGE, 409)
     db.commit()
     db.refresh(row)
     return row
 
 
 def _apply_create(db: Session, row: VoterChangeRequest, source_id: str) -> Voter:
+    """Insert a new voter. Hard-deleted rows are reused as a new record; other existing ids
+    are rejected as stale upstream before this runs."""
     payload = _decode(row.payload_json)
     data = VoterWrite.model_validate(payload)
     existing = db.get(Voter, data.voter_id)
-    if existing is not None and existing.deleted_at is None:
-        raise duplicate_voter_id_error(data.voter_id)
-    if existing is not None and is_unrecoverable_soft_delete(existing):
-        raise ServiceError(UNRECOVERABLE_VOTER_ID_MESSAGE, 409, "voter_id")
-    # Soft-deleted restorable row: revive in place (same as create_voter for a reviewer).
     if existing is not None and existing.hard_deleted_at is None:
-        check_restorable(existing)
+        raise ServiceError(STALE_MESSAGE, 409, "stale")
     now = _now()
     if existing is None:
         voter = Voter(voter_id=data.voter_id, created_at=now, source_id=source_id, revision=0)
         db.add(voter)
     else:
+        # Hard-deleted key reuse: same semantics as create_voter (new record, not a restore).
         voter = existing
         voter.created_at = now
         voter.deleted_at = None
@@ -579,7 +645,14 @@ def _apply_delete(db: Session, row: VoterChangeRequest, source_id: str) -> Voter
 def approve_request(db: Session, request_id: int, user: User, source_id: str) -> VoterChangeRequest:
     if not can_approve_changes(user):
         raise ServiceError(REVIEWER_REQUIRED, 403)
-    row = get_request(db, request_id)
+    # Lock the row for this transaction when the dialect supports it (no-op on SQLite).
+    row = db.scalars(
+        select(VoterChangeRequest)
+        .where(VoterChangeRequest.id == request_id)
+        .with_for_update()
+    ).first()
+    if row is None:
+        raise ServiceError("Change request not found", 404)
     if row.status != STATUS_PENDING:
         raise ServiceError(NOT_PENDING_MESSAGE, 409)
 
@@ -600,9 +673,21 @@ def approve_request(db: Session, request_id: int, user: User, source_id: str) ->
             _apply_delete(db, row, source_id)
         else:
             raise ServiceError("Unknown change action", 500)
-        row.status = STATUS_APPROVED
-        row.reviewed_by = user.id
-        row.reviewed_at = _now()
+        claimed = db.execute(
+            update(VoterChangeRequest)
+            .where(
+                VoterChangeRequest.id == request_id,
+                VoterChangeRequest.status == STATUS_PENDING,
+            )
+            .values(
+                status=STATUS_APPROVED,
+                reviewed_by=user.id,
+                reviewed_at=_now(),
+            )
+        )
+        if claimed.rowcount != 1:
+            db.rollback()
+            raise ServiceError(ALREADY_REVIEWED_MESSAGE, 409)
         db.commit()
     except ServiceError:
         db.rollback()
@@ -615,13 +700,20 @@ def approve_request(db: Session, request_id: int, user: User, source_id: str) ->
 
 
 def conflict_payload(row: VoterChangeRequest, voter: Voter | None) -> dict[str, Any]:
-    """API/web helper: stale conflicts with display masking."""
+    """API/web helper: stale conflicts with mobiles masked in every value field."""
     items = []
     for item in stale_conflicts(row, voter):
         field = item["field"]
+        snapshot = mask_field_value(field, item.get("snapshot"))
+        current = mask_field_value(field, item.get("current"))
+        proposed = mask_field_value(field, item.get("proposed"))
         items.append(
             {
-                **item,
+                "field": field,
+                "label": item.get("label"),
+                "snapshot": snapshot,
+                "current": current,
+                "proposed": proposed,
                 "snapshot_display": display_value(field, item.get("snapshot")),
                 "current_display": display_value(field, item.get("current")),
                 "proposed_display": display_value(field, item.get("proposed")),

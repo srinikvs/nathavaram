@@ -128,7 +128,8 @@ def push_changes(db: Session, body: SyncPushRequest, user: User) -> SyncPushResp
 
 
 def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) -> SyncResult:
-    """Apply one change inside a savepoint; a database error rejects only this change."""
+    """Apply one change inside a savepoint; a failure rejects only this change, never the batch."""
+    key = normalize_voter_id(change.voter_id) if change.voter_id else ""
     try:
         with db.begin_nested():
             return _apply_one(db, change, device_id, user)
@@ -142,6 +143,21 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
             message="Another change for this VoterId was stored first",
             server_revision=winner.revision if winner is not None else None,
             server_record=_visible_record(winner, user) if winner is not None else None,
+        )
+    except ServiceError as exc:
+        existing = db.get(Voter, key) if key else None
+        if existing is not None:
+            return _forbidden(existing, user, exc.message)
+        return SyncResult(
+            voter_id=key or normalize_voter_id(change.voter_id),
+            status="forbidden" if exc.status_code in {403, 409} else "validation_error",
+            message=exc.message,
+        )
+    except Exception:
+        return SyncResult(
+            voter_id=key or normalize_voter_id(change.voter_id),
+            status="validation_error",
+            message="Change could not be applied",
         )
 
 

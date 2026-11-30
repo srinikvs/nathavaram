@@ -262,8 +262,8 @@ def test_regular_user_cannot_export_import_or_delete_but_can_search_and_edit(ctx
     assert found.json()["total"] == 1
     assert ctx.client.get(f"/api/voters/{created['voter_id']}", headers=user).status_code == 200
     edited = ctx.client.patch(f"/api/voters/{created['voter_id']}", headers=user, json={"party": "BJP"})
-    assert edited.status_code == 202
-    assert edited.json()["status"] == "pending"
+    assert edited.status_code == 200
+    assert edited.json()["status"] == "pending_approval"
     # Pending Approval does not change the active voter.
     assert search(ctx).json()["total"] == 1
 

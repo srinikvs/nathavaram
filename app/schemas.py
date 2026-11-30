@@ -648,4 +648,5 @@ class ChangeRequestPage(BaseModel):
 class ChangeRequestReject(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # Keep in sync with app.services.approvals.REVIEW_NOTE_MAX (and the web reject form).
     review_note: str = Field(min_length=1, max_length=2000)

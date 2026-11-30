@@ -113,10 +113,11 @@ def post_voter(
         if needs_voter_approval(user):
             row = approval_svc.submit_create(db, body, user)
             data = approval_svc.request_to_public(db, row)
+            data["status"] = approval_svc.SUBMIT_STATUS
             data["message"] = approval_svc.SUBMITTED_MESSAGE
             return JSONResponse(
                 content=ChangeRequestPublic.model_validate(data).model_dump(),
-                status_code=202,
+                status_code=200,
             )
         voter = create_voter(db, body, source_for(user), user)
     except ServiceError as exc:
@@ -295,10 +296,11 @@ def patch_voter(
                 db, voter_id, changes, user, all_fields=can_edit_all_fields(user)
             )
             data = approval_svc.request_to_public(db, row)
+            data["status"] = approval_svc.SUBMIT_STATUS
             data["message"] = approval_svc.SUBMITTED_MESSAGE
             return JSONResponse(
                 content=ChangeRequestPublic.model_validate(data).model_dump(),
-                status_code=202,
+                status_code=200,
             )
         updated = update_voter(
             db, voter_id, body, source_for(user), all_fields=can_edit_all_fields(user)
@@ -321,10 +323,11 @@ def delete_voter(
         if needs_voter_approval(user):
             row = approval_svc.submit_delete(db, voter_id, user)
             data = approval_svc.request_to_public(db, row)
+            data["status"] = approval_svc.SUBMIT_STATUS
             data["message"] = approval_svc.SUBMITTED_MESSAGE
             return JSONResponse(
                 content=ChangeRequestPublic.model_validate(data).model_dump(),
-                status_code=202,
+                status_code=200,
             )
         return voter_to_public(soft_delete(db, voter_id, source_for(user)))
     except ServiceError as exc:

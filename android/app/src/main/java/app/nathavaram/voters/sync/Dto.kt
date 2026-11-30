@@ -22,7 +22,8 @@ object ResultStatus {
 
     /**
      * A regular user change was queued for Manager / Super Admin approval.
-     * Nothing was written to voters; treat like [FORBIDDEN] on the device.
+     * Nothing was written to voters. Keep the local edit, store [PushResult.changeRequestId],
+     * and show Pending approval until the request is approved or rejected.
      */
     const val PENDING_APPROVAL = "pending_approval"
 }
@@ -99,6 +100,14 @@ data class PushResult(
     val message: String? = null,
     @SerialName("server_revision") val serverRevision: Long? = null,
     @SerialName("server_record") val serverRecord: VoterDto? = null,
+    @SerialName("change_request_id") val changeRequestId: Long? = null,
+)
+
+/** Minimal change-request view so sync can clear local pending state after review. */
+@Serializable
+data class ChangeRequestDto(
+    val id: Long,
+    val status: String,
 )
 
 @Serializable

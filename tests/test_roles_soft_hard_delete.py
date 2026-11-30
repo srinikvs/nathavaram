@@ -149,8 +149,8 @@ def test_soft_delete_by_every_role_keeps_every_field_and_hides_the_row(ctx, role
     removed = _soft_delete(ctx, voter["voter_id"], headers)
 
     if role == "user":
-        assert removed.status_code == 202, removed.text
-        assert removed.json()["action"] == "delete" and removed.json()["status"] == "pending"
+        assert removed.status_code == 200, removed.text
+        assert removed.json()["action"] == "delete" and removed.json()["status"] == "pending_approval"
         assert _get(ctx, voter["voter_id"]).status_code == 200
         assert (
             ctx.client.post(
@@ -691,7 +691,7 @@ def test_user_create_with_a_hard_deleted_voter_id_is_a_new_record_not_a_restore(
 
     created = ctx.client.post("/api/voters", headers=roles["user"], json=voter_payload(first_name="Fresh"))
 
-    assert created.status_code == 202, created.text
+    assert created.status_code == 200, created.text
     assert created.json()["action"] == "create"
     assert created.json()["payload"]["first_name"] == "Fresh"
     assert ctx.client.get(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).status_code == 404

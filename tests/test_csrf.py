@@ -98,7 +98,7 @@ def test_token_is_bound_to_the_session(ctx):
     crossed = ctx.client.post("/api/voters", json=voter_payload(), headers={"X-CSRF-Token": admin_csrf})
     assert crossed.status_code == 403
     own = ctx.client.post("/api/voters", json=voter_payload(), headers={"X-CSRF-Token": user_csrf})
-    assert own.status_code == 202  # User / Data Entry queues Pending Approval
+    assert own.status_code == 200  # User / Data Entry queues Pending Approval
 
 
 def test_login_is_exempt_even_with_a_stale_cookie(ctx):

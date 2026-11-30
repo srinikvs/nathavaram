@@ -189,9 +189,9 @@ Migration `0014_voter_change_requests` adds `voter_change_requests` (additive on
 | `submitted_by` / `submitted_at` | User id and UTC timestamp |
 | `reviewed_by` / `reviewed_at` / `review_note` | Set on Approve, Reject, or Cancel |
 
-One **Pending Approval** per `voter_id` at a time (partial unique index). Requests are never hard-deleted. A User / Data Entry submit does not touch `voters`; Approve applies the payload in a transaction (same validation, Local default, mobile rules, soft-delete semantics). If current values differ from the snapshot for a changed field, Approve is blocked (stale) but Reject is still allowed. Mobiles in request API/UI payloads are masked to the last 4 digits.
+One **Pending Approval** per `voter_id` at a time (partial unique index). Request rows are never hard-deleted. Hard-deleting a voter scrubs PII from every matching request's `payload_json` / `snapshot_json` (replaced with a non-PII scrub marker) while keeping ids, who/when/status for audit. A User / Data Entry submit does not touch `voters`; Approve applies the payload in a transaction (same validation, Local default, mobile rules, soft-delete semantics). Approving a `create` when that `voter_id` already exists as an active or soft-deleted row is a stale conflict and is blocked; Reject is still allowed. Approving a create onto a hard-deleted id is allowed and creates a new record (same as a direct create). If current values differ from the snapshot for a changed field, Approve is blocked (stale) but Reject is still allowed. Mobiles in every request/diff/conflict API and web response are masked to the last 4 digits. Approve and Reject are atomic (`UPDATE … WHERE status='pending'`); a concurrent second decision gets HTTP 409.
 
-Web: `/my-requests` (users), `/approvals` (Manager / Super Admin, pending-count badge). JSON: `/api/change-requests`. Sync push by a `user` returns status `pending_approval` and queues a request.
+Web: `/my-requests` (users), `/approvals` (Manager / Super Admin, pending-count badge). JSON: `/api/change-requests`. REST create/patch/delete by a `user` returns **HTTP 200** with body `status: "pending_approval"` (DB row status remains `pending`) for backward-compatible Android clients. Sync push by a `user` returns item status `pending_approval` and queues a request.
 
 ## Migrations
 

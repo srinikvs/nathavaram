@@ -175,7 +175,7 @@ def test_regular_user_echoing_the_stored_gender_back_is_not_refused(ctx):
         f"/api/voters/{voter['voter_id']}", headers=user, json={"gender": "male", "party": "BJP"}
     )
 
-    assert patched.status_code == 202, patched.text
+    assert patched.status_code == 200, patched.text
     assert "gender" not in patched.json()["payload"]
     assert patched.json()["payload"]["party"] == "BJP"
     assert _get(ctx, voter["voter_id"])["gender"] == "Male"
