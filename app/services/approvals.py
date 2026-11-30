@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from app.constants import DATA_FIELDS, LABEL_BY_FIELD
 from app.errors import ServiceError
 from app.models import User, Voter, VoterChangeRequest
-from app.permissions import can_approve_voter_changes, can_edit_all_fields, needs_voter_approval
+from app.permissions import can_edit_all_fields, needs_voter_approval
 from app.schemas import VoterPatch, VoterWrite
 from app.services.approval_views import (
     MAX_LIST_PAGE,
