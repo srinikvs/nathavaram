@@ -179,12 +179,13 @@ object Migrations {
         db.execSQL("ALTER TABLE `voters` ADD COLUMN `server_error_count` INTEGER NOT NULL DEFAULT 0")
         // Drop any full-row snapshots that predate minimized PendingMeta.
         db.execSQL("UPDATE `voters` SET `pending_server_json` = NULL")
-        db.execSQL("UPDATE `conflicts` SET `server_json` = NULL, `local_json` = NULL")
+        // Per-row names-only rewrite + privacy notice — never blanket-NULL Review notes (#74).
+        scrubConflictsToNamesOnly(db)
     }
 
     /**
-     * v9 -> v10. Scrub any conflict local_json that still held operator field values
-     * from the #72 minimization fallback (names-only for hard-delete / no-baseline — #73 C1).
+     * v9 -> v10. Rewrite conflict local_json to names-only PendingMeta (same idea as
+     * SyncMerge.encodeNamesOnlyMeta), null server_json, and attach a one-time Review notice (#74).
      */
     val MIGRATION_9_10: Migration = object : Migration(9, 10) {
         override fun migrate(db: SupportSQLiteDatabase) {
@@ -193,7 +194,97 @@ object Migrations {
     }
 
     internal fun migrateV9ToV10(db: SupportSQLiteDatabase) {
-        db.execSQL("UPDATE `conflicts` SET `local_json` = NULL, `server_json` = NULL")
+        scrubConflictsToNamesOnly(db)
+    }
+
+    /**
+     * Shown on Review after an upgrade scrubs conflict field values. Keep in sync with
+     * `R.string.conflict_privacy_upgrade`.
+     */
+    const val PRIVACY_UPGRADE_NOTE =
+        "Details were removed for privacy on upgrade; re-enter if needed."
+
+    private val CONFLICT_FIELD_KEYS = listOf(
+        "booth", "booth_s_no", "ward", "ward_s_no", "first_name", "last_name",
+        "relative_name", "house_no", "age", "street", "mobile", "caste",
+        "village", "panchayath", "mandal", "current_city", "is_local", "party", "constituency",
+    )
+
+    /**
+     * Build names-only PendingMeta JSON from legacy full-row or valued PendingMeta local_json.
+     */
+    internal fun namesOnlyConflictJson(voterId: String, localJson: String?): String {
+        val fields = linkedSetOf<String>()
+        var baseRev: Long? = null
+        var localRev: Long? = null
+        if (!localJson.isNullOrBlank()) {
+            try {
+                val obj = org.json.JSONObject(localJson)
+                if (obj.has("changed_fields") || obj.has("local_values") || obj.has("voter_id")) {
+                    val arr = obj.optJSONArray("changed_fields")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            arr.optString(i).takeIf { it.isNotEmpty() }?.let { fields += it }
+                        }
+                    }
+                    val vals = obj.optJSONObject("local_values")
+                    if (vals != null) {
+                        val keys = vals.keys()
+                        while (keys.hasNext()) fields += keys.next()
+                    }
+                    if (obj.has("base_revision") && !obj.isNull("base_revision")) {
+                        baseRev = obj.optLong("base_revision")
+                    }
+                    if (obj.has("local_revision") && !obj.isNull("local_revision")) {
+                        localRev = obj.optLong("local_revision")
+                    }
+                }
+                // Legacy VoterDto / flat object: collect known non-empty field keys.
+                if (fields.isEmpty()) {
+                    for (key in CONFLICT_FIELD_KEYS) {
+                        if (!obj.has(key) || obj.isNull(key)) continue
+                        val raw = obj.opt(key) ?: continue
+                        if (raw.toString().isNotEmpty()) fields += key
+                    }
+                }
+            } catch (_: Exception) {
+                // Corrupt JSON → empty changed_fields; still write a valid names-only shell.
+            }
+        }
+        val fieldJson = fields.joinToString(",") { "\"${it.replace("\"", "")}\"" }
+        val parts = mutableListOf("\"voter_id\":\"${voterId.replace("\"", "")}\"")
+        if (baseRev != null) parts += "\"base_revision\":$baseRev"
+        if (localRev != null) parts += "\"local_revision\":$localRev"
+        parts += "\"changed_fields\":[$fieldJson]"
+        parts += "\"local_values\":{}"
+        return "{${parts.joinToString(",")}}"
+    }
+
+    internal fun scrubConflictsToNamesOnly(db: SupportSQLiteDatabase) {
+        db.query("SELECT voter_id, message, local_json FROM conflicts").use { c ->
+            val vidIdx = c.getColumnIndexOrThrow("voter_id")
+            val msgIdx = c.getColumnIndexOrThrow("message")
+            val localIdx = c.getColumnIndexOrThrow("local_json")
+            val updates = mutableListOf<Triple<String, String, String>>()
+            while (c.moveToNext()) {
+                val voterId = c.getString(vidIdx)
+                val oldLocal = if (c.isNull(localIdx)) null else c.getString(localIdx)
+                val oldMsg = if (c.isNull(msgIdx)) null else c.getString(msgIdx)
+                val newLocal = namesOnlyConflictJson(voterId, oldLocal)
+                val newMsg = when {
+                    oldMsg.isNullOrBlank() -> PRIVACY_UPGRADE_NOTE
+                    oldMsg.contains(PRIVACY_UPGRADE_NOTE) -> oldMsg
+                    else -> "$oldMsg — $PRIVACY_UPGRADE_NOTE"
+                }
+                updates += Triple(voterId, newLocal, newMsg)
+            }
+            for ((voterId, newLocal, newMsg) in updates) {
+                db.execSQL(
+                    "UPDATE `conflicts` SET `local_json` = ?, `server_json` = NULL, `message` = ? WHERE `voter_id` = ?",
+                    arrayOf(newLocal, newMsg, voterId),
+                )
+            }
+        }
     }
 
     private const val HOUSE_PREFIX = "H.No "

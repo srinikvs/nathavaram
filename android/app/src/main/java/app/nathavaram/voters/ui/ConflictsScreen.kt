@@ -15,8 +15,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import app.nathavaram.voters.R
 import app.nathavaram.voters.store.ConflictEntity
+import app.nathavaram.voters.store.Migrations
 import app.nathavaram.voters.sync.ConflictDiff
 import app.nathavaram.voters.sync.ResultStatus
 
@@ -43,7 +46,7 @@ private fun ConflictCard(conflict: ConflictEntity, onDismiss: () -> Unit) {
 
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(headline(conflict.kind), style = MaterialTheme.typography.titleMedium)
-        conflict.message?.let { Text(it) }
+        conflict.message?.let { msg -> ConflictMessage(msg) }
         if (meta != null && meta.changedFields.isNotEmpty()) {
             Text("Your changed fields: ${meta.changedFields.joinToString(", ")}")
             // Values only when present (pending meta with a server baseline). Hard-delete /
@@ -55,6 +58,24 @@ private fun ConflictCard(conflict: ConflictEntity, onDismiss: () -> Unit) {
             }
         }
         TextButton(onClick = onDismiss) { Text("Dismiss") }
+    }
+}
+
+@Composable
+private fun ConflictMessage(message: String) {
+    val notice = Migrations.PRIVACY_UPGRADE_NOTE
+    val privacy = stringResource(R.string.conflict_privacy_upgrade)
+    when {
+        message == notice -> Text(privacy)
+        message.endsWith(notice) -> {
+            val prefix = message
+                .removeSuffix(notice)
+                .trimEnd(' ', '—', '-')
+                .trimEnd()
+            if (prefix.isNotEmpty()) Text(prefix)
+            Text(privacy)
+        }
+        else -> Text(message)
     }
 }
 

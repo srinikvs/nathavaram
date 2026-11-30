@@ -63,6 +63,10 @@ class Voter(Base):
     Soft delete sets deleted_at and keeps every field (restorable). Hard delete strips the
     personal fields, sets hard_deleted_at and keeps the row so sync can propagate the wipe.
     The same voter_id can be added again: that revives the row in place.
+
+    ``revision`` advances on every mutation sync must deliver — including reject/cancel of a
+    pending change, which bumps revision with **no** field change and leaves ``updated_at``
+    unchanged. ``updated_at`` is the last field-level write time (last-write-wins on sync).
     """
 
     __tablename__ = "voters"

@@ -781,10 +781,8 @@ def test_retention_scrubs_old_decided_payloads(ctx):
         assert "9000000073" not in row.payload_json
         assert "BJP" not in row.payload_json
         assert row.review_note is None
-        from app.services.approvals import HASHED_VOTER_ID_PREFIX
-
-        assert row.voter_id.startswith(HASHED_VOTER_ID_PREFIX)
-        assert "ZZZ1000073" not in row.voter_id
+        # Active voter — voter_id stays readable (#74 M3).
+        assert row.voter_id == "ZZZ1000073"
     finally:
         db.close()
 
@@ -1315,7 +1313,7 @@ def test_status_label_sanitizes_unknown_statuses():
 
 
 def test_run_retention_loop_calls_scrub_and_stops_on_cancel():
-    """Drive the real ``run_retention_loop`` (startup + interval + stop)."""
+    """Drive the real ``run_retention_loop`` (startup + interval + stop) without fixed sleeps."""
     import asyncio
 
     from app.main import run_retention_loop
@@ -1325,23 +1323,31 @@ def test_run_retention_loop_calls_scrub_and_stops_on_cancel():
     def scrub() -> None:
         calls.append("scrub")
 
+    async def _poll_until(predicate, *, timeout: float = 2.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("condition not met before timeout")
+
     async def exercise():
         stop = asyncio.Event()
         task = asyncio.create_task(run_retention_loop(stop, scrub, interval=0.05))
-        await asyncio.sleep(0.18)
+        await _poll_until(lambda: len(calls) >= 2)
         stop.set()
         await asyncio.wait_for(task, timeout=1)
+        n = len(calls)
+        # Same event loop — after stop the task is done; no further scrubs.
+        await asyncio.sleep(0.05)
+        assert len(calls) == n
 
     asyncio.run(exercise())
     assert len(calls) >= 2
-    # After stop, the coroutine finishes; no further scrubs.
-    n = len(calls)
-    asyncio.run(asyncio.sleep(0.1))
-    assert len(calls) == n
 
 
 def test_lifespan_retention_startup_repeat_and_shutdown(monkeypatch, tmp_path):
-    """TestClient lifespan uses real ``run_retention_loop`` with a short interval."""
+    """TestClient lifespan uses real ``run_retention_loop``; poll until startup+interval."""
     import time
     from unittest.mock import patch
 
@@ -1363,6 +1369,14 @@ def test_lifespan_retention_startup_repeat_and_shutdown(monkeypatch, tmp_path):
         calls.append("scrub")
         return 0
 
+    def _poll_until(predicate, *, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.01)
+        raise AssertionError("condition not met before timeout")
+
     app = create_app()
     with patch.object(main_mod, "RETENTION_INTERVAL_SECONDS", 0.05):
         with patch(
@@ -1370,15 +1384,15 @@ def test_lifespan_retention_startup_repeat_and_shutdown(monkeypatch, tmp_path):
             side_effect=counting_scrub,
         ):
             with TestClient(app):
-                time.sleep(0.2)
-            # Shutdown set retention_stop; further interval wait must not scrub again.
+                _poll_until(lambda: len(calls) >= 2)
+            # Shutdown set retention_stop; further waiting must not scrub again.
             n = len(calls)
-            time.sleep(0.15)
+            time.sleep(0.12)
             assert len(calls) == n
     assert len(calls) >= 2, f"expected startup + interval scrub, got {len(calls)}"
 
 
-def test_retention_hashes_voter_id(ctx):
+def test_retention_hashes_voter_id_only_when_deleted(ctx):
     from datetime import datetime, timedelta, timezone
 
     from app import database
@@ -1404,6 +1418,8 @@ def test_retention_hashes_voter_id(ctx):
         ).status_code
         == 200
     )
+    # Soft-delete so retention may hash the EPIC (#74 M3).
+    assert ctx.client.delete(f"/api/voters/{voter['voter_id']}", headers=manager).status_code == 200
     db = database.SessionLocal()
     try:
         row = db.get(VoterChangeRequest, pending["id"])
@@ -1417,6 +1433,49 @@ def test_retention_hashes_voter_id(ctx):
         db.refresh(row)
         assert row.voter_id.startswith(HASHED_VOTER_ID_PREFIX)
         assert "ZZZ1000173" not in row.voter_id
+        assert '"_scrubbed"' in row.payload_json
+    finally:
+        db.close()
+
+
+def test_retention_keeps_readable_voter_id_for_active_voter(ctx):
+    """Approved update on a still-active voter keeps a readable voter_id after scrub (#74 M3)."""
+    from datetime import datetime, timedelta, timezone
+
+    from app import database
+    from app.models import VoterChangeRequest
+    from app.services.approvals import (
+        HASHED_VOTER_ID_PREFIX,
+        retention_hash_salt,
+        scrub_expired_decided_requests,
+    )
+    from app.validation import dump_dt
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000182", party="TDP")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{pending['id']}/approve", headers=manager
+        ).status_code
+        == 200
+    )
+    db = database.SessionLocal()
+    try:
+        row = db.get(VoterChangeRequest, pending["id"])
+        old = dump_dt(datetime.now(timezone.utc) - timedelta(days=200))
+        row.reviewed_at = old
+        row.submitted_at = old
+        db.commit()
+        scrub_expired_decided_requests(
+            db, retention_days=180, hash_salt=retention_hash_salt("test-secret")
+        )
+        db.refresh(row)
+        assert row.voter_id == "ZZZ1000182"
+        assert not row.voter_id.startswith(HASHED_VOTER_ID_PREFIX)
         assert '"_scrubbed"' in row.payload_json
     finally:
         db.close()
@@ -1443,6 +1502,7 @@ def test_reject_bumps_voter_revision_for_sync_pull(ctx):
     assert after["party"] == "TDP"
     assert after["first_name"] == "KeepMe"
     assert after["revision"] > before["revision"]
+    assert after["updated_at"] == before["updated_at"]
     pull = ctx.client.get(
         "/api/sync/pull",
         headers=user,
@@ -1470,6 +1530,8 @@ def test_cancel_bumps_voter_revision_for_sync_pull(ctx):
     after = ctx.client.get(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).json()
     assert after["party"] == "TDP"
     assert after["revision"] > before["revision"]
+    # Cancel bumps revision only — updated_at must stay put (#74 M2).
+    assert after["updated_at"] == before["updated_at"]
 
 
 def test_request_to_public_redacts_by_default_for_non_managers(ctx):

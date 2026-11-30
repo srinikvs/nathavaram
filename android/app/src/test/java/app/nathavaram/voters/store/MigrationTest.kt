@@ -4,6 +4,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -180,16 +182,23 @@ class MigrationTest {
             assertTrue(c.moveToFirst())
             assertTrue(c.isNull(0))
         }
-        db.query("SELECT local_json, server_json FROM conflicts WHERE voter_id = 'ZZZ0000001'").use { c ->
+        db.query(
+            "SELECT kind, message, local_json, server_json FROM conflicts WHERE voter_id = 'ZZZ0000001'",
+        ).use { c ->
             assertTrue(c.moveToFirst())
-            assertTrue(c.isNull(0))
-            assertTrue(c.isNull(1))
+            assertEquals("conflict", c.getString(0))
+            assertTrue(c.getString(1).contains(Migrations.PRIVACY_UPGRADE_NOTE))
+            val local = c.getString(2)
+            assertTrue(local.contains("first_name"))
+            assertTrue(local.contains("\"local_values\":{}"))
+            assertFalse(local.contains("LocalPII"))
+            assertTrue(c.isNull(3))
         }
         db.close()
     }
 
     @Test
-    fun `migration 9 to 10 scrubs conflict local_json values`() {
+    fun `migration 9 to 10 rewrites conflict local_json to names-only with privacy notice`() {
         val db = openVersion(9) { database ->
             database.execSQL(
                 """
@@ -225,18 +234,50 @@ class MigrationTest {
                 """
                 INSERT INTO `conflicts` (voter_id, kind, message, detected_at, local_json, server_json)
                 VALUES (
-                    'ZZZ0000001', 'hard_deleted', 'x', 't',
-                    '{"voter_id":"ZZZ0000001","changed_fields":["mobile"],"local_values":{"mobile":"9000000099"}}',
+                    'ZZZ0000001', 'hard_deleted', 'Voter permanently deleted; your unsynced edit was discarded', 't',
+                    '{"voter_id":"ZZZ0000001","changed_fields":["mobile","first_name"],"local_values":{"mobile":"9000000099","first_name":"Draft"}}',
+                    '{"first_name":"Server"}'
+                )
+                """.trimIndent(),
+            )
+            database.execSQL(
+                """
+                INSERT INTO `conflicts` (voter_id, kind, message, detected_at, local_json, server_json)
+                VALUES (
+                    'ZZZ0000002', 'conflict', 'stale', 't',
+                    '{"voter_id":"ZZZ0000002","changed_fields":["party"],"local_values":{"party":"BJP"}}',
                     NULL
                 )
                 """.trimIndent(),
             )
         }
         Migrations.migrateV9ToV10(db)
-        db.query("SELECT local_json, server_json FROM conflicts WHERE voter_id = 'ZZZ0000001'").use { c ->
+        db.query(
+            "SELECT kind, message, local_json, server_json FROM conflicts WHERE voter_id = 'ZZZ0000001'",
+        ).use { c ->
             assertTrue(c.moveToFirst())
-            assertTrue(c.isNull(0))
-            assertTrue(c.isNull(1))
+            assertEquals("hard_deleted", c.getString(0))
+            val message = c.getString(1)
+            assertTrue(message.contains("Voter permanently deleted"))
+            assertTrue(message.contains(Migrations.PRIVACY_UPGRADE_NOTE))
+            val local = c.getString(2)
+            assertTrue(local.contains("mobile"))
+            assertTrue(local.contains("first_name"))
+            assertTrue(local.contains("\"local_values\":{}"))
+            assertFalse(local.contains("9000000099"))
+            assertFalse(local.contains("Draft"))
+            assertTrue(c.isNull(3))
+        }
+        db.query(
+            "SELECT kind, message, local_json FROM conflicts WHERE voter_id = 'ZZZ0000002'",
+        ).use { c ->
+            assertTrue(c.moveToFirst())
+            assertEquals("conflict", c.getString(0))
+            assertTrue(c.getString(1).contains(Migrations.PRIVACY_UPGRADE_NOTE))
+            val local = c.getString(2)
+            assertTrue(local.contains("party"))
+            assertTrue(local.contains("\"local_values\":{}"))
+            assertFalse(local.contains("BJP"))
         }
         db.close()
     }

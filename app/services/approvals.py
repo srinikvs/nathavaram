@@ -220,6 +220,15 @@ def scrub_change_requests_for_voters(
 RETENTION_SCRUB_BATCH = 200
 
 
+def _voter_is_deleted_for_retention_hash(db: Session, voter_id: str) -> bool:
+    """True when the voter row is soft- or hard-deleted (safe to hash the EPIC)."""
+    key = normalize_voter_id(voter_id)
+    if not key or key.startswith(HASHED_VOTER_ID_PREFIX):
+        return False
+    voter = db.get(Voter, key)
+    return voter is not None and voter.deleted_at is not None
+
+
 def scrub_expired_decided_requests(
     db: Session,
     retention_days: int,
@@ -281,7 +290,12 @@ def scrub_expired_decided_requests(
             row.snapshot_json = scrubbed
             # Free-text review notes can hold names/mobiles; clear with the payloads.
             row.review_note = None
-            if row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX):
+            # Hash voter_id only when the voter is soft-/hard-deleted (#74 M3).
+            if (
+                row.voter_id
+                and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
+                and _voter_is_deleted_for_retention_hash(db, row.voter_id)
+            ):
                 row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
             batch += 1
         if batch:
@@ -845,6 +859,8 @@ def _bump_voter_revision_after_decision(db: Session, row: VoterChangeRequest) ->
     Reject/cancel do not alter voter columns; without a revision bump, phones that cleared
     pending markers would never see a pull change and would keep the rejected local values.
     Creates that never applied have no voter row — nothing to bump.
+
+    Only ``revision`` advances — ``updated_at`` stays put so last-write-wins is unchanged (#74).
     """
     if not row.voter_id:
         return
@@ -855,7 +871,6 @@ def _bump_voter_revision_after_decision(db: Session, row: VoterChangeRequest) ->
     if voter is None:
         return
     voter.revision = allocate_revision(db)
-    voter.updated_at = _now()
 
 
 def reject_request(
