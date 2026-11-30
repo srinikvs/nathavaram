@@ -33,9 +33,9 @@ interface VoterDao {
     )
     suspend fun pendingApprovalRows(): List<VoterEntity>
 
-    /** Rows needed to capture localRevision before a pull network call. */
-    @Query("SELECT voter_id, local_revision FROM voters")
-    suspend fun allLocalRevisionRows(): List<LocalRevisionRow>
+    /** localRevision for the voter ids on one pulled page (not the whole table). */
+    @Query("SELECT voter_id, local_revision FROM voters WHERE voter_id IN (:ids)")
+    suspend fun localRevisionRows(ids: List<String>): List<LocalRevisionRow>
 
     @Query("SELECT COUNT(*) FROM voters WHERE dirty = 1")
     fun dirtyCount(): Flow<Int>

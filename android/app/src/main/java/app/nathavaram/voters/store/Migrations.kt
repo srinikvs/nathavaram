@@ -165,6 +165,23 @@ object Migrations {
         db.execSQL("ALTER TABLE `voters` ADD COLUMN `pending_absent_count` INTEGER NOT NULL DEFAULT 0")
     }
 
+    /**
+     * v8 -> v9. Data minimization (#72): scrub full pending/conflict JSON snapshots,
+     * add server_error_count for bounded retries.
+     */
+    val MIGRATION_8_9: Migration = object : Migration(8, 9) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            migrateV8ToV9(db)
+        }
+    }
+
+    internal fun migrateV8ToV9(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `voters` ADD COLUMN `server_error_count` INTEGER NOT NULL DEFAULT 0")
+        // Drop any full-row snapshots that predate minimized PendingMeta.
+        db.execSQL("UPDATE `voters` SET `pending_server_json` = NULL")
+        db.execSQL("UPDATE `conflicts` SET `server_json` = NULL, `local_json` = NULL")
+    }
+
     private const val HOUSE_PREFIX = "H.No "
     private const val HOUSE_NO_MAX = 64
 

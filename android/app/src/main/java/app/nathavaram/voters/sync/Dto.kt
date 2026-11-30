@@ -119,6 +119,21 @@ data class ChangeRequestDto(
     @SerialName("voter_id") val voterId: String? = null,
 )
 
+/**
+ * Minimized on-device pending / conflict projection (#72): voter id, base revision,
+ * changed field names, and values only for fields the operator themselves changed.
+ * Never stores a full server-side row.
+ */
+@Serializable
+data class PendingMeta(
+    @SerialName("voter_id") val voterId: String,
+    @SerialName("base_revision") val baseRevision: Long? = null,
+    @SerialName("local_revision") val localRevision: Long? = null,
+    @SerialName("changed_fields") val changedFields: List<String> = emptyList(),
+    /** Wire field name → operator value for changed fields only. */
+    @SerialName("local_values") val localValues: Map<String, String?> = emptyMap(),
+)
+
 @Serializable
 data class ChangeRequestPageDto(
     val items: List<ChangeRequestDto> = emptyList(),

@@ -86,7 +86,7 @@ class SyncEngineTest {
         PullResponse(FakeSyncApi.SERVER_TIME, serverRevision, 0, hasMore, changes.toList())
 
     @Test
-    fun `reject restores server row and does not re-push on later syncs`() = runBlocking {
+    fun `reject clears pending without local restore and does not re-push`() = runBlocking {
         val dao = db.voterDao()
         dao.upsert(Fixtures.entity(VOTER_1, "LocalEdit", dirty = true, updatedAt = T3, party = "BJP", revision = 2))
         api.onPush = {
@@ -112,6 +112,9 @@ class SyncEngineTest {
         assertFalse(pending.dirty)
         assertEquals(99L, pending.pendingChangeRequestId)
         assertEquals(1, api.pushRequests.size)
+        val meta = SyncMerge.decodePendingMeta(pending.pendingServerJson)
+        assertNotNull(meta)
+        assertFalse(pending.pendingServerJson!!.contains("ServerOld"))
 
         api.myRequests = ChangeRequestPageDto(
             items = listOf(ChangeRequestDto(99L, "rejected", reviewNote = "Wrong party")),
@@ -124,8 +127,13 @@ class SyncEngineTest {
         val afterReject = dao.get(VOTER_1)!!
         assertNull(afterReject.pendingChangeRequestId)
         assertFalse(afterReject.dirty)
-        assertEquals("ServerOld", afterReject.firstName)
-        assertEquals("Rejected: Wrong party", db.conflictDao().get(VOTER_1)!!.message)
+        // Submitted values stay until pull; never restore from a local server snapshot (#72).
+        assertEquals("LocalEdit", afterReject.firstName)
+        assertEquals(
+            "${SyncMerge.REJECTED_BY_REVIEWER_NOTE} (note:${"Wrong party".length})",
+            db.conflictDao().get(VOTER_1)!!.message,
+        )
+        assertNull(db.conflictDao().get(VOTER_1)!!.serverJson)
     }
 
     @Test
@@ -805,8 +813,10 @@ class SyncEngineTest {
         val note = db.conflictDao().get(VOTER_1)!!
         assertEquals(SyncMerge.KIND_HARD_DELETED, note.kind)
         assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, note.message)
-        assertTrue(note.localJson!!.contains("UnsyncedEdit"))
-        assertFalse(note.localJson!!.contains("9000000099"))
+        assertNull(note.serverJson)
+        val meta = ConflictDiff.decodeMeta(note.localJson)
+        assertNotNull(meta)
+        assertEquals("UnsyncedEdit", meta!!.localValues["first_name"])
     }
 
     @Test
@@ -840,7 +850,10 @@ class SyncEngineTest {
         val note = db.conflictDao().get(VOTER_1)!!
         assertEquals(SyncMerge.KIND_HARD_DELETED, note.kind)
         assertEquals(SyncMerge.HARD_DELETE_DISCARDED_EDIT_NOTE, note.message)
-        assertFalse(note.localJson!!.contains("9000000099"))
+        assertNull(note.serverJson)
+        assertEquals("UnsyncedEdit", ConflictDiff.decodeMeta(note.localJson)!!.localValues["first_name"])
+        // Server-side mobile must never appear in the conflict projection.
+        assertFalse(note.localJson!!.contains("9000000009"))
     }
 
     @Test
@@ -884,6 +897,32 @@ class SyncEngineTest {
         val summary = engine().run()
         assertEquals(1, summary.settleErrors)
         assertEquals(55L, dao.get(VOTER_1)!!.pendingChangeRequestId)
+    }
+
+    @Test
+    fun `server_error parks draft under Review after consecutive failures`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "RetryMe", dirty = true, updatedAt = T3, revision = 2)
+                .copy(localRevision = 1L, serverErrorCount = SyncMerge.SERVER_ERROR_LIMIT - 1),
+        )
+        api.onPush = {
+            PushResponse(
+                FakeSyncApi.SERVER_TIME,
+                2,
+                listOf(PushResult(VOTER_1, ResultStatus.SERVER_ERROR, message = "db")),
+            )
+        }
+        engine().run()
+        val stored = dao.get(VOTER_1)!!
+        assertFalse(stored.dirty)
+        assertEquals(0, stored.serverErrorCount)
+        assertEquals(SyncMerge.SERVER_ERROR_PARKED_NOTE, db.conflictDao().get(VOTER_1)!!.message)
+        assertNull(db.conflictDao().get(VOTER_1)!!.serverJson)
+        // Parked (dirty=false) — later syncs must not re-push endlessly.
+        api.pushRequests.clear()
+        engine().run()
+        assertEquals(0, api.pushRequests.size)
     }
 
     @Test

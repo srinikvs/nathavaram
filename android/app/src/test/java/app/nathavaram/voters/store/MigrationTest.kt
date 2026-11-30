@@ -121,6 +121,73 @@ class MigrationTest {
         db.close()
     }
 
+    @Test
+    fun `migration 8 to 9 adds server_error_count and scrubs snapshot JSON`() {
+        val db = openVersion(8) { database ->
+            database.execSQL(
+                """
+                CREATE TABLE `voters` (
+                    `voter_id` TEXT NOT NULL, `booth` TEXT, `booth_s_no` TEXT, `ward` TEXT,
+                    `ward_s_no` TEXT, `first_name` TEXT NOT NULL, `last_name` TEXT,
+                    `relative_name` TEXT, `house_no` TEXT, `age` INTEGER, `street` TEXT,
+                    `mobile` TEXT, `caste` TEXT, `village` TEXT, `panchayath` TEXT,
+                    `mandal` TEXT, `current_city` TEXT, `is_local` INTEGER NOT NULL DEFAULT 0,
+                    `party` TEXT, `constituency` TEXT, `created_at` TEXT NOT NULL,
+                    `updated_at` TEXT NOT NULL, `revision` INTEGER NOT NULL,
+                    `deleted_at` TEXT, `source_id` TEXT, `dirty` INTEGER NOT NULL,
+                    `pending_change_request_id` INTEGER, `pending_approval_status` TEXT,
+                    `pending_server_json` TEXT,
+                    `local_revision` INTEGER NOT NULL DEFAULT 0,
+                    `pending_submitted_revision` INTEGER,
+                    `pending_absent_count` INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(`voter_id`)
+                )
+                """.trimIndent(),
+            )
+            database.execSQL(
+                """
+                CREATE TABLE `conflicts` (
+                    `voter_id` TEXT NOT NULL, `kind` TEXT NOT NULL, `message` TEXT,
+                    `detected_at` TEXT NOT NULL, `local_json` TEXT, `server_json` TEXT,
+                    PRIMARY KEY(`voter_id`)
+                )
+                """.trimIndent(),
+            )
+            database.execSQL(
+                """
+                INSERT INTO `voters` (
+                    voter_id, first_name, is_local, created_at, updated_at, revision, dirty,
+                    pending_server_json, local_revision, pending_absent_count
+                ) VALUES (
+                    'ZZZ0000001', 'Leak', 0, 't', 't', 1, 0,
+                    '{"first_name":"ServerPII","mobile":"9000000099"}', 1, 0
+                )
+                """.trimIndent(),
+            )
+            database.execSQL(
+                """
+                INSERT INTO `conflicts` (voter_id, kind, message, detected_at, local_json, server_json)
+                VALUES (
+                    'ZZZ0000001', 'conflict', 'x', 't',
+                    '{"first_name":"LocalPII"}', '{"first_name":"ServerPII","mobile":"9000000099"}'
+                )
+                """.trimIndent(),
+            )
+        }
+        Migrations.migrateV8ToV9(db)
+        assertTrue("server_error_count" in columnsOf(db, "voters"))
+        db.query("SELECT pending_server_json FROM voters WHERE voter_id = 'ZZZ0000001'").use { c ->
+            assertTrue(c.moveToFirst())
+            assertTrue(c.isNull(0))
+        }
+        db.query("SELECT local_json, server_json FROM conflicts WHERE voter_id = 'ZZZ0000001'").use { c ->
+            assertTrue(c.moveToFirst())
+            assertTrue(c.isNull(0))
+            assertTrue(c.isNull(1))
+        }
+        db.close()
+    }
+
     private fun openVersion(version: Int, onCreate: (SupportSQLiteDatabase) -> Unit): SupportSQLiteDatabase {
         val helper = FrameworkSQLiteOpenHelperFactory().create(
             SupportSQLiteOpenHelper.Configuration.builder(ApplicationProvider.getApplicationContext())

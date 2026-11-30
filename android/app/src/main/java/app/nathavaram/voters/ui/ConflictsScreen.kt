@@ -39,16 +39,17 @@ fun ConflictsScreen(vm: AppViewModel) {
 
 @Composable
 private fun ConflictCard(conflict: ConflictEntity, onDismiss: () -> Unit) {
-    val local = ConflictDiff.decode(conflict.localJson)
-    val server = ConflictDiff.decode(conflict.serverJson)
-    val diffs = ConflictDiff.diff(local, server)
+    val meta = ConflictDiff.decodeMeta(conflict.localJson)
 
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(headline(conflict.kind), style = MaterialTheme.typography.titleMedium)
         conflict.message?.let { Text(it) }
-        if (server?.deletedAt != null) Text("The server record was removed.")
-        diffs.forEach { d ->
-            Text("${d.label}: yours “${d.local ?: "-"}” → server “${d.server ?: "-"}”")
+        if (meta != null && meta.changedFields.isNotEmpty()) {
+            Text("Your changed fields: ${meta.changedFields.joinToString(", ")}")
+            meta.changedFields.forEach { field ->
+                val value = meta.localValues[field]
+                Text("$field: “${value ?: "-"}”")
+            }
         }
         TextButton(onClick = onDismiss) { Text("Dismiss") }
     }

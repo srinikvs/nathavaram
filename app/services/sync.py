@@ -139,21 +139,36 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
             return _apply_one(db, change, device_id, user)
     except IntegrityError:
         # Either a voter_id insert race, or the one-pending-per-voter unique index.
-        # Savepoint is rolled back here; safe to read again.
-        key = normalize_voter_id(change.voter_id)
-        pending = approval_svc.find_pending_for_voter(db, key or None)
-        if pending is not None:
-            return _pending_exists_result(
-                db, key, user, approval_svc.PENDING_EXISTS_MESSAGE
+        # Savepoint is rolled back here; safe to read again. Lookups below must not escape
+        # item isolation (#72) — wrap so a follow-on fault becomes server_error for this item.
+        try:
+            key = normalize_voter_id(change.voter_id)
+            pending = approval_svc.find_pending_for_voter(db, key or None)
+            if pending is not None:
+                return _pending_exists_result(
+                    db, key, user, approval_svc.PENDING_EXISTS_MESSAGE
+                )
+            winner = db.get(Voter, key)
+            return SyncResult(
+                voter_id=key,
+                status="conflict",
+                message="Another change for this VoterId was stored first",
+                server_revision=winner.revision if winner is not None else None,
+                server_record=_visible_record(winner, user) if winner is not None else None,
             )
-        winner = db.get(Voter, key)
-        return SyncResult(
-            voter_id=key,
-            status="conflict",
-            message="Another change for this VoterId was stored first",
-            server_revision=winner.revision if winner is not None else None,
-            server_record=_visible_record(winner, user) if winner is not None else None,
-        )
+        except Exception as exc:
+            correlation_id = uuid.uuid4().hex
+            logger.error(
+                "Sync server_error operation=push_change_integrity_followup "
+                "exc_type=%s correlation_id=%s",
+                type(exc).__name__,
+                correlation_id,
+            )
+            return SyncResult(
+                voter_id=key or normalize_voter_id(change.voter_id),
+                status="server_error",
+                message="Temporary server error; retry this change",
+            )
     except ServiceError as exc:
         voter_id = key or normalize_voter_id(change.voter_id)
         # Every pending-conflict path returns pending_exists (non-retryable), even when

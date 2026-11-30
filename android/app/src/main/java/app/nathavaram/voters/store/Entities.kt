@@ -56,12 +56,9 @@ data class VoterEntity(
     @ColumnInfo(name = "pending_change_request_id") val pendingChangeRequestId: Long? = null,
     @ColumnInfo(name = "pending_approval_status") val pendingApprovalStatus: String? = null,
     /**
-     * Full plaintext personal-field snapshot of the current server row while a request is
-     * pending (refreshed on each pull via
-     * [app.nathavaram.voters.sync.SyncMerge.encodeRestoreSnapshot]). Used after Reject /
-     * Cancel. Room is excluded from Android backup (`allowBackup=false`) but is otherwise
-     * unencrypted; SQLCipher (or equivalent) is a prerequisite before pending snapshots
-     * ship with real voter PII.
+     * Minimized pending meta JSON ([app.nathavaram.voters.sync.PendingMeta]): voter id,
+     * revisions, changed field names, and operator values for those fields only — never a
+     * full server row. After Reject/Cancel, authoritative server values come from pull.
      */
     @ColumnInfo(name = "pending_server_json") val pendingServerJson: String? = null,
     /**
@@ -74,6 +71,11 @@ data class VoterEntity(
      * After [app.nathavaram.voters.sync.SyncMerge.PENDING_ABSENT_LIMIT], markers clear with a note.
      */
     @ColumnInfo(name = "pending_absent_count", defaultValue = "0") val pendingAbsentCount: Int = 0,
+    /**
+     * Consecutive `server_error` push results for this row. After
+     * [app.nathavaram.voters.sync.SyncMerge.SERVER_ERROR_LIMIT] the draft is parked under Review.
+     */
+    @ColumnInfo(name = "server_error_count", defaultValue = "0") val serverErrorCount: Int = 0,
 )
 
 /** Lightweight projection for compare-and-set captures before a pull. */
@@ -89,8 +91,10 @@ data class ConflictEntity(
     val kind: String,
     val message: String?,
     @ColumnInfo(name = "detected_at") val detectedAt: String,
+    /** Minimized [app.nathavaram.voters.sync.PendingMeta] JSON — never a full voter row. */
     @ColumnInfo(name = "local_json") val localJson: String?,
-    @ColumnInfo(name = "server_json") val serverJson: String?,
+    /** Always null (#72 data minimization); kept for Room schema stability. */
+    @ColumnInfo(name = "server_json") val serverJson: String? = null,
 )
 
 /** The single sync cursor row (`id = 1`). */

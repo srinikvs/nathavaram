@@ -38,4 +38,10 @@ object ConflictDiff {
 
     fun decode(json: String?): VoterDto? =
         json?.let { runCatching { SyncJson.json.decodeFromString(VoterDto.serializer(), it) }.getOrNull() }
+
+    /** Minimized pending/conflict projection (#72). */
+    fun decodeMeta(json: String?): PendingMeta? =
+        json?.let {
+            runCatching { SyncJson.json.decodeFromString(PendingMeta.serializer(), it) }.getOrNull()
+        }
 }

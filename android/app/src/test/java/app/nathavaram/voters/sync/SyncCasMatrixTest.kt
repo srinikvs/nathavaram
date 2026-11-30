@@ -103,15 +103,12 @@ class SyncCasMatrixTest(
                 assertEquals(caseName, "Submitted", decision.store.single().firstName)
             }
             else -> {
-                if (serverPresent) {
-                    assertEquals(caseName, RequestDecisionKind.RESTORED, decision.kind)
-                    assertFalse(caseName, decision.store.single().dirty)
-                    assertEquals(caseName, "ServerCopy", decision.store.single().firstName)
-                } else {
-                    assertEquals(caseName, RequestDecisionKind.DRAFT_KEPT, decision.kind)
-                    assertTrue(caseName, decision.store.single().dirty)
-                    assertEquals(caseName, "Submitted", decision.store.single().firstName)
-                }
+                // Reject/cancel: no local restore snapshot (#72); pull refreshes. Updates clear dirty.
+                assertEquals(caseName, "Submitted", decision.store.single().firstName)
+                assertNull(caseName, decision.store.single().pendingChangeRequestId)
+                assertNull(caseName, decision.conflict!!.serverJson)
+                assertEquals(caseName, RequestDecisionKind.RESTORED, decision.kind)
+                assertFalse(caseName, decision.store.single().dirty)
             }
         }
     }

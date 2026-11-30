@@ -7,6 +7,8 @@ as a direct edit (Local default, mobile normalization, soft-delete semantics).
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -84,6 +86,18 @@ HARD_DELETE_CANCEL_NOTE = "Cancelled: voter permanently deleted"
 PENDING_EXISTS_FIELD = "pending_exists"
 # Non-user actor recorded when hard-delete cancels/scrubs pending requests.
 SYSTEM_REVIEWER_ID = "system"
+# Prefix for retention-hashed voter_id values (never a raw EPIC after scrub).
+HASHED_VOTER_ID_PREFIX = "h:"
+
+
+def hash_voter_id_for_retention(voter_id: str, salt: str) -> str:
+    """Salted HMAC of voter_id for retention scrub — irreversible audit token."""
+    digest = hmac.new(
+        salt.encode("utf-8"),
+        normalize_voter_id(voter_id).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return f"{HASHED_VOTER_ID_PREFIX}{digest}"
 
 
 def _now() -> str:
@@ -164,8 +178,13 @@ def normalize_review_note(reason: str) -> str:
     return note
 
 
-def scrub_change_requests_for_voters(db: Session, voter_ids: list[str]) -> int:
-    """Strip PII from payload/snapshot/review_note. Cancels any still-pending requests."""
+def scrub_change_requests_for_voters(
+    db: Session, voter_ids: list[str], *, hash_salt: str | None = None
+) -> int:
+    """Strip PII from payload/snapshot/review_note. Cancels any still-pending requests.
+
+    When ``hash_salt`` is set, replaces raw ``voter_id`` with a salted HMAC token.
+    """
     ids = [normalize_voter_id(v) for v in voter_ids if v]
     if not ids:
         return 0
@@ -177,6 +196,8 @@ def scrub_change_requests_for_voters(db: Session, voter_ids: list[str]) -> int:
     for row in rows:
         row.payload_json = scrubbed
         row.snapshot_json = scrubbed
+        if hash_salt and row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX):
+            row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
         if row.status == STATUS_PENDING:
             row.status = STATUS_CANCELLED
             row.reviewed_at = now
@@ -195,15 +216,21 @@ def scrub_expired_decided_requests(
     retention_days: int,
     *,
     should_stop: Callable[[], bool] | None = None,
+    hash_salt: str | None = None,
 ) -> int:
-    """Scrub payload/snapshot PII on decided requests older than retention_days. Keeps audit metadata.
+    """Scrub payload/snapshot PII on decided requests older than retention_days.
 
-    Processes in id-keyset batches so a large table does not load everything at once.
+    Keeps audit metadata. When ``hash_salt`` is set, replaces raw ``voter_id`` with a
+    salted HMAC (see ``hash_voter_id_for_retention``). Processes in id-keyset batches.
     ``should_stop`` (optional) is checked between batches so lifespan shutdown can interrupt
     a long scrub before the DB engine is disposed.
     """
     if retention_days < 1:
         return 0
+    if hash_salt is None:
+        from app.config import load_settings
+
+        hash_salt = load_settings().secret_key
     cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(days=retention_days))
     scrubbed = _encode(SCRUBBED_MARKER)
     count = 0
@@ -245,6 +272,8 @@ def scrub_expired_decided_requests(
             row.snapshot_json = scrubbed
             # Free-text review notes can hold names/mobiles; clear with the payloads.
             row.review_note = None
+            if row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX):
+                row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
             batch += 1
         if batch:
             db.commit()
@@ -646,9 +675,10 @@ def request_to_public(
         )
     else:
         deleted_at = _voter_deleted_at(db, row)
+    # Redact by default unless the caller is explicitly Manager/Admin (#72).
+    # viewer=None (internal/missing) also redacts when the voter is deleted.
     redact = (
-        viewer is not None
-        and not can_approve_changes(viewer)
+        (viewer is None or not can_approve_changes(viewer))
         and deleted_at is not None
         and _submitted_before_deletion(row.submitted_at, deleted_at)
         and not is_scrubbed_payload(raw_payload)
@@ -737,7 +767,7 @@ def requests_to_public(
             voter_ids.add(row.voter_id)
     names = _username_map(db, user_ids)
     deleted_times: dict[str, str] | None = None
-    if viewer is not None and not can_approve_changes(viewer):
+    if viewer is None or not can_approve_changes(viewer):
         deleted_times = _deleted_voter_times(db, voter_ids)
     return [
         request_to_public(

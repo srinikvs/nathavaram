@@ -59,9 +59,8 @@ Sync behavior:
 
 ## Local database version
 
-Room schema is **version 8** (`local_revision` / `pending_submitted_revision` for compare-and-set
-against server-driven writes; `pending_absent_count` for settle absences). Migrations 1→2 … 7→8
-are registered in `VotersApp`.
+Room schema is **version 9** (CAS revisions, settle absences, `server_error_count`, minimized
+pending/conflict JSON). Migrations 1→2 … 8→9 are registered in `VotersApp`.
 
 ## Upgrading the local database (v2 → v3)
 
@@ -69,7 +68,7 @@ are registered in `VotersApp`.
 
 ## Privacy
 
-No `Log.*` calls are used anywhere. The token, password and voter fields are never logged, and API errors carry fixed messages, never response bodies. `allowBackup` is off (so the Room DB, including `pending_server_json` snapshots while a request is pending, is not included in Android backup). Tests use synthetic data only (fake names, `90000000xx` mobiles, `ZZZ00000xx` voter ids).
+No `Log.*` calls are used anywhere. The token, password and voter fields are never logged, and API errors carry fixed messages, never response bodies. `allowBackup` is off. **On-device minimization (#72):** while a change request is pending, Room stores only a `PendingMeta` blob (voter id, revisions, changed field names, and values for fields the operator themselves changed) — never a full server row. `ConflictEntity.localJson` uses the same projection; `serverJson` is always null. After Reject/Cancel/Approve, authoritative server values come from the next pull (or a fresh API fetch), not from a local restore snapshot. Reviewer free-text notes are not stored on the phone (generic “Rejected by reviewer (note:N)” with length only). Migration 8→9 nulls any legacy full-row snapshots and adds `server_error_count` (park under Review after 5 consecutive `server_error`s). Tests use synthetic data only (fake names, `90000000xx` mobiles, `ZZZ00000xx` voter ids).
 
 ## Not done
 

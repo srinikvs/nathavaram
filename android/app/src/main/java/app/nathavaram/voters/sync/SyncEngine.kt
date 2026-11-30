@@ -185,16 +185,8 @@ class SyncEngine(
             ),
         )
         conflictDao.upsert(
-            ConflictEntity(
-                voterId = voterId,
-                kind = "pending_status_unknown",
-                message = SyncMerge.PENDING_STATUS_UNKNOWN_NOTE,
-                detectedAt = now(),
-                localJson = SyncJson.json.encodeToString(
-                    VoterDto.serializer(),
-                    SyncMerge.toDto(live),
-                ),
-                serverJson = live.pendingServerJson,
+            SyncMerge.minimizedConflict(
+                live, "pending_status_unknown", SyncMerge.PENDING_STATUS_UNKNOWN_NOTE, now(),
             ),
         )
     }
@@ -238,13 +230,17 @@ class SyncEngine(
     }
 
     private suspend fun pull(tally: Tally) {
-        // Capture localRevision for every current row that might be overwritten by this pull.
-        // Hard-deleted server rows still tombstone via applyPulled (PII scrub), then CAS.
-        val before = dao.allLocalRevisionRows().associate { it.voterId to it.localRevision }
+        // Load localRevision only for ids on each pulled page (#72) — not the whole table.
         var cursor = dao.cursor() ?: 0L
         while (true) {
             val page = api.pull(cursor, PULL_LIMIT)
             noteServerTime(page.serverTime, tally)
+            val ids = page.changes.map { it.voterId }.distinct()
+            val before = if (ids.isEmpty()) {
+                emptyMap()
+            } else {
+                dao.localRevisionRows(ids).associate { it.voterId to it.localRevision }
+            }
             val next = db.withTransaction {
                 for (dto in page.changes) {
                     applyPulledCas(before[dto.voterId], dto)

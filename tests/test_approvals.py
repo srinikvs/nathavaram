@@ -781,6 +781,10 @@ def test_retention_scrubs_old_decided_payloads(ctx):
         assert "9000000073" not in row.payload_json
         assert "BJP" not in row.payload_json
         assert row.review_note is None
+        from app.services.approvals import HASHED_VOTER_ID_PREFIX
+
+        assert row.voter_id.startswith(HASHED_VOTER_ID_PREFIX)
+        assert "ZZZ1000073" not in row.voter_id
     finally:
         db.close()
 
@@ -1372,3 +1376,109 @@ def test_lifespan_retention_startup_repeat_and_shutdown(monkeypatch, tmp_path):
             time.sleep(0.15)
             assert len(calls) == n
     assert len(calls) >= 2, f"expected startup + interval scrub, got {len(calls)}"
+
+
+def test_retention_hashes_voter_id(ctx):
+    from datetime import datetime, timedelta, timezone
+
+    from app import database
+    from app.models import VoterChangeRequest
+    from app.services.approvals import HASHED_VOTER_ID_PREFIX, scrub_expired_decided_requests
+    from app.validation import dump_dt
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000173", mobile="9000000173")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{pending['id']}/reject",
+            headers=manager,
+            json={"review_note": "No"},
+        ).status_code
+        == 200
+    )
+    db = database.SessionLocal()
+    try:
+        row = db.get(VoterChangeRequest, pending["id"])
+        old = dump_dt(datetime.now(timezone.utc) - timedelta(days=200))
+        row.reviewed_at = old
+        row.submitted_at = old
+        db.commit()
+        scrub_expired_decided_requests(db, retention_days=180, hash_salt="test-salt")
+        db.refresh(row)
+        assert row.voter_id.startswith(HASHED_VOTER_ID_PREFIX)
+        assert "ZZZ1000173" not in row.voter_id
+        assert '"_scrubbed"' in row.payload_json
+    finally:
+        db.close()
+
+
+def test_request_to_public_redacts_by_default_for_non_managers(ctx):
+    """Redaction is the default unless viewer is explicitly Manager/Admin (#72)."""
+    from app import database
+    from app.models import User, VoterChangeRequest
+    from app.services import approvals as approval_svc
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000174", first_name="HideDefault", mobile="9000000174")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{pending['id']}/reject",
+            headers=manager,
+            json={"review_note": "Called HideDefault"},
+        ).status_code
+        == 200
+    )
+    assert ctx.client.delete(f"/api/voters/{voter['voter_id']}", headers=manager).status_code == 200
+
+    db = database.SessionLocal()
+    try:
+        row = db.get(VoterChangeRequest, pending["id"])
+        submitter = db.get(User, pending["submitted_by"])
+        mgr = db.query(User).filter(User.username == MANAGER).one()
+        # viewer=None (missing) must redact.
+        none_view = approval_svc.request_to_public(db, row, viewer=None)
+        assert none_view["redacted"] is True
+        assert none_view["payload"] == {}
+        assert none_view["review_note"] is None
+        # Regular user redacts.
+        user_view = approval_svc.request_to_public(db, row, viewer=submitter)
+        assert user_view["redacted"] is True
+        assert user_view["payload"] == {}
+        # Manager still sees payload (not redacted).
+        mgr_view = approval_svc.request_to_public(db, row, viewer=mgr)
+        assert mgr_view.get("redacted") is not True
+        assert mgr_view["payload"].get("party") == "BJP"
+    finally:
+        db.close()
+
+
+def test_hard_delete_scrubs_and_hashes_voter_id(ctx):
+    from app import database
+    from app.models import VoterChangeRequest
+    from app.services.approvals import HASHED_VOTER_ID_PREFIX
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000175", mobile="9000000175", first_name="HashMe")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "INC"}
+    ).json()
+    assert ctx.client.delete(f"/api/voters/{voter['voter_id']}", headers=manager).status_code == 200
+    hard = ctx.client.post(f"/api/voters/{voter['voter_id']}/hard-delete", headers=manager)
+    assert hard.status_code == 200, hard.text
+    db = database.SessionLocal()
+    try:
+        row = db.get(VoterChangeRequest, pending["id"])
+        assert '"_scrubbed"' in row.payload_json
+        assert row.voter_id.startswith(HASHED_VOTER_ID_PREFIX)
+        assert "ZZZ1000175" not in row.voter_id
+    finally:
+        db.close()

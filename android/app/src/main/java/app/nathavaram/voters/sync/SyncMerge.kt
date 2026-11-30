@@ -68,7 +68,60 @@ object SyncMerge {
     /** Consecutive complete settle responses without this request id before clearing. */
     const val PENDING_ABSENT_LIMIT = 3
 
-    private val DIGIT_RUN = Regex("""\d{4,}""")
+    /** After this many consecutive server_error results, park the draft under Review. */
+    const val SERVER_ERROR_LIMIT = 5
+
+    const val SERVER_ERROR_PARKED_NOTE =
+        "Server kept failing this change — parked for review. Sync again later or edit and save."
+
+    /** Device-side reject/cancel copy — full reviewer notes stay on the server (#72). */
+    const val REJECTED_BY_REVIEWER_NOTE = "Rejected by reviewer"
+    const val CANCELLED_BY_REVIEWER_NOTE = "Cancelled"
+
+    /** Wire field names compared when building minimized pending meta. */
+    private val FIELD_GETTERS: List<Pair<String, (VoterEntity) -> String?>> = listOf(
+        "booth" to { it.booth },
+        "booth_s_no" to { it.boothSNo },
+        "ward" to { it.ward },
+        "ward_s_no" to { it.wardSNo },
+        "first_name" to { it.firstName },
+        "last_name" to { it.lastName },
+        "relative_name" to { it.relativeName },
+        "house_no" to { it.houseNo },
+        "age" to { it.age?.toString() },
+        "street" to { it.street },
+        "mobile" to { it.mobile },
+        "caste" to { it.caste },
+        "village" to { it.village },
+        "panchayath" to { it.panchayath },
+        "mandal" to { it.mandal },
+        "current_city" to { it.currentCity },
+        "is_local" to { if (it.isLocal) "true" else "false" },
+        "party" to { it.party },
+        "constituency" to { it.constituency },
+    )
+
+    private val DTO_GETTERS: Map<String, (VoterDto) -> String?> = mapOf(
+        "booth" to { it.booth },
+        "booth_s_no" to { it.boothSNo },
+        "ward" to { it.ward },
+        "ward_s_no" to { it.wardSNo },
+        "first_name" to { it.firstName },
+        "last_name" to { it.lastName },
+        "relative_name" to { it.relativeName },
+        "house_no" to { it.houseNo },
+        "age" to { it.age?.toString() },
+        "street" to { it.street },
+        "mobile" to { it.mobile },
+        "caste" to { it.caste },
+        "village" to { it.village },
+        "panchayath" to { it.panchayath },
+        "mandal" to { it.mandal },
+        "current_city" to { it.currentCity },
+        "is_local" to { if (it.isLocal) "true" else "false" },
+        "party" to { it.party },
+        "constituency" to { it.constituency },
+    )
 
     fun toPushChange(e: VoterEntity): PushChange = PushChange(
         voterId = e.voterId,
@@ -149,14 +202,14 @@ object SyncMerge {
             )
         }
         if (local != null && local.pendingApprovalStatus != null) {
-            val serverJson = encodeRestoreSnapshot(dto)
-            // Soft-delete while pending: hide from search, keep draft + snapshot for restore.
+            // Soft-delete while pending: hide from search; keep minimized meta (no server PII).
             val deletedAt = dto.deletedAt ?: local.deletedAt
+            val meta = encodePendingMeta(local, dto)
             return PullDecision(
                 local.copy(
                     revision = maxOf(local.revision, dto.revision),
                     deletedAt = deletedAt,
-                    pendingServerJson = serverJson,
+                    pendingServerJson = meta,
                 ),
                 keptLocal = true,
             )
@@ -176,13 +229,12 @@ object SyncMerge {
             ResultStatus.FORBIDDEN -> serverWins(PushKind.FORBIDDEN, ResultStatus.FORBIDDEN, local, pushed, result, now)
             ResultStatus.PENDING_APPROVAL -> pendingApproval(local, pushed, result)
             ResultStatus.PENDING_EXISTS -> pendingExists(local, pushed, result, now)
-            ResultStatus.SERVER_ERROR -> PushDecision(
-                PushKind.SERVER_ERROR,
-                store = listOf((local ?: pushed).copy(dirty = true)),
-            )
+            ResultStatus.SERVER_ERROR -> serverError(local, pushed, now)
             ResultStatus.VALIDATION_ERROR -> PushDecision(
                 PushKind.VALIDATION_ERROR,
-                conflict = conflictNote(pushed.voterId, ResultStatus.VALIDATION_ERROR, result, local ?: pushed, null, now),
+                conflict = minimizedConflict(
+                    local ?: pushed, ResultStatus.VALIDATION_ERROR, result.message, now,
+                ),
             )
             else -> PushDecision(PushKind.UNKNOWN)
         }
@@ -202,7 +254,6 @@ object SyncMerge {
         result: PushResult,
     ): PushDecision {
         val current = local ?: pushed
-        val serverJson = result.serverRecord?.let { encodeRestoreSnapshot(it) }
         val newerLocal = local != null && local.localRevision != pushed.localRevision
         if (newerLocal) {
             // Do not stamp the newer draft with the older submit's request id.
@@ -212,18 +263,21 @@ object SyncMerge {
                     current.copy(
                         dirty = true,
                         revision = maxOf(current.revision, result.serverRevision ?: current.revision),
+                        serverErrorCount = 0,
                     ),
                 ),
             )
         }
+        val meta = encodePendingMeta(current, result.serverRecord)
         val kept = current.copy(
             dirty = false,
             revision = maxOf(current.revision, result.serverRevision ?: current.revision),
             pendingChangeRequestId = result.changeRequestId,
             pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
-            pendingServerJson = serverJson ?: current.pendingServerJson,
+            pendingServerJson = meta,
             pendingSubmittedRevision = pushed.localRevision,
             localRevision = current.localRevision,
+            serverErrorCount = 0,
         )
         return PushDecision(PushKind.PENDING_APPROVAL, store = listOf(kept))
     }
@@ -254,7 +308,7 @@ object SyncMerge {
             (current.pendingChangeRequestId == null ||
                 current.pendingChangeRequestId == ownRequestId)
         if (lostAckOfOurs) {
-            val serverJson = result.serverRecord?.let { encodeRestoreSnapshot(it) }
+            val meta = encodePendingMeta(current, result.serverRecord)
             return PushDecision(
                 PushKind.PENDING_EXISTS,
                 store = listOf(
@@ -264,7 +318,8 @@ object SyncMerge {
                         pendingChangeRequestId = ownRequestId,
                         pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
                         pendingSubmittedRevision = pushed.localRevision,
-                        pendingServerJson = serverJson ?: current.pendingServerJson,
+                        pendingServerJson = meta,
+                        serverErrorCount = 0,
                     ),
                 ),
             )
@@ -275,19 +330,13 @@ object SyncMerge {
             pendingChangeRequestId = current.pendingChangeRequestId,
             pendingApprovalStatus = current.pendingApprovalStatus,
             pendingSubmittedRevision = current.pendingSubmittedRevision,
-            pendingServerJson = result.serverRecord?.let { encodeRestoreSnapshot(it) }
-                ?: current.pendingServerJson,
+            pendingServerJson = current.pendingServerJson,
         )
         return PushDecision(
             PushKind.PENDING_EXISTS,
             store = listOf(kept),
-            conflict = conflictNote(
-                pushed.voterId,
-                ResultStatus.PENDING_EXISTS,
-                result,
-                current,
-                result.serverRecord,
-                now,
+            conflict = minimizedConflict(
+                current, ResultStatus.PENDING_EXISTS, result.message, now,
             ),
         )
     }
@@ -313,22 +362,11 @@ object SyncMerge {
         )
 
         if (status == "approved") {
-            val approveNote = ConflictEntity(
-                voterId = local.voterId,
-                kind = status,
-                message = APPROVED_NEWER_EDIT_NOTE,
-                detectedAt = now,
-                localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(local)),
-                serverJson = local.pendingServerJson,
+            val approveNote = minimizedConflict(
+                local, status, APPROVED_NEWER_EDIT_NOTE, now,
             )
-            // #70: never write pendingServerJson as committed — it predates the approval.
-            // Clear markers only; keep the submitted local field values until pull applies
-            // the authoritative approved row (dirty=false so pull can overwrite).
-            val matched = clearedMarkers.copy(
-                dirty = false,
-                pendingAbsentCount = 0,
-            )
-            // SyncCas also refuses approve when local.dirty (#68), even if revisions match.
+            // #70: clear markers only; pull delivers the approved row.
+            val matched = clearedMarkers.copy(dirty = false)
             return SyncCas.Proposal(
                 expectedLocalRevision = expected,
                 matched = matched,
@@ -338,97 +376,39 @@ object SyncMerge {
             )
         }
 
-        if (isHardDeleteCancel(status, reviewNote, local.pendingServerJson)) {
-            val dto = decodeServer(local.pendingServerJson)
+        if (isHardDeleteCancel(status, reviewNote)) {
             val marker = tombstone(
                 VoterDto(
                     voterId = local.voterId,
                     firstName = "",
-                    createdAt = dto?.createdAt ?: local.createdAt,
-                    updatedAt = dto?.updatedAt ?: now,
-                    revision = dto?.revision ?: local.revision,
-                    deletedAt = dto?.deletedAt ?: now,
-                    hardDeletedAt = dto?.hardDeletedAt ?: now,
-                    sourceId = dto?.sourceId,
+                    createdAt = local.createdAt,
+                    updatedAt = now,
+                    revision = local.revision,
+                    deletedAt = now,
+                    hardDeletedAt = now,
                 ),
                 local.localRevision,
             )
+            val hdNote = minimizedConflict(local, KIND_HARD_DELETED, note, now)
             return SyncCas.Proposal(
                 expectedLocalRevision = expected,
                 matched = marker,
-                conflictMatched = ConflictEntity(
-                    voterId = local.voterId,
-                    kind = status,
-                    message = note,
-                    detectedAt = now,
-                    localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(local)),
-                    serverJson = null,
-                ),
-                conflictMismatched = ConflictEntity(
-                    voterId = local.voterId,
-                    kind = status,
-                    message = note,
-                    detectedAt = now,
-                    localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(local)),
-                    serverJson = null,
-                ),
+                conflictMatched = hdNote,
+                conflictMismatched = hdNote,
                 kindMatched = RequestDecisionKind.HARD_DELETED,
                 kindMismatched = RequestDecisionKind.DRAFT_KEPT,
             )
         }
 
-        val restored = decodeServer(local.pendingServerJson)?.let { fromDto(it, local.localRevision) }
-        if (restored == null) {
-            // No server copy: keep as unsynced draft with Rejected/Cancelled state.
-            return SyncCas.Proposal(
-                expectedLocalRevision = expected,
-                matched = clearedMarkers.copy(dirty = true),
-                conflictMatched = ConflictEntity(
-                    voterId = local.voterId,
-                    kind = status,
-                    message = note,
-                    detectedAt = now,
-                    localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(local)),
-                    serverJson = null,
-                ),
-                conflictMismatched = ConflictEntity(
-                    voterId = local.voterId,
-                    kind = status,
-                    message = note,
-                    detectedAt = now,
-                    localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(local)),
-                    serverJson = null,
-                ),
-                kindMatched = RequestDecisionKind.DRAFT_KEPT,
-                kindMismatched = RequestDecisionKind.DRAFT_KEPT,
-            )
-        }
+        // Reject/cancel: no local server snapshot. Create stays dirty; updates wait for pull.
+        val isCreate = local.revision <= 0L
+        val rejectConflict = minimizedConflict(local, status, note, now)
         return SyncCas.Proposal(
             expectedLocalRevision = expected,
-            matched = restored.copy(
-                dirty = false,
-                pendingChangeRequestId = null,
-                pendingApprovalStatus = null,
-                pendingServerJson = null,
-                pendingSubmittedRevision = null,
-            ),
-            conflictMatched = ConflictEntity(
-                voterId = local.voterId,
-                kind = status,
-                message = note,
-                detectedAt = now,
-                localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(local)),
-                serverJson = local.pendingServerJson,
-            ),
-            conflictMismatched = ConflictEntity(
-                voterId = local.voterId,
-                kind = status,
-                message = note,
-                detectedAt = now,
-                localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(local)),
-                serverJson = local.pendingServerJson,
-            ),
-            kindMatched = RequestDecisionKind.RESTORED,
+            matched = clearedMarkers.copy(dirty = isCreate),
+            conflictMatched = rejectConflict,
+            conflictMismatched = rejectConflict,
+            kindMatched = if (isCreate) RequestDecisionKind.DRAFT_KEPT else RequestDecisionKind.RESTORED,
             kindMismatched = RequestDecisionKind.DRAFT_KEPT,
         )
     }
@@ -441,109 +421,113 @@ object SyncMerge {
         now: String,
     ): RequestDecision = SyncCas.apply(local, proposeAfterRequestDecided(local, status, reviewNote, now))
 
-    fun isHardDeleteCancel(status: String, reviewNote: String?, pendingServerJson: String?): Boolean {
+    fun isHardDeleteCancel(status: String, reviewNote: String?): Boolean {
         if (status != "cancelled") return false
-        val note = reviewNote?.trim().orEmpty()
-        if (note == HARD_DELETE_CANCEL_NOTE) return true
-        val dto = decodeServer(pendingServerJson) ?: return false
-        return dto.hardDeletedAt != null
+        return reviewNote?.trim().orEmpty() == HARD_DELETE_CANCEL_NOTE
     }
 
-    private fun decodeServer(raw: String?): VoterDto? =
-        raw?.let {
-            runCatching { SyncJson.json.decodeFromString(VoterDto.serializer(), it) }.getOrNull()
-        }
+    /** @deprecated Use [isHardDeleteCancel] without snapshot; kept for call-site migration. */
+    fun isHardDeleteCancel(status: String, reviewNote: String?, pendingServerJson: String?): Boolean =
+        isHardDeleteCancel(status, reviewNote)
 
     /**
-     * Full personal-field snapshot of the current server row while a request is pending
-     * (restore after Reject/Cancel). This is a plaintext duplicate of the server record —
-     * Room is unencrypted at rest (`allowBackup=false` only); SQLCipher (or equivalent) is a
-     * prerequisite before pending snapshots ship with real voter PII.
+     * Minimized pending meta: voter id, base revision, changed field names, and operator values
+     * for those fields only. Never embeds a full server row.
      */
-    internal fun encodeRestoreSnapshot(dto: VoterDto): String =
-        SyncJson.json.encodeToString(
-            VoterDto.serializer(),
-            VoterDto(
-                voterId = dto.voterId,
-                booth = dto.booth,
-                boothSNo = dto.boothSNo,
-                ward = dto.ward,
-                wardSNo = dto.wardSNo,
-                firstName = dto.firstName,
-                lastName = dto.lastName,
-                relativeName = dto.relativeName,
-                houseNo = dto.houseNo,
-                age = dto.age,
-                street = dto.street,
-                mobile = dto.mobile,
-                caste = dto.caste,
-                village = dto.village,
-                panchayath = dto.panchayath,
-                mandal = dto.mandal,
-                currentCity = dto.currentCity,
-                isLocal = dto.isLocal,
-                party = dto.party,
-                constituency = dto.constituency,
-                createdAt = dto.createdAt,
-                updatedAt = dto.updatedAt,
-                revision = dto.revision,
-                deletedAt = dto.deletedAt,
-                hardDeletedAt = dto.hardDeletedAt,
-                sourceId = dto.sourceId,
+    fun encodePendingMeta(local: VoterEntity, server: VoterDto?): String {
+        val changed = mutableListOf<String>()
+        val values = linkedMapOf<String, String?>()
+        for ((name, getLocal) in FIELD_GETTERS) {
+            val lv = getLocal(local)
+            val sv = server?.let { DTO_GETTERS[name]?.invoke(it) }
+            if (server == null || lv != sv) {
+                changed += name
+                values[name] = lv
+            }
+        }
+        return SyncJson.json.encodeToString(
+            PendingMeta.serializer(),
+            PendingMeta(
+                voterId = local.voterId,
+                baseRevision = local.revision.takeIf { it > 0 },
+                localRevision = local.localRevision,
+                changedFields = changed,
+                localValues = values,
             ),
         )
-
-    /** Strip digit runs so manager notes cannot leave mobiles in ConflictEntity.message. */
-    internal fun sanitizeReviewNote(note: String, maxLen: Int = 200): String {
-        val cleaned = DIGIT_RUN.replace(note.trim(), "****")
-        return if (cleaned.length <= maxLen) cleaned else cleaned.take(maxLen)
     }
 
-    /**
-     * True when the local row still has an unsynced draft or a pending request that a hard-delete
-     * would otherwise drop silently.
-     */
+    fun decodePendingMeta(raw: String?): PendingMeta? =
+        raw?.let {
+            runCatching { SyncJson.json.decodeFromString(PendingMeta.serializer(), it) }.getOrNull()
+        }
+
     fun hasUnsyncedDraft(local: VoterEntity): Boolean =
         local.dirty || local.pendingChangeRequestId != null
 
-    /**
-     * PII-minimized draft for Review after a hard-delete: keep identity fields useful to the
-     * operator, drop mobile/address/caste and other sensitive columns.
-     */
-    fun minimizedDraftJson(local: VoterEntity): String =
-        SyncJson.json.encodeToString(
-            VoterDto.serializer(),
-            VoterDto(
-                voterId = local.voterId,
-                firstName = local.firstName,
-                lastName = local.lastName,
-                party = local.party,
-                createdAt = local.createdAt,
-                updatedAt = local.updatedAt,
-                revision = local.revision,
-            ),
-        )
-
-    /** Conflict note when a hard-delete discards a dirty or pending local draft. */
-    fun hardDeleteDiscardConflict(local: VoterEntity, now: String): ConflictEntity? {
-        if (!hasUnsyncedDraft(local)) return null
-        return ConflictEntity(
-            voterId = local.voterId,
-            kind = KIND_HARD_DELETED,
-            message = HARD_DELETE_DISCARDED_EDIT_NOTE,
-            detectedAt = now,
-            localJson = minimizedDraftJson(local),
-            serverJson = null,
-        )
+    fun minimizedConflictJson(local: VoterEntity): String {
+        decodePendingMeta(local.pendingServerJson)?.let {
+            return SyncJson.json.encodeToString(PendingMeta.serializer(), it)
+        }
+        return encodePendingMeta(local, server = null)
     }
 
+    fun hardDeleteDiscardConflict(local: VoterEntity, now: String): ConflictEntity? {
+        if (!hasUnsyncedDraft(local)) return null
+        return minimizedConflict(local, KIND_HARD_DELETED, HARD_DELETE_DISCARDED_EDIT_NOTE, now)
+    }
+
+    fun minimizedConflict(
+        local: VoterEntity,
+        kind: String,
+        message: String?,
+        now: String,
+    ): ConflictEntity = ConflictEntity(
+        voterId = local.voterId,
+        kind = kind,
+        message = message,
+        detectedAt = now,
+        localJson = minimizedConflictJson(local),
+        serverJson = null,
+    )
+
     private fun rejectMessage(status: String, reviewNote: String?): String {
-        val reason = reviewNote?.let { sanitizeReviewNote(it) }.orEmpty()
+        // Do not store free-text reviewer notes on device (#72); full note stays on the server.
+        val trimmed = reviewNote?.trim().orEmpty()
+        val hasReason = trimmed.isNotEmpty()
         return when (status) {
-            "rejected" -> if (reason.isNotEmpty()) "Rejected: $reason" else "Rejected"
-            "cancelled" -> if (reason.isNotEmpty()) "Cancelled: $reason" else "Cancelled"
+            "rejected" -> if (hasReason) {
+                "$REJECTED_BY_REVIEWER_NOTE (note:${trimmed.length})"
+            } else {
+                "Rejected"
+            }
+            "cancelled" -> if (trimmed == HARD_DELETE_CANCEL_NOTE) {
+                HARD_DELETE_CANCEL_NOTE
+            } else if (hasReason) {
+                "$CANCELLED_BY_REVIEWER_NOTE (note:${trimmed.length})"
+            } else {
+                CANCELLED_BY_REVIEWER_NOTE
+            }
             else -> status
         }
+    }
+
+    private fun serverError(local: VoterEntity?, pushed: VoterEntity, now: String): PushDecision {
+        val current = (local ?: pushed).copy(dirty = true)
+        val next = current.serverErrorCount + 1
+        if (next >= SERVER_ERROR_LIMIT) {
+            return PushDecision(
+                PushKind.SERVER_ERROR,
+                store = listOf(current.copy(dirty = false, serverErrorCount = 0)),
+                conflict = minimizedConflict(
+                    current, ResultStatus.SERVER_ERROR, SERVER_ERROR_PARKED_NOTE, now,
+                ),
+            )
+        }
+        return PushDecision(
+            PushKind.SERVER_ERROR,
+            store = listOf(current.copy(serverErrorCount = next)),
+        )
     }
 
     private fun serverWins(
@@ -560,37 +544,28 @@ object SyncMerge {
             val draft = local ?: pushed
             val marker = tombstone(record, draft.localRevision)
             val discard = hardDeleteDiscardConflict(draft.copy(dirty = true), now)
-                ?: ConflictEntity(
-                    voterId = draft.voterId,
-                    kind = KIND_HARD_DELETED,
-                    message = HARD_DELETE_DISCARDED_EDIT_NOTE,
-                    detectedAt = now,
-                    localJson = minimizedDraftJson(draft),
-                    serverJson = null,
-                )
+                ?: minimizedConflict(draft, KIND_HARD_DELETED, HARD_DELETE_DISCARDED_EDIT_NOTE, now)
             return PushDecision(kind, store = listOf(marker), conflict = discard)
         }
         if (local != null && local.localRevision != pushed.localRevision) {
             return PushDecision(
                 PushKind.CONFLICT_DRAFT_KEPT,
                 store = listOf(local.copy(dirty = true)),
-                conflict = conflictNote(
-                    pushed.voterId,
-                    "conflict_draft_kept",
-                    result,
-                    local,
-                    result.serverRecord,
-                    now,
+                conflict = minimizedConflict(
+                    local, "conflict_draft_kept", result.message, now,
                 ),
             )
         }
-        val note = conflictNote(pushed.voterId, status, result, local ?: pushed, record, now)
+        val note = minimizedConflict(local ?: pushed, status, result.message, now)
         return if (record == null) {
             PushDecision(kind, conflict = note)
         } else {
             PushDecision(
                 kind,
-                store = listOf(fromDto(record, local?.localRevision ?: pushed.localRevision)),
+                store = listOf(
+                    fromDto(record, local?.localRevision ?: pushed.localRevision)
+                        .copy(serverErrorCount = 0),
+                ),
                 conflict = note,
             )
         }
@@ -605,7 +580,13 @@ object SyncMerge {
         if (local.localRevision != pushed.localRevision) {
             return PushDecision(
                 PushKind.APPLIED,
-                store = listOf(local.copy(revision = maxOf(local.revision, seen), dirty = true)),
+                store = listOf(
+                    local.copy(
+                        revision = maxOf(local.revision, seen),
+                        dirty = true,
+                        serverErrorCount = 0,
+                    ),
+                ),
             )
         }
         val clean = record?.let { fromDto(it, local.localRevision) } ?: local.copy(
@@ -616,22 +597,9 @@ object SyncMerge {
             pendingServerJson = null,
             pendingSubmittedRevision = null,
         )
-        return PushDecision(PushKind.APPLIED, store = listOf(clean))
+        return PushDecision(
+            PushKind.APPLIED,
+            store = listOf(clean.copy(serverErrorCount = 0)),
+        )
     }
-
-    private fun conflictNote(
-        voterId: String,
-        kind: String,
-        result: PushResult,
-        localSnapshot: VoterEntity,
-        server: VoterDto?,
-        now: String,
-    ): ConflictEntity = ConflictEntity(
-        voterId = voterId,
-        kind = kind,
-        message = result.message,
-        detectedAt = now,
-        localJson = SyncJson.json.encodeToString(VoterDto.serializer(), toDto(localSnapshot)),
-        serverJson = server?.let { SyncJson.json.encodeToString(VoterDto.serializer(), it) },
-    )
 }
