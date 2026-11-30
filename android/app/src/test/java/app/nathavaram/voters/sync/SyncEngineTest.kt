@@ -32,7 +32,7 @@ private class FakeSyncApi : SyncApi {
     val pullSince = mutableListOf<Long>()
     val pages = mutableListOf<PullResponse>()
     var onPush: (PushRequest) -> PushResponse = { PushResponse(SERVER_TIME, 1, emptyList()) }
-    var changeRequests: MutableMap<Long, ChangeRequestDto> = mutableMapOf()
+    var myRequests: ChangeRequestPageDto = ChangeRequestPageDto()
 
     override suspend fun push(request: PushRequest): PushResponse {
         pushRequests += request
@@ -44,8 +44,7 @@ private class FakeSyncApi : SyncApi {
         return if (pages.isEmpty()) PullResponse(SERVER_TIME, since, since, false, emptyList()) else pages.removeAt(0)
     }
 
-    override suspend fun changeRequest(id: Long): ChangeRequestDto =
-        changeRequests[id] ?: ChangeRequestDto(id = id, status = "pending")
+    override suspend fun myChangeRequests(page: Int, pageSize: Int): ChangeRequestPageDto = myRequests
 
     companion object {
         const val SERVER_TIME = "2026-11-11T12:00:00.000000Z"
@@ -78,7 +77,7 @@ class SyncEngineTest {
         PullResponse(FakeSyncApi.SERVER_TIME, serverRevision, 0, hasMore, changes.toList())
 
     @Test
-    fun `pending_approval keeps local edit and clears markers after reject`() = runBlocking {
+    fun `reject restores server row and does not re-push on later syncs`() = runBlocking {
         val dao = db.voterDao()
         dao.upsert(Fixtures.entity(VOTER_1, "LocalEdit", dirty = true, updatedAt = T3, party = "BJP", revision = 2))
         api.onPush = {
@@ -97,23 +96,57 @@ class SyncEngineTest {
                 ),
             )
         }
-        api.changeRequests[99L] = ChangeRequestDto(id = 99L, status = "pending")
+        api.myRequests = ChangeRequestPageDto(items = listOf(ChangeRequestDto(99L, "pending")))
         engine().run()
         val pending = dao.get(VOTER_1)!!
         assertEquals("LocalEdit", pending.firstName)
-        assertEquals("BJP", pending.party)
         assertFalse(pending.dirty)
         assertEquals(99L, pending.pendingChangeRequestId)
-        assertEquals(ResultStatus.PENDING_APPROVAL, pending.pendingApprovalStatus)
+        assertEquals(1, api.pushRequests.size)
 
-        api.changeRequests[99L] = ChangeRequestDto(id = 99L, status = "rejected")
+        api.myRequests = ChangeRequestPageDto(
+            items = listOf(ChangeRequestDto(99L, "rejected", reviewNote = "Wrong party")),
+        )
         api.onPush = { PushResponse(FakeSyncApi.SERVER_TIME, 2, emptyList()) }
         engine().run()
+        engine().run()
+        engine().run()
+        assertEquals("no resubmit loop after reject", 1, api.pushRequests.size)
         val afterReject = dao.get(VOTER_1)!!
         assertNull(afterReject.pendingChangeRequestId)
-        assertNull(afterReject.pendingApprovalStatus)
-        assertTrue(afterReject.dirty)
-        assertEquals("LocalEdit", afterReject.firstName)
+        assertFalse(afterReject.dirty)
+        assertEquals("ServerOld", afterReject.firstName)
+        assertEquals("Rejected: Wrong party", db.conflictDao().get(VOTER_1)!!.message)
+    }
+
+    @Test
+    fun `pending_exists keeps the second local draft dirty`() = runBlocking {
+        val dao = db.voterDao()
+        dao.upsert(
+            Fixtures.entity(VOTER_1, "SecondEdit", dirty = true, updatedAt = T3, party = "INC", revision = 2)
+                .copy(pendingChangeRequestId = 5L, pendingApprovalStatus = ResultStatus.PENDING_APPROVAL),
+        )
+        api.onPush = {
+            PushResponse(
+                FakeSyncApi.SERVER_TIME,
+                2,
+                listOf(
+                    PushResult(
+                        voterId = VOTER_1,
+                        status = ResultStatus.PENDING_EXISTS,
+                        message = "already pending",
+                        serverRevision = 2,
+                        serverRecord = Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 2),
+                    ),
+                ),
+            )
+        }
+        api.myRequests = ChangeRequestPageDto(items = listOf(ChangeRequestDto(5L, "pending")))
+        engine().run()
+        val kept = dao.get(VOTER_1)!!
+        assertEquals("SecondEdit", kept.firstName)
+        assertTrue(kept.dirty)
+        assertEquals(5L, kept.pendingChangeRequestId)
     }
 
     @Test

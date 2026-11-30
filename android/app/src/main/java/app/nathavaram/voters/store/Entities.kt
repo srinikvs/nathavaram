@@ -44,10 +44,13 @@ data class VoterEntity(
     val dirty: Boolean = false,
     /**
      * When set, a User role push was queued for Manager / Super Admin review.
-     * The local edit is kept; [dirty] is false so we do not re-push until the request settles.
+     * The local edit is kept; [dirty] is false so we do not re-push until the request settles
+     * (unless the operator edits again).
      */
     @ColumnInfo(name = "pending_change_request_id") val pendingChangeRequestId: Long? = null,
     @ColumnInfo(name = "pending_approval_status") val pendingApprovalStatus: String? = null,
+    /** Server voter snapshot at queue time; used to restore the row after Reject / Cancel. */
+    @ColumnInfo(name = "pending_server_json") val pendingServerJson: String? = null,
 )
 
 /** A push the server did not apply, kept until the operator has looked at it. One per voter. */

@@ -11,8 +11,8 @@ import java.time.Instant
 interface SyncApi {
     suspend fun pull(since: Long, limit: Int): PullResponse
     suspend fun push(request: PushRequest): PushResponse
-    /** Used to clear local Pending approval after Approve / Reject / Cancel. */
-    suspend fun changeRequest(id: Long): ChangeRequestDto
+    /** One page of the signed-in user's change requests (used to settle pending markers). */
+    suspend fun myChangeRequests(page: Int = 1, pageSize: Int = 100): ChangeRequestPageDto
 }
 
 data class SyncSummary(
@@ -21,6 +21,7 @@ data class SyncSummary(
     val validationErrors: Int = 0,
     val pulled: Int = 0,
     val clockSkew: Boolean = false,
+    val serverErrors: Int = 0,
 ) {
     val needsAttention: Boolean get() = conflicts + validationErrors > 0
 }
@@ -42,6 +43,7 @@ class SyncEngine(
         var validationErrors = 0
         var pulled = 0
         var clockSkew = false
+        var serverErrors = 0
     }
 
     suspend fun run(): SyncSummary {
@@ -51,37 +53,40 @@ class SyncEngine(
         pull(tally)
         return SyncSummary(
             tally.applied, tally.conflicts,
-            tally.validationErrors, tally.pulled, tally.clockSkew,
+            tally.validationErrors, tally.pulled, tally.clockSkew, tally.serverErrors,
         )
     }
 
     /**
-     * After a User edit is queued, the local row keeps the edit with pending markers.
-     * Approve advances the voter revision (pull applies it). Reject / cancel leaves the
-     * voter unchanged, so we poll the change-request status and clear the markers.
+     * Settle local pending markers from one list call (not one GET per row).
+     * Reject/cancel restores the server snapshot unless a newer dirty draft exists.
      */
     private suspend fun refreshPendingApprovals() {
-        for (row in dao.pendingApprovalRows()) {
-            val requestId = row.pendingChangeRequestId ?: continue
-            val status = try {
-                api.changeRequest(requestId).status
-            } catch (_: Exception) {
-                continue
-            }
-            when (status) {
-                "pending" -> Unit
-                "approved" -> dao.upsert(
-                    row.copy(pendingChangeRequestId = null, pendingApprovalStatus = null),
-                )
-                else -> dao.upsert(
-                    // Rejected or cancelled: keep the local values, mark dirty so the operator
-                    // can fix and push again after cancelling is no longer blocking.
-                    row.copy(
-                        pendingChangeRequestId = null,
-                        pendingApprovalStatus = null,
-                        dirty = true,
-                    ),
-                )
+        val pending = dao.pendingApprovalRows()
+        if (pending.isEmpty()) return
+        val byId = try {
+            api.myChangeRequests().items.associateBy { it.id }
+        } catch (_: Exception) {
+            // Surface by leaving markers; next sync retries. Do not invent a reject.
+            return
+        }
+        db.withTransaction {
+            for (row in pending) {
+                val requestId = row.pendingChangeRequestId ?: continue
+                val remote = byId[requestId] ?: continue
+                when (remote.status) {
+                    "pending" -> Unit
+                    "approved", "rejected", "cancelled" -> {
+                        val decision = SyncMerge.afterRequestDecided(
+                            row,
+                            remote.status,
+                            remote.reviewNote,
+                            now(),
+                        )
+                        if (decision.store.isNotEmpty()) dao.upsertAll(decision.store)
+                        decision.conflict?.let { conflictDao.upsert(it) }
+                    }
+                }
             }
         }
     }
@@ -92,7 +97,6 @@ class SyncEngine(
             noteServerTime(response.serverTime, tally)
             val sent = batch.associateBy { it.voterId.uppercase() }
             db.withTransaction {
-                // Each result is applied on its own: one conflict never drops the others.
                 for (result in response.results) {
                     val pushed = sent[result.voterId.uppercase()] ?: continue
                     val decision = SyncMerge.applyPushResult(dao.get(pushed.voterId), pushed, result, now())
@@ -108,8 +112,9 @@ class SyncEngine(
         if (decision.kind == PushKind.APPLIED) conflictDao.delete(voterId)
         when (decision.kind) {
             PushKind.APPLIED, PushKind.PENDING_APPROVAL -> tally.applied++
-            PushKind.CONFLICT, PushKind.FORBIDDEN -> tally.conflicts++
+            PushKind.CONFLICT, PushKind.FORBIDDEN, PushKind.PENDING_EXISTS -> tally.conflicts++
             PushKind.VALIDATION_ERROR -> tally.validationErrors++
+            PushKind.SERVER_ERROR -> tally.serverErrors++
             PushKind.UNKNOWN -> Unit
         }
     }
@@ -123,7 +128,6 @@ class SyncEngine(
                 for (dto in page.changes) {
                     dao.upsert(SyncMerge.applyPulled(dao.get(dto.voterId), dto).entity)
                 }
-                // The cursor moves only after the whole page is stored.
                 val stored = page.changes.lastOrNull()?.revision ?: maxOf(cursor, page.serverRevision)
                 dao.putState(SyncStateEntity(serverRevision = stored))
                 stored

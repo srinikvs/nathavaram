@@ -48,6 +48,7 @@ def _nav_badges(user) -> dict[str, int]:
     try:
         from app import database
         from app.services.approvals import pending_count
+        from sqlalchemy.exc import SQLAlchemyError
 
         if database.SessionLocal is None:
             return {}
@@ -56,7 +57,8 @@ def _nav_badges(user) -> dict[str, int]:
             count = pending_count(db)
         finally:
             db.close()
-    except Exception:
+    except SQLAlchemyError:
+        # Narrow catch: badge failure must not hide the page, and must not swallow unrelated bugs.
         return {}
     return {"pending_approvals": count} if count else {}
 

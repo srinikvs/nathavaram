@@ -82,6 +82,8 @@ fun SearchScreen(vm: AppViewModel) {
                     Text(name, style = MaterialTheme.typography.titleMedium)
                     val place = listOfNotNull(voter.houseNo, voter.street, voter.village).joinToString(", ").ifEmpty { "-" }
                     val syncNote = when {
+                        voter.pendingApprovalStatus != null && voter.dirty ->
+                            " · Pending approval · draft not synced"
                         voter.pendingApprovalStatus != null -> " · Pending approval"
                         voter.dirty -> " · not synced"
                         else -> ""

@@ -26,6 +26,8 @@ STATUS_FILTERS = (
     ("", "All"),
 )
 
+PAGE_SIZE = 50
+
 
 def _forbidden(request: Request, user, message: str):
     return render(request, "403.html", {"user": user, "message": message}, status_code=403)
@@ -98,6 +100,14 @@ def _steps(status: str) -> list[dict]:
     ]
 
 
+def _parse_page(request: Request) -> int:
+    raw = request.query_params.get("page") or "1"
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
 def _list_page(
     request: Request,
     db: Session,
@@ -110,15 +120,74 @@ def _list_page(
     error: str | None = None,
     status_code: int = 200,
 ):
-    rows, total = approval_svc.list_requests(
-        db, user, status=status or None, mine_only=mine_only, page=1, page_size=100
-    )
+    page = _parse_page(request)
+    # Unknown status must not 500 the page (validate like the JSON API).
+    if status and status not in approval_svc.STATUSES:
+        return render(
+            request,
+            "approvals/list.html",
+            {
+                "user": user,
+                "title": title,
+                "items": [],
+                "total": 0,
+                "page": 1,
+                "page_size": PAGE_SIZE,
+                "has_prev": False,
+                "has_next": False,
+                "status": status,
+                "status_filters": STATUS_FILTERS,
+                "mine_only": mine_only,
+                "notice": notice,
+                "error": "Unknown status filter",
+                "pending_label": approval_svc.PENDING_STATUS_LABEL,
+                "approve_label": approval_svc.APPROVE_LABEL,
+                "reject_label": approval_svc.REJECT_LABEL,
+                "submitter_role": approval_svc.ROLE_SUBMITTER_LABEL,
+                "reviewer_role": approval_svc.ROLE_REVIEWER_LABEL,
+                "list_base": "/my-requests" if mine_only else "/approvals",
+            },
+            status_code=400,
+        )
+    try:
+        rows, total = approval_svc.list_requests(
+            db, user, status=status or None, mine_only=mine_only, page=page, page_size=PAGE_SIZE
+        )
+    except ServiceError as exc:
+        return render(
+            request,
+            "approvals/list.html",
+            {
+                "user": user,
+                "title": title,
+                "items": [],
+                "total": 0,
+                "page": page,
+                "page_size": PAGE_SIZE,
+                "has_prev": False,
+                "has_next": False,
+                "status": status or "",
+                "status_filters": STATUS_FILTERS,
+                "mine_only": mine_only,
+                "notice": notice,
+                "error": exc.message,
+                "pending_label": approval_svc.PENDING_STATUS_LABEL,
+                "approve_label": approval_svc.APPROVE_LABEL,
+                "reject_label": approval_svc.REJECT_LABEL,
+                "submitter_role": approval_svc.ROLE_SUBMITTER_LABEL,
+                "reviewer_role": approval_svc.ROLE_REVIEWER_LABEL,
+                "list_base": "/my-requests" if mine_only else "/approvals",
+            },
+            status_code=exc.status_code,
+        )
+    publics = approval_svc.requests_to_public(db, rows, viewer=user)
     items = []
-    for row in rows:
-        public = approval_svc.request_to_public(db, row)
-        public["status_label"] = _status_label(row.status)
-        public["action_label"] = _action_label(row.action)
+    for public in publics:
+        public["status_label"] = _status_label(str(public["status"]))
+        public["action_label"] = _action_label(str(public["action"]))
         items.append(public)
+    page_count = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE) if total else 1
+    page = min(page, page_count)
     return render(
         request,
         "approvals/list.html",
@@ -127,6 +196,10 @@ def _list_page(
             "title": title,
             "items": items,
             "total": total,
+            "page": page,
+            "page_size": PAGE_SIZE,
+            "has_prev": page > 1,
+            "has_next": page * PAGE_SIZE < total,
             "status": status or "",
             "status_filters": STATUS_FILTERS,
             "mine_only": mine_only,
@@ -137,6 +210,7 @@ def _list_page(
             "reject_label": approval_svc.REJECT_LABEL,
             "submitter_role": approval_svc.ROLE_SUBMITTER_LABEL,
             "reviewer_role": approval_svc.ROLE_REVIEWER_LABEL,
+            "list_base": "/my-requests" if mine_only else "/approvals",
         },
         status_code=status_code,
     )
@@ -197,8 +271,8 @@ def approvals_list(
     )
 
 
-def _detail_context(db: Session, row, *, error: str | None = None, conflicts=None):
-    public = approval_svc.request_to_public(db, row)
+def _detail_context(db: Session, row, user, *, error: str | None = None, conflicts=None):
+    public = approval_svc.request_to_public(db, row, viewer=user)
     public["status_label"] = _status_label(row.status)
     public["action_label"] = _action_label(row.action)
     diffs = []
@@ -242,7 +316,7 @@ def approval_detail(
     # Users land on my-requests URLs; reviewers on /approvals.
     if needs_voter_approval(user) and not can_approve_voter_changes(user):
         return RedirectResponse(f"/my-requests/{request_id}", status_code=303)
-    ctx = _detail_context(db, row)
+    ctx = _detail_context(db, row, user)
     ctx["user"] = user
     ctx["can_review"] = can_approve_voter_changes(user) and row.status == approval_svc.STATUS_PENDING
     ctx["can_cancel"] = (
@@ -270,7 +344,7 @@ def my_request_detail(
         return _forbidden(request, user, exc.message)
     if can_approve_voter_changes(user) and row.submitted_by != user.id:
         return RedirectResponse(f"/approvals/{request_id}", status_code=303)
-    ctx = _detail_context(db, row)
+    ctx = _detail_context(db, row, user)
     ctx["user"] = user
     ctx["can_review"] = False
     ctx["can_cancel"] = row.status == approval_svc.STATUS_PENDING and row.submitted_by == user.id
@@ -302,7 +376,7 @@ async def approve_submit(
                 db.get(Voter, normalize_voter_id(row.voter_id)) if row.voter_id else None
             )
             conflicts = approval_svc.conflict_payload(row, voter)["conflicts"]
-        ctx = _detail_context(db, row, error=exc.message, conflicts=conflicts)
+        ctx = _detail_context(db, row, user, error=exc.message, conflicts=conflicts)
         ctx["user"] = user
         ctx["can_review"] = row.status == approval_svc.STATUS_PENDING
         ctx["can_cancel"] = row.status == approval_svc.STATUS_PENDING
@@ -331,7 +405,7 @@ async def reject_submit(
         approval_svc.reject_request(db, request_id, user, reason)
     except ServiceError as exc:
         row = approval_svc.get_request(db, request_id)
-        ctx = _detail_context(db, row, error=exc.message)
+        ctx = _detail_context(db, row, user, error=exc.message)
         ctx["user"] = user
         ctx["can_review"] = row.status == approval_svc.STATUS_PENDING
         ctx["can_cancel"] = row.status == approval_svc.STATUS_PENDING
@@ -354,7 +428,19 @@ async def cancel_submit(
     except ServiceError as exc:
         if exc.status_code == 403:
             return _forbidden(request, user, exc.message)
-        return RedirectResponse("/my-requests", status_code=303)
+        # Surface 404/409 instead of a silent redirect.
+        try:
+            row = approval_svc.get_request(db, request_id)
+            ctx = _detail_context(db, row, user, error=exc.message)
+            ctx["user"] = user
+            ctx["can_review"] = False
+            ctx["can_cancel"] = False
+            ctx["list_href"] = (
+                "/approvals" if "/approvals" in request.url.path else "/my-requests"
+            )
+            return render(request, "approvals/detail.html", ctx, status_code=exc.status_code)
+        except ServiceError:
+            return render(request, "404.html", {"user": user}, status_code=404)
     if can_approve_voter_changes(user) and "/approvals" in request.url.path:
         return RedirectResponse("/approvals?status=cancelled", status_code=303)
     return RedirectResponse("/my-requests?cancelled=1", status_code=303)

@@ -22,7 +22,7 @@
 {% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
 <nav class="tabs" aria-label="Filter by status">
   {% for value, label in status_filters %}
-  <a href="{{ '/my-requests' if mine_only else '/approvals' }}{% if value %}?status={{ value }}{% endif %}"{% if status == value %} aria-current="page"{% endif %}>{{ label }}</a>
+  <a href="{{ list_base }}{% if value %}?status={{ value }}{% endif %}"{% if status == value %} aria-current="page"{% endif %}>{{ label }}</a>
   {% endfor %}
 </nav>
 {% if items %}
@@ -60,7 +60,17 @@
     </tbody>
   </table>
 </div>
-<p class="muted">{{ total }} request{% if total != 1 %}s{% endif %}.</p>
+<p class="muted">{{ total }} request{% if total != 1 %}s{% endif %}{% if total > page_size %}; page {{ page }}{% endif %}.</p>
+{% if has_prev or has_next %}
+<nav class="pager" aria-label="Pagination">
+  {% if has_prev %}
+  <a class="button ghost" href="{{ list_base }}?page={{ page - 1 }}{% if status %}&amp;status={{ status }}{% endif %}">Previous</a>
+  {% endif %}
+  {% if has_next %}
+  <a class="button ghost" href="{{ list_base }}?page={{ page + 1 }}{% if status %}&amp;status={{ status }}{% endif %}">Next</a>
+  {% endif %}
+</nav>
+{% endif %}
 {% else %}
 <p class="banner">No requests in this view.</p>
 {% endif %}

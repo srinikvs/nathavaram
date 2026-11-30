@@ -21,12 +21,15 @@ Conflict policy (also documented in docs/SYNC.md):
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger("nathavaram.sync")
 
 from app.constants import DATA_FIELDS, SYNC_BATCH_LIMIT
 from app.errors import ServiceError
@@ -146,6 +149,8 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
         )
     except ServiceError as exc:
         existing = db.get(Voter, key) if key else None
+        if exc.field == approval_svc.PENDING_EXISTS_FIELD and existing is not None:
+            return _pending_exists(existing, user, exc.message)
         if existing is not None:
             return _forbidden(existing, user, exc.message)
         return SyncResult(
@@ -153,11 +158,18 @@ def _apply_guarded(db: Session, change: SyncChange, device_id: str, user: User) 
             status="forbidden" if exc.status_code in {403, 409} else "validation_error",
             message=exc.message,
         )
-    except Exception:
+    except SQLAlchemyError as exc:
+        # Database faults are not validation errors; the client should retry.
+        logger.exception(
+            "Sync server_error device_id=%s voter_key=%s exc_type=%s",
+            device_id,
+            key or "?",
+            type(exc).__name__,
+        )
         return SyncResult(
             voter_id=key or normalize_voter_id(change.voter_id),
-            status="validation_error",
-            message="Change could not be applied",
+            status="server_error",
+            message="Temporary server error; retry this change",
         )
 
 
@@ -170,6 +182,17 @@ def _forbidden(existing: Voter, user: User, message: str) -> SyncResult:
     return SyncResult(
         voter_id=existing.voter_id,
         status="forbidden",
+        message=message,
+        server_revision=existing.revision,
+        server_record=_visible_record(existing, user),
+    )
+
+
+def _pending_exists(existing: Voter, user: User, message: str) -> SyncResult:
+    """Another pending request already exists; keep the client's local draft for later."""
+    return SyncResult(
+        voter_id=existing.voter_id,
+        status="pending_exists",
         message=message,
         server_revision=existing.revision,
         server_record=_visible_record(existing, user),
@@ -312,6 +335,8 @@ def _apply_delete(
         try:
             row = approval_svc.submit_delete(db, record_id, user, commit=False)
         except ServiceError as exc:
+            if exc.field == approval_svc.PENDING_EXISTS_FIELD:
+                return _pending_exists(existing, user, exc.message)
             return _forbidden(existing, user, exc.message)
         return _pending_approval(record_id, user, row.id, existing=existing)
     stamp = dump_dt(incoming)
@@ -381,6 +406,8 @@ def _merge_existing(
                 db, existing.voter_id, values, user, all_fields=False, commit=False
             )
         except ServiceError as exc:
+            if exc.field == approval_svc.PENDING_EXISTS_FIELD:
+                return _pending_exists(existing, user, exc.message)
             return _forbidden(existing, user, exc.message)
         return _pending_approval(existing.voter_id, user, row.id, existing=existing)
     _write_snapshot(existing, snapshot)

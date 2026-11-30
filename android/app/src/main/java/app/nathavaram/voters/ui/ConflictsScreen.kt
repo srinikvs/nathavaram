@@ -58,5 +58,8 @@ private fun headline(kind: String): String = when (kind) {
     ResultStatus.CONFLICT -> "Changed on the server — the server version was kept"
     ResultStatus.FORBIDDEN -> "Your role cannot change this — the server version was kept"
     ResultStatus.VALIDATION_ERROR -> "The server rejected this edit — fix it and save again"
+    ResultStatus.PENDING_EXISTS -> "A request is already pending — your draft was kept"
+    "rejected" -> "Rejected — edit and save to resubmit"
+    "cancelled" -> "Cancelled — edit and save to resubmit"
     else -> "Sync note"
 }

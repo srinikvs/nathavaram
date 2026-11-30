@@ -26,6 +26,12 @@ object ResultStatus {
      * and show Pending approval until the request is approved or rejected.
      */
     const val PENDING_APPROVAL = "pending_approval"
+
+    /** Another request is already pending for this voter; keep the local draft dirty. */
+    const val PENDING_EXISTS = "pending_exists"
+
+    /** Temporary server/DB fault; keep dirty and retry on the next sync. */
+    const val SERVER_ERROR = "server_error"
 }
 
 /** A voter as the server returns it (pull changes and `server_record`). `voter_id` is the key. */
@@ -108,6 +114,16 @@ data class PushResult(
 data class ChangeRequestDto(
     val id: Long,
     val status: String,
+    @SerialName("review_note") val reviewNote: String? = null,
+    @SerialName("voter_id") val voterId: String? = null,
+)
+
+@Serializable
+data class ChangeRequestPageDto(
+    val items: List<ChangeRequestDto> = emptyList(),
+    val total: Int = 0,
+    val page: Int = 1,
+    @SerialName("page_size") val pageSize: Int = 50,
 )
 
 @Serializable

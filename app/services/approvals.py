@@ -8,23 +8,23 @@ as a direct edit (Local default, mobile normalization, soft-delete semantics).
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.constants import DATA_FIELDS, LABEL_BY_FIELD, ROLE_USER
+from app.constants import DATA_FIELDS, LABEL_BY_FIELD
 from app.errors import ServiceError
 from app.models import User, Voter, VoterChangeRequest
-from app.permissions import can_edit_all_fields, can_review_deleted
+from app.permissions import can_approve_voter_changes, can_edit_all_fields, needs_voter_approval
 from app.schemas import VoterPatch, VoterWrite
 from app.services.issues import mask_issue_mobile
 from app.services.revision import allocate_revision
 from app.services.voters import (
     apply_write,
-    check_restorable,
     disallowed_changes,
     duplicate_voter_id_error,
     ensure_user_may_change,
@@ -32,13 +32,14 @@ from app.services.voters import (
     forbidden_fields_message,
     get_active,
     is_unrecoverable_soft_delete,
-    load_any,
     normalize_voter_id,
     soft_delete_voter,
     UNRECOVERABLE_VOTER_ID_MESSAGE,
     SOFT_DELETED_VOTER_ID_MESSAGE,
 )
 from app.validation import dump_dt, local_label
+
+logger = logging.getLogger("nathavaram.approvals")
 
 ACTION_UPDATE = "update"
 ACTION_CREATE = "create"
@@ -78,6 +79,9 @@ REVIEWER_REQUIRED = "Manager / Super Admin role required to review change reques
 # Client-facing outcome for submit responses (DB status stays `pending`).
 SUBMIT_STATUS = "pending_approval"
 SCRUBBED_MARKER = {"_scrubbed": True, "note": "voter hard-deleted"}
+SCRUBBED_MESSAGE = "This change request was scrubbed after the voter was permanently deleted"
+HARD_DELETE_CANCEL_NOTE = "Cancelled: voter permanently deleted"
+PENDING_EXISTS_FIELD = "pending_exists"
 
 
 def _now() -> str:
@@ -86,11 +90,16 @@ def _now() -> str:
 
 def needs_approval(user: User) -> bool:
     """Regular users queue changes; managers and admins (owner included) write voters directly."""
-    return getattr(user, "role", "") == ROLE_USER
+    return needs_voter_approval(user)
 
 
 def can_approve_changes(user: User) -> bool:
-    return can_review_deleted(user)
+    """Alias of permissions.can_approve_voter_changes (single source of truth)."""
+    return can_approve_voter_changes(user)
+
+
+def is_scrubbed_payload(payload: dict[str, Any]) -> bool:
+    return bool(payload.get("_scrubbed"))
 
 
 def snapshot_voter(voter: Voter) -> dict[str, Any]:
@@ -154,7 +163,7 @@ def normalize_review_note(reason: str) -> str:
 
 
 def scrub_change_requests_for_voters(db: Session, voter_ids: list[str]) -> int:
-    """Strip PII from payload/snapshot of every request for these voter_ids. Keeps audit rows."""
+    """Strip PII from payload/snapshot/review_note. Cancels any still-pending requests."""
     ids = [normalize_voter_id(v) for v in voter_ids if v]
     if not ids:
         return 0
@@ -162,10 +171,51 @@ def scrub_change_requests_for_voters(db: Session, voter_ids: list[str]) -> int:
         db.scalars(select(VoterChangeRequest).where(VoterChangeRequest.voter_id.in_(ids))).all()
     )
     scrubbed = _encode(SCRUBBED_MARKER)
+    now = _now()
     for row in rows:
         row.payload_json = scrubbed
         row.snapshot_json = scrubbed
+        if row.status == STATUS_PENDING:
+            row.status = STATUS_CANCELLED
+            row.reviewed_at = now
+            row.review_note = HARD_DELETE_CANCEL_NOTE
+        else:
+            row.review_note = None
     return len(rows)
+
+
+def scrub_expired_decided_requests(db: Session, retention_days: int) -> int:
+    """Scrub payload/snapshot PII on decided requests older than retention_days. Keeps audit metadata."""
+    if retention_days < 1:
+        return 0
+    cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(days=retention_days))
+    rows = list(
+        db.scalars(
+            select(VoterChangeRequest).where(
+                VoterChangeRequest.status.in_(
+                    (STATUS_APPROVED, STATUS_REJECTED, STATUS_CANCELLED)
+                ),
+                func.coalesce(VoterChangeRequest.reviewed_at, VoterChangeRequest.submitted_at)
+                < cutoff,
+            )
+        ).all()
+    )
+    scrubbed = _encode(SCRUBBED_MARKER)
+    count = 0
+    for row in rows:
+        try:
+            payload = _decode(row.payload_json)
+        except ServiceError:
+            payload = {}
+        if is_scrubbed_payload(payload):
+            continue
+        row.payload_json = scrubbed
+        row.snapshot_json = scrubbed
+        count += 1
+    if count:
+        db.commit()
+        logger.info("Scrubbed PII from %s decided change requests older than %s days", count, retention_days)
+    return count
 
 
 def changed_fields(voter: Voter, values: dict[str, Any]) -> dict[str, Any]:
@@ -193,7 +243,7 @@ def find_pending_for_voter(db: Session, voter_id: str | None) -> VoterChangeRequ
 
 def ensure_no_pending(db: Session, voter_id: str | None) -> None:
     if find_pending_for_voter(db, voter_id) is not None:
-        raise ServiceError(PENDING_EXISTS_MESSAGE, 409, "voter_id")
+        raise ServiceError(PENDING_EXISTS_MESSAGE, 409, PENDING_EXISTS_FIELD)
 
 
 def _add_request(
@@ -226,7 +276,9 @@ def _add_request(
     except IntegrityError as exc:
         if commit:
             db.rollback()
-        raise ServiceError(PENDING_EXISTS_MESSAGE, 409, "voter_id") from exc
+            raise ServiceError(PENDING_EXISTS_MESSAGE, 409, PENDING_EXISTS_FIELD) from exc
+        # Nested sync savepoint must roll back; re-raise so _apply_guarded handles it.
+        raise
     return row
 
 
@@ -367,6 +419,18 @@ def stale_conflicts(row: VoterChangeRequest, voter: Voter | None) -> list[dict[s
     snapshot = _decode(row.snapshot_json)
     conflicts: list[dict[str, Any]] = []
 
+    if is_scrubbed_payload(payload) or is_scrubbed_payload(snapshot):
+        conflicts.append(
+            {
+                "field": "voter_id",
+                "label": LABEL_BY_FIELD["voter_id"],
+                "snapshot": None,
+                "current": voter.voter_id if voter is not None else None,
+                "proposed": row.voter_id,
+            }
+        )
+        return conflicts
+
     if row.action == ACTION_CREATE:
         # Block when the id now exists as an active or soft-deleted row (would overwrite /
         # resurrect). A hard-deleted row may still be approved as a brand-new record.
@@ -390,6 +454,19 @@ def stale_conflicts(row: VoterChangeRequest, voter: Voter | None) -> list[dict[s
                 "snapshot": snapshot.get("voter_id"),
                 "current": None,
                 "proposed": payload.get("voter_id") or row.voter_id,
+            }
+        )
+        return conflicts
+
+    # Update/delete onto a soft- or hard-deleted voter is stale (do not fail later with 404).
+    if voter.deleted_at is not None and row.action in {ACTION_UPDATE, ACTION_DELETE}:
+        conflicts.append(
+            {
+                "field": "deleted_at",
+                "label": "Deleted",
+                "snapshot": snapshot.get("deleted_at"),
+                "current": voter.deleted_at,
+                "proposed": payload.get("deleted_at") if row.action == ACTION_UPDATE else "delete",
             }
         )
         return conflicts
@@ -483,12 +560,62 @@ def _username_map(db: Session, user_ids: set[str]) -> dict[str, str]:
     return {u.id: u.username for u in rows}
 
 
-def request_to_public(db: Session, row: VoterChangeRequest) -> dict[str, Any]:
-    names = _username_map(
-        db, {row.submitted_by, *( [row.reviewed_by] if row.reviewed_by else [] )}
+def _voter_is_deleted_for_viewer(db: Session, row: VoterChangeRequest) -> bool:
+    """True when the linked voter is soft- or hard-deleted.
+
+    A missing voter (typical for a pending create) is not treated as deleted —
+    the submitter still needs to see their proposed payload.
+    """
+    if not row.voter_id:
+        return False
+    voter = db.get(Voter, normalize_voter_id(row.voter_id))
+    if voter is None:
+        return False
+    return voter.deleted_at is not None
+
+
+def request_to_public(
+    db: Session,
+    row: VoterChangeRequest,
+    *,
+    viewer: User | None = None,
+    usernames: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    names = usernames or _username_map(
+        db, {row.submitted_by, *([row.reviewed_by] if row.reviewed_by else [])}
     )
-    payload = mask_change_values(_decode(row.payload_json))
-    snapshot = mask_change_values(_decode(row.snapshot_json))
+    raw_payload = _decode(row.payload_json)
+    raw_snapshot = _decode(row.snapshot_json)
+    # Non-managers must not see personal fields of a soft-/hard-deleted voter via their request.
+    # Scrubbed markers have no PII — keep them visible so audit clients can tell why data is gone.
+    # Pending creates keep their payload even when a hard-deleted tombstone still occupies the id.
+    redact = (
+        viewer is not None
+        and not can_approve_changes(viewer)
+        and row.action != ACTION_CREATE
+        and _voter_is_deleted_for_viewer(db, row)
+        and not is_scrubbed_payload(raw_payload)
+    )
+    if redact:
+        return {
+            "id": row.id,
+            "voter_id": row.voter_id,
+            "action": row.action,
+            "payload": {},
+            "snapshot": {},
+            "status": row.status,
+            "submitted_by": row.submitted_by,
+            "submitted_by_username": names.get(row.submitted_by, row.submitted_by),
+            "submitted_at": row.submitted_at,
+            "reviewed_by": row.reviewed_by,
+            "reviewed_by_username": names.get(row.reviewed_by) if row.reviewed_by else None,
+            "reviewed_at": row.reviewed_at,
+            "review_note": row.review_note,
+            "diffs": [],
+            "redacted": True,
+        }
+    payload = mask_change_values(raw_payload)
+    snapshot = mask_change_values(raw_snapshot)
     return {
         "id": row.id,
         "voter_id": row.voter_id,
@@ -506,18 +633,27 @@ def request_to_public(db: Session, row: VoterChangeRequest) -> dict[str, Any]:
         "diffs": [
             {
                 **d,
-                "old": mask_change_values({d["field"]: d["old"]}).get(d["field"])
-                if d["field"] == "mobile"
-                else d["old"],
-                "new": mask_change_values({d["field"]: d["new"]}).get(d["field"])
-                if d["field"] == "mobile"
-                else d["new"],
+                "old": mask_field_value(d["field"], d["old"]),
+                "new": mask_field_value(d["field"], d["new"]),
                 "old_display": display_value(d["field"], d["old"]),
                 "new_display": display_value(d["field"], d["new"]),
             }
             for d in field_diffs(row)
         ],
     }
+
+
+def requests_to_public(
+    db: Session, rows: list[VoterChangeRequest], *, viewer: User | None = None
+) -> list[dict[str, Any]]:
+    """Batch-convert rows with a single username lookup (avoids N+1)."""
+    user_ids: set[str] = set()
+    for row in rows:
+        user_ids.add(row.submitted_by)
+        if row.reviewed_by:
+            user_ids.add(row.reviewed_by)
+    names = _username_map(db, user_ids)
+    return [request_to_public(db, row, viewer=viewer, usernames=names) for row in rows]
 
 
 def list_requests(
@@ -653,6 +789,14 @@ def approve_request(db: Session, request_id: int, user: User, source_id: str) ->
     ).first()
     if row is None:
         raise ServiceError("Change request not found", 404)
+
+    try:
+        payload = _decode(row.payload_json)
+    except ServiceError:
+        payload = {}
+    # Scrubbed rows are cancelled on hard-delete; still answer 410 (not generic 409).
+    if is_scrubbed_payload(payload):
+        raise ServiceError(SCRUBBED_MESSAGE, 410, "scrubbed")
     if row.status != STATUS_PENDING:
         raise ServiceError(NOT_PENDING_MESSAGE, 409)
 

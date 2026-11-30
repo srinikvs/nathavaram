@@ -52,15 +52,49 @@ def create_app() -> FastAPI:
         db = database.SessionLocal()
         try:
             seed_admin(db, settings)
+            from app.services.approvals import scrub_expired_decided_requests
+
+            scrub_expired_decided_requests(db, settings.request_retention_days)
         finally:
             db.close()
         stop_event = asyncio.Event()
         scheduler_task = asyncio.create_task(scheduler_loop(app, stop_event))
+        retention_stop = asyncio.Event()
+
+        async def retention_loop():
+            """Periodic scrub of decided change-request PII (no voter field values in logs)."""
+            from app.services.approvals import scrub_expired_decided_requests
+
+            while not retention_stop.is_set():
+                try:
+                    await asyncio.wait_for(retention_stop.wait(), timeout=24 * 3600)
+                    break
+                except asyncio.TimeoutError:
+                    if database.SessionLocal is None:
+                        continue
+                    session = database.SessionLocal()
+                    try:
+                        scrub_expired_decided_requests(session, settings.request_retention_days)
+                    except Exception:
+                        logger.exception("Change-request retention scrub failed")
+                    finally:
+                        session.close()
+
+        retention_task = asyncio.create_task(retention_loop())
         app.state.campaign_scheduler_stop = stop_event
         app.state.campaign_scheduler_task = scheduler_task
         try:
             yield
         finally:
+            retention_stop.set()
+            try:
+                await asyncio.wait_for(retention_task, timeout=2)
+            except Exception:
+                retention_task.cancel()
+                try:
+                    await retention_task
+                except Exception:
+                    pass
             stop_event.set()
             try:
                 await asyncio.wait_for(scheduler_task, timeout=5)

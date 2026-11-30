@@ -34,7 +34,7 @@ A fresh install uses the built-in default `https://nathavaram.duckdns.org` (no t
 
 | Piece | File |
 | --- | --- |
-| Room tables (database version 5): `voters` (all SCHEMA columns plus local `dirty`, pending-approval fields, **`voter_id` is the primary key**), `sync_state` (pull cursor `server_revision`), `conflicts` (keyed on `voter_id`) | `store/Entities.kt`, `store/Daos.kt`, `store/Migrations.kt` |
+| Room tables (database version 6): `voters` (SCHEMA columns plus `dirty`, pending-approval fields + server snapshot JSON, **`voter_id` PK**), `sync_state`, `conflicts` | `store/Entities.kt`, `store/Daos.kt`, `store/Migrations.kt` |
 | Save: validates, uppercases VoterId, canonical Local/Non-Local and party, stamps `updated_at`, sets `dirty`, queues a sync. Adding a VoterId that is only a soft-deleted row revives that row | `store/VoterRepository.kt` |
 | Merge and conflict rules (pure) | `sync/SyncMerge.kt` |
 | Push then pull loop, per-item results | `sync/SyncEngine.kt` |
@@ -48,7 +48,9 @@ Sync behavior:
 - Every result is applied on its own, so one `conflict` never drops the rest of the batch.
 - `applied`: the row is replaced by `server_record` and the dirty flag is cleared. If the operator edited the row again while the push was in flight, the newer edit stays dirty.
 - `conflict` / `forbidden`: the server row replaces the local one and an entry appears under **Review** with the differing fields. (`voter_id_conflict` no longer exists: the same `voter_id` is the same record, so two devices that add it offline merge by last-write-wins.)
-- `pending_approval`: the local edit is kept (not overwritten by `server_record`), dirty is cleared, and `pending_change_request_id` / `pending_approval_status` are stored so search shows **Pending approval**. After Approve, pull applies the new revision; after Reject/Cancel, sync clears the markers and marks the row dirty again.
+- `pending_approval`: the local edit is kept, dirty is cleared, and pending request id/status plus a server snapshot are stored so search shows **Pending approval**. Reject/Cancel restores the server snapshot (no auto-resubmit) and shows the reason once under Review; a newer dirty draft is preserved.
+- `pending_exists`: another request is already pending; the local draft stays dirty for later resubmit.
+- `server_error`: temporary fault; the row stays dirty for retry.
 - `validation_error`: the row stays dirty, with the server message under **Review**. Saving the record again clears the note.
 - Pull runs until `has_more` is false. Tombstones are stored stripped (only the `voter_id` key is kept) and hidden from search; a newer record for the same `voter_id` revives it. A dirty local row newer than the pulled one is not overwritten; its revision moves up to the one just seen so its next push is not rejected as stale.
 - The cursor is stored only after a page is applied.

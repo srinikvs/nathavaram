@@ -95,6 +95,11 @@ class VoterRepository(
             deletedAt = null,
             sourceId = current?.sourceId,
             dirty = true,
+            // Keep an in-flight Pending Approval marker so a second offline edit is not lost
+            // when sync returns pending_exists for the one-pending-per-voter rule.
+            pendingChangeRequestId = locked?.pendingChangeRequestId,
+            pendingApprovalStatus = locked?.pendingApprovalStatus,
+            pendingServerJson = locked?.pendingServerJson,
         )
         dao.upsert(entity)
         onChanged()

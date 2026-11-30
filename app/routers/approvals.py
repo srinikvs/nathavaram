@@ -16,8 +16,10 @@ from app.services import approvals as approval_svc
 router = APIRouter(prefix="/api/change-requests", tags=["change-requests"])
 
 
-def _public(db: Session, row, *, message: str | None = None) -> ChangeRequestPublic:
-    data = approval_svc.request_to_public(db, row)
+def _public(
+    db: Session, row, user: User, *, message: str | None = None
+) -> ChangeRequestPublic:
+    data = approval_svc.request_to_public(db, row, viewer=user)
     if message:
         data["message"] = message
     return ChangeRequestPublic.model_validate(data)
@@ -40,8 +42,12 @@ def list_change_requests(
         )
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    items = [
+        ChangeRequestPublic.model_validate(item)
+        for item in approval_svc.requests_to_public(db, rows, viewer=user)
+    ]
     return ChangeRequestPage(
-        items=[_public(db, row) for row in rows],
+        items=items,
         total=total,
         page=page,
         page_size=page_size,
@@ -67,7 +73,7 @@ def get_change_request(
         approval_svc.ensure_can_view(row, user)
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-    return _public(db, row)
+    return _public(db, row, user)
 
 
 @router.post("/{request_id}/cancel", response_model=ChangeRequestPublic)
@@ -80,7 +86,7 @@ def cancel_change_request(
         row = approval_svc.cancel_request(db, request_id, user)
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-    return _public(db, row, message="Request cancelled")
+    return _public(db, row, user, message="Request cancelled")
 
 
 @router.post("/{request_id}/approve", response_model=ChangeRequestPublic)
@@ -105,7 +111,7 @@ def approve_change_request(
             )
             detail = approval_svc.conflict_payload(pending, voter)
         raise HTTPException(status_code=exc.status_code, detail=detail) from exc
-    return _public(db, row, message="Approved")
+    return _public(db, row, user, message="Approved")
 
 
 @router.post("/{request_id}/reject", response_model=ChangeRequestPublic)
@@ -119,4 +125,4 @@ def reject_change_request(
         row = approval_svc.reject_request(db, request_id, user, body.review_note)
     except ServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-    return _public(db, row, message="Rejected")
+    return _public(db, row, user, message="Rejected")

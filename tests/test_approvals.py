@@ -38,11 +38,8 @@ def test_user_patch_submits_pending_approval_and_does_not_change_voter(ctx):
     assert body["action"] == "update"
     assert body["message"] == "Submitted for approval"
     assert body["payload"]["party"] == "BJP"
-    mobile = body["snapshot"].get("mobile") or ""
-    assert mobile == "" or mobile.startswith("*") or set(mobile[:-4]) <= {"*"}
-    if mobile and len(mobile) >= 4:
-        assert not mobile.replace("*", "").isdigit() or len(mobile.replace("*", "")) <= 4
-        assert "*" in mobile
+    # Exact last-4 mask of the fixture mobile 9000000021.
+    assert body["snapshot"]["mobile"] == "******0021"
     after = ctx.client.get(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).json()
     assert after == before
 
@@ -178,10 +175,8 @@ def test_user_cannot_approve_or_see_others_requests(ctx):
     assert any(item["id"] == pending["id"] for item in mine.json()["items"])
     others_list = ctx.client.get("/api/change-requests", headers=other)
     assert others_list.status_code == 200
-    assert all(item["submitted_by"] != pending["submitted_by"] or item["id"] == pending["id"]
-               for item in others_list.json()["items"]) or others_list.json()["total"] == 0
-    # Other user must not see this request in their list (mine-only for users).
-    assert all(item["id"] != pending["id"] for item in others_list.json()["items"])
+    assert others_list.json()["total"] == 0
+    assert others_list.json()["items"] == []
 
 
 def test_user_create_and_delete_via_api_are_pending(ctx):
@@ -292,8 +287,8 @@ def test_web_user_submit_and_manager_approvals_pages(ctx):
     _web_login(ctx, MANAGER, MANAGER_PW)
     approvals = ctx.client.get("/approvals")
     assert approvals.status_code == 200
-    assert "Approve" in approvals.text or "Pending Approval" in approvals.text
-    assert "nav-count-badge" in approvals.text or "Pending Approval" in approvals.text
+    assert "Pending Approval" in approvals.text
+    assert f'href="/approvals/' in approvals.text or "#1" in approvals.text or "ZZZ" in approvals.text
     # Open first pending detail
     from app import database
     from app.models import VoterChangeRequest
@@ -433,12 +428,12 @@ def test_hard_delete_scrubs_change_request_pii(ctx):
         f"/api/voters/{voter['voter_id']}/hard-delete", headers=manager
     )
     assert hard.status_code == 200, hard.text
-    # Submitter can still see the audit row, but payload/snapshot are scrubbed.
+    # Submitter can still see the audit row; hard-delete scrubs PII and cancels pending.
     viewed = ctx.client.get(f"/api/change-requests/{request_id}", headers=user)
     assert viewed.status_code == 200, viewed.text
     body = viewed.json()
     assert body["id"] == request_id
-    assert body["status"] == "pending"
+    assert body["status"] == "cancelled"
     assert body["payload"].get("_scrubbed") is True or body["payload"].get("note") == "voter hard-deleted"
     assert "Scrubme" not in str(body["payload"]) and "Scrubme" not in str(body["snapshot"])
     assert "9000000066" not in str(body) and "9000000067" not in str(body)
@@ -589,3 +584,200 @@ def test_web_reject_enforces_reason_length(ctx):
     assert empty.status_code == 400, empty.text
     still = ctx.client.get(f"/api/change-requests/{rid}", headers=ctx.auth).json()
     assert still["status"] == "pending"
+
+
+def test_soft_deleted_voter_redacts_pii_for_submitter(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000070", first_name="HideMe", mobile="9000000070")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    assert ctx.client.delete(f"/api/voters/{voter['voter_id']}", headers=manager).status_code == 200
+    viewed = ctx.client.get(f"/api/change-requests/{pending['id']}", headers=user)
+    assert viewed.status_code == 200, viewed.text
+    body = viewed.json()
+    assert body["redacted"] is True
+    assert body["voter_id"] == "ZZZ1000070"
+    assert body["status"] == "pending"
+    assert body["payload"] == {}
+    assert body["snapshot"] == {}
+    assert body["diffs"] == []
+    assert "HideMe" not in viewed.text
+    assert "9000000070" not in viewed.text
+    _web_login(ctx, USER, USER_PW)
+    page = ctx.client.get(f"/my-requests/{pending['id']}")
+    assert page.status_code == 200
+    assert "deleted" in page.text.lower()
+    assert "HideMe" not in page.text
+
+
+def test_approve_scrubbed_request_returns_410(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000071")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    assert ctx.client.delete(f"/api/voters/{voter['voter_id']}", headers=manager).status_code == 200
+    hard = ctx.client.post(f"/api/voters/{voter['voter_id']}/hard-delete", headers=manager)
+    assert hard.status_code == 200, hard.text
+    blocked = ctx.client.post(
+        f"/api/change-requests/{pending['id']}/approve", headers=manager
+    )
+    assert blocked.status_code == 410, blocked.text
+    assert "scrubbed" in blocked.json()["detail"].lower()
+    # Pending was cancelled by scrub.
+    got = ctx.client.get(f"/api/change-requests/{pending['id']}", headers=manager).json()
+    assert got["status"] == "cancelled"
+    assert got["payload"].get("_scrubbed") is True
+
+
+def test_sync_pending_exists_keeps_batch_going(ctx):
+    from datetime import datetime, timedelta, timezone
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    voter = _admin_create(ctx, voter_id="ZZZ1000072", party="TDP")
+    first = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    )
+    assert first.status_code == 200
+    later = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+    body = {
+        "device_id": "lab-phone-pending-exists",
+        "changes": [
+            {
+                **{
+                    k: voter[k]
+                    for k in voter
+                    if k
+                    in {
+                        "booth",
+                        "booth_s_no",
+                        "ward",
+                        "ward_s_no",
+                        "voter_id",
+                        "first_name",
+                        "last_name",
+                        "relative_name",
+                        "house_no",
+                        "age",
+                        "street",
+                        "mobile",
+                        "caste",
+                        "village",
+                        "panchayath",
+                        "mandal",
+                        "current_city",
+                        "is_local",
+                        "party",
+                        "constituency",
+                    }
+                },
+                "party": "INC",
+                "updated_at": later,
+                "deleted": False,
+                "base_revision": voter["revision"],
+            }
+        ],
+    }
+    pushed = ctx.client.post("/api/sync/push", headers=user, json=body)
+    assert pushed.status_code == 200, pushed.text
+    assert pushed.json()["results"][0]["status"] == "pending_exists"
+
+
+def test_web_unknown_status_filter_is_400_not_500(ctx):
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    _web_login(ctx, MANAGER, MANAGER_PW)
+    bad = ctx.client.get("/approvals?status=bogus")
+    assert bad.status_code == 400
+    assert "Unknown status" in bad.text
+
+
+def test_web_approvals_pagination_links(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    # Create more than one page of pending requests (page_size=50).
+    for i in range(51):
+        vid = f"ZZZ1001{i:03d}"
+        _admin_create(ctx, voter_id=vid)
+        assert (
+            ctx.client.patch(
+                f"/api/voters/{vid}", headers=user, json={"party": "BJP"}
+            ).status_code
+            == 200
+        )
+    _web_login(ctx, MANAGER, MANAGER_PW)
+    page1 = ctx.client.get("/approvals?status=pending")
+    assert page1.status_code == 200
+    assert "Next" in page1.text
+    page2 = ctx.client.get("/approvals?status=pending&page=2")
+    assert page2.status_code == 200
+    assert "Previous" in page2.text
+
+
+def test_retention_scrubs_old_decided_payloads(ctx):
+    from datetime import datetime, timedelta, timezone
+
+    from app import database
+    from app.models import VoterChangeRequest
+    from app.services.approvals import scrub_expired_decided_requests
+    from app.validation import dump_dt
+
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000073", mobile="9000000073")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    assert (
+        ctx.client.post(
+            f"/api/change-requests/{pending['id']}/reject",
+            headers=manager,
+            json={"review_note": "No"},
+        ).status_code
+        == 200
+    )
+    db = database.SessionLocal()
+    try:
+        row = db.get(VoterChangeRequest, pending["id"])
+        old = dump_dt(datetime.now(timezone.utc) - timedelta(days=200))
+        row.reviewed_at = old
+        row.submitted_at = old
+        db.commit()
+        count = scrub_expired_decided_requests(db, retention_days=180)
+        assert count >= 1
+        db.refresh(row)
+        assert '"_scrubbed"' in row.payload_json
+        assert "9000000073" not in row.payload_json
+        assert "BJP" not in row.payload_json
+    finally:
+        db.close()
+
+
+def test_partial_unique_index_declared_on_model():
+    from app.models import VoterChangeRequest
+
+    names = {idx.name for idx in VoterChangeRequest.__table__.indexes}
+    assert "uq_voter_change_requests_pending_voter" in names
+
+
+def test_update_onto_soft_deleted_is_stale_409(ctx):
+    user = make_user(ctx, USER, USER_PW, role="user")
+    manager = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    voter = _admin_create(ctx, voter_id="ZZZ1000074")
+    pending = ctx.client.patch(
+        f"/api/voters/{voter['voter_id']}", headers=user, json={"party": "BJP"}
+    ).json()
+    assert ctx.client.delete(f"/api/voters/{voter['voter_id']}", headers=manager).status_code == 200
+    blocked = ctx.client.post(
+        f"/api/change-requests/{pending['id']}/approve", headers=manager
+    )
+    assert blocked.status_code == 409
+    assert "conflicts" in blocked.json()["detail"]
+    rejected = ctx.client.post(
+        f"/api/change-requests/{pending['id']}/reject",
+        headers=manager,
+        json={"review_note": "Voter was deleted"},
+    )
+    assert rejected.status_code == 200

@@ -144,10 +144,11 @@ class SyncMergeTest {
         assertFalse(stored.dirty)
         assertEquals(42L, stored.pendingChangeRequestId)
         assertEquals(ResultStatus.PENDING_APPROVAL, stored.pendingApprovalStatus)
+        assertNotNull(stored.pendingServerJson)
     }
 
     @Test
-    fun `pull keeps a pending-approval local edit while server revision is unchanged`() {
+    fun `pull keeps pending markers even when server revision advances`() {
         val local = Fixtures.entity(
             updatedAt = T3,
             revision = 2,
@@ -155,32 +156,54 @@ class SyncMergeTest {
             firstName = "LocalEdit",
             party = "BJP",
         ).copy(pendingChangeRequestId = 7L, pendingApprovalStatus = ResultStatus.PENDING_APPROVAL)
-        val pulled = Fixtures.dto(updatedAt = T2, revision = 2, firstName = "ServerOld", party = "TDP")
+        val pulled = Fixtures.dto(updatedAt = T2, revision = 9, firstName = "ServerOld", party = "TDP")
 
         val decision = SyncMerge.applyPulled(local, pulled)
 
         assertTrue(decision.keptLocal)
         assertEquals("LocalEdit", decision.entity.firstName)
         assertEquals(7L, decision.entity.pendingChangeRequestId)
+        assertEquals(9L, decision.entity.revision)
     }
 
     @Test
-    fun `pull after approve clears pending and takes the server row`() {
-        val local = Fixtures.entity(
-            updatedAt = T3,
-            revision = 2,
-            dirty = false,
-            firstName = "LocalEdit",
-            party = "BJP",
-        ).copy(pendingChangeRequestId = 7L, pendingApprovalStatus = ResultStatus.PENDING_APPROVAL)
-        val pulled = Fixtures.dto(updatedAt = T3, revision = 9, firstName = "LocalEdit", party = "BJP")
+    fun `pending_exists keeps the local draft dirty`() {
+        val pushed = Fixtures.entity(updatedAt = T3, revision = 2, dirty = true, firstName = "SecondEdit", party = "INC")
+        val decision = SyncMerge.applyPushResult(
+            pushed,
+            pushed,
+            result("pending_exists", record = Fixtures.dto(firstName = "Server", revision = 2), message = "pending"),
+            T3,
+        )
+        assertEquals(PushKind.PENDING_EXISTS, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("SecondEdit", decision.store.single().firstName)
+    }
 
-        val decision = SyncMerge.applyPulled(local, pulled)
+    @Test
+    fun `server_error keeps the row dirty for retry`() {
+        val pushed = Fixtures.entity(dirty = true, firstName = "KeepMe")
+        val decision = SyncMerge.applyPushResult(pushed, pushed, result("server_error", message = "db"), T3)
+        assertEquals(PushKind.SERVER_ERROR, decision.kind)
+        assertTrue(decision.store.single().dirty)
+        assertEquals("KeepMe", decision.store.single().firstName)
+        assertNull(decision.conflict)
+    }
 
-        assertFalse(decision.keptLocal)
-        assertEquals(9L, decision.entity.revision)
-        assertNull(decision.entity.pendingChangeRequestId)
-        assertNull(decision.entity.pendingApprovalStatus)
+    @Test
+    fun `after reject restores server snapshot and clears pending`() {
+        val server = Fixtures.dto(firstName = "ServerOld", party = "TDP", revision = 2)
+        val local = Fixtures.entity(firstName = "LocalEdit", party = "BJP", revision = 2, dirty = false)
+            .copy(
+                pendingChangeRequestId = 9L,
+                pendingApprovalStatus = ResultStatus.PENDING_APPROVAL,
+                pendingServerJson = SyncJson.json.encodeToString(VoterDto.serializer(), server),
+            )
+        val decision = SyncMerge.afterRequestDecided(local, "rejected", "Wrong party", T3)
+        assertFalse(decision.store.single().dirty)
+        assertEquals("ServerOld", decision.store.single().firstName)
+        assertNull(decision.store.single().pendingChangeRequestId)
+        assertEquals("Rejected: Wrong party", decision.conflict?.message)
     }
 
     // --- validation_error ---

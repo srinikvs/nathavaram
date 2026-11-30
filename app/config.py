@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +59,15 @@ class Settings(BaseSettings):
     campaign_max_recipients: int = 5000
     # Max campaign creates per user in a rolling hour.
     campaign_create_rate_limit: int = 10
+    # Scrub payload/snapshot PII on decided change requests older than this many days.
+    # Env: NATHAVARAM_REQUEST_RETENTION_DAYS (default 180). Audit metadata is kept.
+    request_retention_days: int = Field(
+        default=180,
+        validation_alias=AliasChoices(
+            "NATHAVARAM_REQUEST_RETENTION_DAYS",
+            "request_retention_days",
+        ),
+    )
 
 
 def normalize_database_url(url: str) -> str:
@@ -199,6 +208,8 @@ def _validate(settings: Settings) -> None:
         raise RuntimeError("CAMPAIGN_MAX_RECIPIENTS must be between 1 and 100000")
     if settings.campaign_create_rate_limit < 1 or settings.campaign_create_rate_limit > 1000:
         raise RuntimeError("CAMPAIGN_CREATE_RATE_LIMIT must be between 1 and 1000")
+    if settings.request_retention_days < 1 or settings.request_retention_days > 3650:
+        raise RuntimeError("NATHAVARAM_REQUEST_RETENTION_DAYS must be between 1 and 3650")
     sms_url = (settings.sms_api_url or "").strip()
     if sms_url and not sms_url.lower().startswith("https://"):
         raise RuntimeError("SMS_API_URL must use HTTPS when set")

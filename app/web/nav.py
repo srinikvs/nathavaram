@@ -43,7 +43,6 @@ NAV_SECTIONS: tuple[NavSection, ...] = (
         (
             NavItem("Voters List", "/voters"),
             NavItem("My requests", "/my-requests", USER),
-            NavItem("Approvals", "/approvals", MANAGER, badge_key="pending_approvals"),
             NavItem("Deleted voters", "/voters/deleted", MANAGER),
             _soon("Generate Slips", "/slips"),
             NavItem("Reports", "/reports"),
@@ -63,6 +62,8 @@ NAV_SECTIONS: tuple[NavSection, ...] = (
     NavSection(
         "Admin",
         (
+            # Approvals is Manager/Admin/owner (same as MANAGER audience), not admin-only.
+            NavItem("Approvals", "/approvals", MANAGER, badge_key="pending_approvals"),
             NavItem("Master Data", "/master-data", ADMIN),
             _soon("Survey Report", "/survey-report", ADMIN),
             NavItem("Import CSV / Excel", "/import", ADMIN),
