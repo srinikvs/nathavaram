@@ -56,10 +56,27 @@ IMPORT_UPLOAD_PATHS = frozenset(
 )
 
 
-def _uses_bearer(request: Request) -> bool:
+def _bearer_credentials(request: Request) -> str | None:
     header = request.headers.get("authorization", "")
     scheme, _, value = header.partition(" ")
-    return scheme.lower() == "bearer" and bool(value.strip())
+    if scheme.lower() == "bearer" and value.strip():
+        return value.strip()
+    return None
+
+
+def _valid_bearer_no_session(request: Request) -> bool:
+    """True when auth is a valid bearer token and no session cookie is present."""
+    settings = request.app.state.settings
+    if request.cookies.get(settings.cookie_name):
+        return False
+    token = _bearer_credentials(request)
+    if not token:
+        return False
+    try:
+        decode_access_token(token, settings)
+    except InvalidTokenError:
+        return False
+    return True
 
 
 def import_body_too_large(request: Request) -> bool:
@@ -84,18 +101,18 @@ def import_body_too_large(request: Request) -> bool:
 async def csrf_guard(request: Request) -> None:
     """Reject cookie-authenticated unsafe requests that lack the session's CSRF token.
 
-    Bearer-token requests are exempt: a browser never attaches that header on its own.
-    The token is read from the X-CSRF-Token header or the csrf_token form field.
+    Size checks on import upload paths run first. CSRF is skipped only when the request
+    authenticates with a **valid** bearer token and carries **no** session cookie (API
+    clients). A bearer header alongside a session cookie still requires CSRF.
 
-    For import upload paths, Content-Length is checked **before** multipart parsing so a
-    huge body cannot be buffered just to read the CSRF field.
+    The token is read from the X-CSRF-Token header or the csrf_token form field.
     """
     if request.method in SAFE_METHODS or request.url.path in CSRF_EXEMPT_PATHS:
         return
-    if _uses_bearer(request):
-        return
     if import_body_too_large(request):
         raise HTTPException(status_code=413, detail="Upload larger than 5 MB")
+    if _valid_bearer_no_session(request):
+        return
     settings = request.app.state.settings
     session_token = request.cookies.get(settings.cookie_name)
     if not session_token:

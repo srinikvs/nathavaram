@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import math
 from typing import Any
 
 from sqlalchemy import select, update
@@ -13,7 +13,7 @@ from app.constants import DATA_FIELDS
 from app.errors import ServiceError
 from app.models import User, Voter, VoterImportBatch, VoterImportRow
 from app.permissions import can_rollback_import, is_admin
-from app.services.revision import allocate_revision, allocate_revisions
+from app.services.revision import allocate_revision
 from app.services.voters import is_unrecoverable_soft_delete, normalize_voter_id, soft_delete_voter
 from app.services.voter_imports.constants import (
     APPLY_CLASSES,
@@ -42,8 +42,8 @@ from app.services.voter_imports.constants import (
 )
 from app.services.voter_imports.queries import ensure_can_review, get_batch
 from app.services.voter_imports.util import (
+    allocate_revisions_short,
     audit,
-    chunked,
     decode_json,
     encode,
     is_scrubbed_batch,
@@ -94,6 +94,22 @@ def set_row_decision(
     ensure_can_review(user, batch)
     if decision not in {ROW_APPROVED, ROW_REJECTED}:
         raise ServiceError("row_decision must be approved or rejected", 400, "row_decision")
+    row = db.get(VoterImportRow, row_id)
+    if row is None or row.batch_id != batch_id:
+        raise ServiceError("Import row not found", 404)
+    if decision == ROW_APPROVED:
+        if row.classification == CLASS_MISSING and not batch.mark_missing_inactive:
+            raise ServiceError(
+                "Cannot approve missing rows unless mark-missing-inactive is enabled on the batch",
+                400,
+                "row_decision",
+            )
+        if row.classification == CLASS_DELETED_EXISTING and not batch.restore_deleted:
+            raise ServiceError(
+                "Cannot approve deleted-existing rows unless restore-deleted is enabled on the batch",
+                400,
+                "row_decision",
+            )
     # Atomic: only update the row while its batch is still pending.
     result = db.execute(
         update(VoterImportRow)
@@ -160,18 +176,28 @@ def approve_batch(
                 "missing_confirm_count",
             )
         settings = load_settings()
-        # Cap = min(configured default, 10% of scope); scope under 10 uses the configured default.
-        configured = int(getattr(settings, "import_missing_inactive_cap", 500) or 500)
-        scope_size = batch.total_rows + batch.count_missing
-        percent_cap = max(1, scope_size // 10) if scope_size >= 10 else configured
-        cap = min(configured, percent_cap)
-        if batch.count_missing > cap and not is_admin(user):
-            raise ServiceError(
-                f"Marking {batch.count_missing} missing voters inactive exceeds the safety "
-                f"cap ({cap}); Super Admin only",
-                403,
-                "mark_missing_inactive",
-            )
+        # cap = min(configured, max(1, ceil(10% of scope))); configured 0 => Super Admin only.
+        configured = int(getattr(settings, "import_missing_inactive_cap", 500))
+        if configured < 0:
+            configured = 0
+        if configured == 0:
+            if not is_admin(user):
+                raise ServiceError(
+                    "Marking missing voters inactive is Super Admin only when the safety cap is 0",
+                    403,
+                    "mark_missing_inactive",
+                )
+        else:
+            scope_size = max(batch.total_rows + batch.count_missing, 1)
+            percent_cap = max(1, math.ceil(scope_size * 0.1))
+            cap = min(configured, percent_cap)
+            if batch.count_missing > cap and not is_admin(user):
+                raise ServiceError(
+                    f"Marking {batch.count_missing} missing voters inactive exceeds the safety "
+                    f"cap ({cap}); Super Admin only",
+                    403,
+                    "mark_missing_inactive",
+                )
 
     stamp = now()
     batch = transition_batch(
@@ -299,13 +325,23 @@ def _count_commit_revisions(rows: list[VoterImportRow], batch: VoterImportBatch)
     return n
 
 
-def apply_commit_rows(db: Session, batch: VoterImportBatch, *, actor: User) -> int:
+def apply_commit_rows(
+    db: Session,
+    batch: VoterImportBatch,
+    *,
+    actor: User,
+    revisions: list[int] | None = None,
+) -> int:
     rows = list(
         db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
     )
     voter_ids = [r.voter_id for r in rows if r.voter_id]
     by_id = load_voters_by_ids(db, voter_ids)
-    rev_pool = allocate_revisions(db, _count_commit_revisions(rows, batch))
+    # Revisions are reserved in a short separate transaction (see commit_batch / stage)
+    # so sync_state FOR UPDATE is not held across the whole apply loop.
+    rev_pool = revisions if revisions is not None else allocate_revisions_short(
+        db, _count_commit_revisions(rows, batch)
+    )
     rev_iter = iter(rev_pool)
     conflicts = 0
 
@@ -463,6 +499,13 @@ def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
     ensure_can_review(user, batch)
     if is_scrubbed_batch(db, batch):
         raise ServiceError(SCRUBBED_COMMIT_MESSAGE, 409, "scrubbed")
+    rows = list(
+        db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
+    )
+    needed = _count_commit_revisions(rows, batch)
+    # Short txn: bump sync_state and release the lock before the apply loop.
+    rev_pool = allocate_revisions_short(db, needed)
+    batch = get_batch(db, batch_id)
     stamp = now()
     batch = transition_batch(
         db,
@@ -476,7 +519,7 @@ def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
         conflict_message=NOT_APPROVED,
     )
     try:
-        apply_commit_rows(db, batch, actor=user)
+        apply_commit_rows(db, batch, actor=user, revisions=rev_pool)
         db.commit()
     except Exception:
         db.rollback()

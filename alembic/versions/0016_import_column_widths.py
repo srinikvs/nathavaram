@@ -22,6 +22,13 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _max_len(conn, table: str, column: str) -> int:
+    value = conn.execute(
+        sa.text(f"SELECT MAX(LENGTH({column})) FROM {table}")
+    ).scalar()
+    return int(value or 0)
+
+
 def upgrade() -> None:
     with op.batch_alter_table("voter_import_batches") as batch:
         batch.alter_column(
@@ -47,6 +54,19 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    conn = op.get_bind()
+    checks = (
+        ("voter_change_requests", "voter_id", 32),
+        ("voter_import_rows", "voter_id", 32),
+        ("voter_import_batches", "status", 16),
+    )
+    for table, column, width in checks:
+        longest = _max_len(conn, table, column)
+        if longest > width:
+            raise RuntimeError(
+                f"Cannot downgrade 0016: {table}.{column} has value(s) of length "
+                f"{longest}, which exceeds String({width}). Never truncating."
+            )
     with op.batch_alter_table("voter_change_requests") as batch:
         batch.alter_column(
             "voter_id",

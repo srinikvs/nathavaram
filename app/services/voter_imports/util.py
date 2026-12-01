@@ -7,13 +7,12 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.constants import DATA_FIELDS
 from app.errors import ServiceError
-from app.models import User, Voter, VoterImportBatch, VoterImportRow
-from app.services.retention import SCRUBBED_MARKER
+from app.models import User, Voter, VoterImportBatch
 from app.services.voter_imports.constants import IN_CHUNK
 from app.validation import dump_dt
 
@@ -73,20 +72,24 @@ def load_voters_by_ids(db: Session, voter_ids: list[str]) -> dict[str, Voter]:
 
 
 def is_scrubbed_batch(db: Session, batch: VoterImportBatch) -> bool:
-    """True when any staging row in the batch carries the retention scrub marker."""
-    marker = json.dumps(SCRUBBED_MARKER, ensure_ascii=False, sort_keys=True)
-    # Exact marker match (encode uses sort_keys=True) — covers payload/before/diff.
-    return bool(
-        db.scalar(
-            select(
-                exists().where(
-                    VoterImportRow.batch_id == batch.id,
-                    or_(
-                        VoterImportRow.payload_json == marker,
-                        VoterImportRow.before_json == marker,
-                        VoterImportRow.diff_json == marker,
-                    ),
-                )
-            )
-        )
-    )
+    """True only for batch-level retention scrub (not per-row hard-delete scrubbing)."""
+    if getattr(batch, "retention_scrubbed", False):
+        return True
+    # Re-read in case the ORM instance is stale.
+    fresh = db.get(VoterImportBatch, batch.id)
+    return bool(fresh is not None and fresh.retention_scrubbed)
+
+
+def allocate_revisions_short(db: Session, count: int) -> list[int]:
+    """Reserve ``count`` revisions and commit immediately so the sync_state lock is released.
+
+    Callers then apply rows in a fresh transaction with CAS. Burning unused revisions on
+    a later failure is acceptable; holding FOR UPDATE across a large apply loop is not.
+    """
+    from app.services.revision import allocate_revisions
+
+    if count <= 0:
+        return []
+    revs = allocate_revisions(db, count)
+    db.commit()
+    return revs

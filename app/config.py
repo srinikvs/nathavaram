@@ -80,10 +80,16 @@ class Settings(BaseSettings):
         default=True,
         validation_alias="NATHAVARAM_IMPORT_APPROVAL_PARTIAL",
     )
-    # Max missing voters a non-admin may mark inactive (also capped at 10% of scope).
+    # Max missing voters a non-admin may mark inactive (also capped at ceil(10% of scope)).
+    # 0 = Super Admin only.
     import_missing_inactive_cap: int = Field(
         default=500,
         validation_alias="NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP",
+    )
+    # Auto-expire pending/approved import batches older than this many days (scrub PII).
+    import_pending_max_days: int = Field(
+        default=30,
+        validation_alias="NATHAVARAM_IMPORT_PENDING_MAX_DAYS",
     )
 
 

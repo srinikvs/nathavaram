@@ -12,6 +12,7 @@ STATUS_REJECTED = "rejected"
 STATUS_COMMITTED = "committed"
 STATUS_ROLLED_BACK = "rolled_back"
 STATUS_PARTIALLY_ROLLED_BACK = "partially_rolled_back"
+STATUS_EXPIRED = "expired"
 
 CLASS_NEW = "new"
 CLASS_MATCHED_CHANGED = "matched_changed"
@@ -27,6 +28,15 @@ ROW_CONFLICT = "conflict"
 ROW_SKIPPED = "skipped"
 
 SCOPE_FIELDS = ("village", "booth", "ward", "panchayath", "mandal", "constituency")
+# Per-field max lengths aligned with voters.* column widths.
+SCOPE_FIELD_MAX_LEN = {
+    "village": 128,
+    "booth": 64,
+    "ward": 64,
+    "panchayath": 128,
+    "mandal": 128,
+    "constituency": 128,
+}
 APPLY_CLASSES = frozenset({CLASS_NEW, CLASS_MATCHED_CHANGED, CLASS_DELETED_EXISTING})
 REVIEW_NOTE_MAX = 2000
 SELF_APPROVE_MESSAGE = "You cannot approve or commit your own import batch"
@@ -48,6 +58,8 @@ ALL_BATCH_STATUSES = (
     STATUS_COMMITTED,
     STATUS_ROLLED_BACK,
     STATUS_PARTIALLY_ROLLED_BACK,
+    STATUS_EXPIRED,
 )
 BATCH_STATUS_MAX_LEN = 32
 IMPORT_VOTER_ID_MAX_LEN = 64
+VOTER_DELETED_REASON = "voter_deleted"

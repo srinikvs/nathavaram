@@ -73,11 +73,22 @@ def test_search_by_post_with_cookie_needs_the_token(ctx):
 
 
 def test_bearer_requests_do_not_need_the_token(ctx):
-    # The jar still holds a session cookie here, as a browser would.
-    _cookie_login(ctx)
-    with_cookie_present = ctx.client.post("/api/voters", headers=ctx.auth, json=voter_payload())
-    assert with_cookie_present.status_code == 201, with_cookie_present.text
+    # Bearer + session cookie still requires CSRF (browser form with a forged Bearer header).
+    csrf = _cookie_login(ctx)
+    ctx.client.keep_session_with_bearer = True
+    try:
+        with_cookie_no_csrf = ctx.client.post("/api/voters", headers=ctx.auth, json=voter_payload())
+        assert with_cookie_no_csrf.status_code == 403
+        with_cookie_and_csrf = ctx.client.post(
+            "/api/voters",
+            headers={**ctx.auth, "X-CSRF-Token": csrf},
+            json=voter_payload(voter_id="ZZZ1000003", mobile="9000000023"),
+        )
+        assert with_cookie_and_csrf.status_code == 201, with_cookie_and_csrf.text
+    finally:
+        ctx.client.keep_session_with_bearer = False
 
+    # Valid bearer with no session cookie is CSRF-exempt (API clients).
     ctx.client.cookies.clear()
     bearer_only = ctx.client.post(
         "/api/voters", headers=ctx.auth, json=voter_payload(voter_id="ZZZ1000002", mobile="9000000022")
@@ -87,6 +98,21 @@ def test_bearer_requests_do_not_need_the_token(ctx):
         "/api/sync/push", headers=ctx.auth, json={"device_id": "lab-phone-1", "changes": []}
     )
     assert synced.status_code == 200
+
+
+def test_invalid_bearer_with_session_still_needs_csrf(ctx):
+    _cookie_login(ctx)
+    ctx.client.keep_session_with_bearer = True
+    try:
+        bad = ctx.client.post(
+            "/api/voters",
+            headers={"Authorization": "Bearer not-a-real-token"},
+            json=voter_payload(voter_id="ZZZ1000004"),
+        )
+        assert bad.status_code == 403
+        assert "CSRF" in bad.json()["detail"]
+    finally:
+        ctx.client.keep_session_with_bearer = False
 
 
 def test_token_is_bound_to_the_session(ctx):

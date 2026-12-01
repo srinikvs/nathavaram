@@ -36,9 +36,9 @@ RETENTION_SCRUB_BATCH = 200
 REVIEW_CODE_HARD_DELETE_CANCEL = "hard_delete_cancel"
 
 # Terminal / decided only — never scrub pending or approved-but-uncommitted batches
-# (commit would otherwise apply blank scrubbed payloads).
+# (those are expired separately, then scrubbed with the batch flag).
 IMPORT_DECIDED_STATUSES = frozenset(
-    {"rejected", "committed", "rolled_back", "partially_rolled_back"}
+    {"rejected", "committed", "rolled_back", "partially_rolled_back", "expired"}
 )
 
 
@@ -128,11 +128,14 @@ def scrub_change_requests_for_voters(
 def scrub_import_rows_for_voters(
     db: Session, voter_ids: list[str], *, hash_salt: str | None = None
 ) -> int:
-    """Strip PII from staged import row JSON for hard-deleted voters.
+    """Strip PII from staged import rows for hard-deleted voters and exclude them.
 
-    Same marker as change-request scrubbing. Pending batches keep audit metadata;
-    voter_id may be hashed when ``hash_salt`` is set.
+    Only those voters' rows are scrubbed and marked ``row_decision=skipped`` with
+    reason ``voter_deleted``. The rest of each batch stays committable; the batch is
+    **not** marked ``retention_scrubbed`` (that flag is batch-level retention only).
     """
+    from app.services.voter_imports.constants import ROW_SKIPPED, VOTER_DELETED_REASON
+
     ids = [normalize_voter_id(v) for v in voter_ids if v]
     if not ids:
         return 0
@@ -148,7 +151,8 @@ def scrub_import_rows_for_voters(
             row.payload_json = scrubbed
             row.before_json = scrubbed
             row.diff_json = scrubbed
-            row.invalid_reason = None
+            row.row_decision = ROW_SKIPPED
+            row.invalid_reason = VOTER_DELETED_REASON
             if hash_salt and row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX):
                 row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
             count += 1
@@ -272,6 +276,12 @@ def scrub_expired_decided_requests(
     count += scrub_expired_import_batches(
         db, retention_days, should_stop=should_stop, hash_salt=hash_salt
     )
+    from app.config import load_settings
+
+    pending_days = int(getattr(load_settings(), "import_pending_max_days", 30) or 30)
+    count += expire_stale_import_batches(
+        db, pending_days, should_stop=should_stop, hash_salt=hash_salt
+    )
     return count
 
 
@@ -356,6 +366,7 @@ def scrub_expired_import_batches(
                 batch_scrubbed += 1
             if touched:
                 batch.review_note = None
+                batch.retention_scrubbed = True
         if batch_scrubbed:
             db.commit()
             count += batch_scrubbed
@@ -366,5 +377,95 @@ def scrub_expired_import_batches(
             "Scrubbed PII from %s import staging rows older than %s days",
             count,
             retention_days,
+        )
+    return count
+
+
+def expire_stale_import_batches(
+    db: Session,
+    pending_max_days: int,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+    hash_salt: str | None = None,
+) -> int:
+    """Expire pending/approved batches older than pending_max_days and scrub their PII."""
+    if pending_max_days < 1:
+        return 0
+    if hash_salt is None:
+        from app.config import load_settings
+
+        settings = load_settings()
+        hash_salt = retention_hmac_key(
+            secret_key=settings.secret_key,
+            retention_hash_key=getattr(settings, "retention_hash_key", None),
+        )
+    cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(days=pending_max_days))
+    scrubbed = _encode(SCRUBBED_MARKER)
+    count = 0
+    after_id = 0
+    audit = logging.getLogger("nathavaram.audit")
+    while True:
+        if should_stop is not None and should_stop():
+            break
+        batches = list(
+            db.scalars(
+                select(VoterImportBatch)
+                .where(
+                    VoterImportBatch.id > after_id,
+                    VoterImportBatch.status.in_(("pending", "approved")),
+                    VoterImportBatch.submitted_at < cutoff,
+                )
+                .order_by(VoterImportBatch.id.asc())
+                .limit(RETENTION_SCRUB_BATCH)
+            ).all()
+        )
+        if not batches:
+            break
+        for batch in batches:
+            after_id = batch.id
+            prior = batch.status
+            batch.status = "expired"
+            batch.retention_scrubbed = True
+            batch.reviewed_at = batch.reviewed_at or _now()
+            batch.reviewed_by = batch.reviewed_by or SYSTEM_REVIEWER_ID
+            note = (batch.review_note or "").strip()
+            expire_note = f"Expired after {pending_max_days} days without commit"
+            batch.review_note = f"{note}\n{expire_note}".strip() if note else expire_note
+            rows = list(
+                db.scalars(
+                    select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+                ).all()
+            )
+            candidate_ids = [
+                normalize_voter_id(row.voter_id)
+                for row in rows
+                if row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
+            ]
+            deleted_ids = _deleted_voter_ids(db, candidate_ids)
+            for row in rows:
+                row.payload_json = scrubbed
+                row.before_json = scrubbed
+                row.diff_json = scrubbed
+                if (
+                    row.voter_id
+                    and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
+                    and normalize_voter_id(row.voter_id) in deleted_ids
+                ):
+                    row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+                count += 1
+            audit.info(
+                "import_audit action=expire actor_id=%s batch_id=%s prior_status=%s",
+                SYSTEM_REVIEWER_ID,
+                batch.id,
+                prior,
+            )
+        db.commit()
+        if len(batches) < RETENTION_SCRUB_BATCH:
+            break
+    if count:
+        logger.info(
+            "Expired and scrubbed %s import staging rows older than %s days",
+            count,
+            pending_max_days,
         )
     return count

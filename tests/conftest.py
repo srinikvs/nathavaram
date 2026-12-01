@@ -7,6 +7,49 @@ from types import SimpleNamespace
 import pytest
 
 
+def _bearer_skips_session_cookie(client):
+    """When Authorization: Bearer is set, do not send the session cookie.
+
+    Matches the CSRF contract: bearer API clients are exempt only without a session
+    cookie. TestClient otherwise keeps both from /api/auth/login, which is not how
+    browsers or API clients behave in production.
+
+    Set ``client.keep_session_with_bearer = True`` to opt out (CSRF dual-auth tests).
+    """
+    import httpx
+
+    original = client.request
+    client.keep_session_with_bearer = False
+
+    def request(method, url, **kwargs):
+        keep_both = bool(getattr(client, "keep_session_with_bearer", False))
+        headers = kwargs.get("headers") or {}
+        auth = ""
+        for key, value in headers.items():
+            if str(key).lower() == "authorization":
+                auth = str(value)
+                break
+        saved_jar = None
+        path = str(url)
+        if (
+            auth.lower().startswith("bearer ")
+            and not keep_both
+            and (path.startswith("/api/") or path.startswith("http") and "/api/" in path)
+        ):
+            # API bearer calls must not also send the session cookie (CSRF contract).
+            # Web routes ignore Authorization (cookie-only) — keep the jar for those.
+            saved_jar = client.cookies
+            client.cookies = httpx.Cookies()
+        try:
+            return original(method, url, **kwargs)
+        finally:
+            if saved_jar is not None:
+                client.cookies = saved_jar
+
+    client.request = request  # type: ignore[method-assign]
+    return client
+
+
 @pytest.fixture
 def ctx(tmp_path, monkeypatch):
     db_path = tmp_path / "app.db"
@@ -33,6 +76,7 @@ def ctx(tmp_path, monkeypatch):
         )
         assert login.status_code == 200, login.text
         token = login.json()["access_token"]
+        _bearer_skips_session_cookie(client)
         yield SimpleNamespace(
             client=client,
             auth={"Authorization": f"Bearer {token}"},

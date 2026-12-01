@@ -21,6 +21,7 @@ from app.services.voter_imports.constants import (
     CLASS_MATCHED_UNCHANGED,
     CLASS_MISSING,
     CLASS_NEW,
+    SCOPE_FIELD_MAX_LEN,
     SCOPE_FIELDS,
     STATUS_APPROVED,
     STATUS_COMMITTED,
@@ -472,8 +473,16 @@ def stage_import(
             if field not in SCOPE_FIELDS:
                 raise ServiceError(f"Unknown scope field: {field}", 400, "scope")
             text = str(value or "").strip()
-            if text:
-                cleaned_explicit[field] = text
+            if not text:
+                continue
+            max_len = SCOPE_FIELD_MAX_LEN.get(field, 128)
+            if len(text) > max_len:
+                raise ServiceError(
+                    f"scope_{field} exceeds {max_len} characters",
+                    400,
+                    f"scope_{field}",
+                )
+            cleaned_explicit[field] = text
 
     batch = VoterImportBatch(
         import_type=import_type,
@@ -551,11 +560,23 @@ def stage_import(
     db.flush()
 
     if auto_commit:
-        from app.services.voter_imports.commit import _auto_approve_rows, apply_commit_rows
+        from app.services.voter_imports.commit import (
+            _auto_approve_rows,
+            _count_commit_revisions,
+            apply_commit_rows,
+        )
+        from app.services.voter_imports.util import allocate_revisions_short
 
         _auto_approve_rows(db, batch)
         db.flush()
-        apply_commit_rows(db, batch, actor=user)
+        # Reserve revisions in a short txn so sync_state is not locked across apply.
+        rows_for_rev = list(
+            db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
+        )
+        rev_pool = allocate_revisions_short(db, _count_commit_revisions(rows_for_rev, batch))
+        # allocate_revisions_short commits; re-attach batch for the apply transaction.
+        db.refresh(batch)
+        apply_commit_rows(db, batch, actor=user, revisions=rev_pool)
         batch.status = STATUS_COMMITTED
         batch.committed_at = now()
         batch.committed_by = user.id

@@ -38,7 +38,7 @@ def _forbidden(request: Request, user):
     return render(request, "403.html", {"user": user}, status_code=403)
 
 
-def _flash_redirect(url: str, message: str) -> RedirectResponse:
+def _flash_redirect(url: str, message: str, *, cookie_secure: bool = False) -> RedirectResponse:
     response = RedirectResponse(url, status_code=303)
     response.set_cookie(
         FLASH_COOKIE,
@@ -46,6 +46,7 @@ def _flash_redirect(url: str, message: str) -> RedirectResponse:
         max_age=120,
         httponly=True,
         samesite="lax",
+        secure=cookie_secure,
         path="/",
     )
     return response
@@ -66,10 +67,19 @@ def _clear_flash(response) -> None:
     response.delete_cookie(FLASH_COOKIE, path="/")
 
 
-def _error_redirect(batch_id: int, message: str, status: int = 400) -> RedirectResponse:
+def _error_redirect(
+    request: Request,
+    batch_id: int,
+    message: str,
+    status: int = 400,
+) -> RedirectResponse:
     # status kept for callers; flash carries the message (no ?error=).
     _ = status
-    return _flash_redirect(f"/imports/{batch_id}", message)
+    return _flash_redirect(
+        f"/imports/{batch_id}",
+        message,
+        cookie_secure=bool(request.app.state.settings.cookie_secure),
+    )
 
 
 def _usernames(db: Session, batches) -> dict[str, str]:
@@ -328,7 +338,7 @@ async def import_approve(
             missing_confirm_count=missing_count,
         )
     except ServiceError as exc:
-        return _error_redirect(batch_id, exc.message, exc.status_code)
+        return _error_redirect(request, batch_id, exc.message, exc.status_code)
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -341,7 +351,7 @@ async def import_reject(
     try:
         import_svc.reject_batch(db, batch_id, user, review_note=note)
     except ServiceError as exc:
-        return _error_redirect(batch_id, exc.message, exc.status_code)
+        return _error_redirect(request, batch_id, exc.message, exc.status_code)
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -352,7 +362,7 @@ async def import_commit(
     try:
         import_svc.commit_batch(db, batch_id, user)
     except ServiceError as exc:
-        return _error_redirect(batch_id, exc.message, exc.status_code)
+        return _error_redirect(request, batch_id, exc.message, exc.status_code)
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -365,7 +375,7 @@ async def import_rollback(
     try:
         import_svc.rollback_batch(db, batch_id, user, review_note=note)
     except ServiceError as exc:
-        return _error_redirect(batch_id, exc.message, exc.status_code)
+        return _error_redirect(request, batch_id, exc.message, exc.status_code)
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -382,7 +392,7 @@ async def import_row_decision(
     try:
         import_svc.set_row_decision(db, batch_id, row_id, user, decision)
     except ServiceError as exc:
-        return _error_redirect(batch_id, exc.message, exc.status_code)
+        return _error_redirect(request, batch_id, exc.message, exc.status_code)
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 

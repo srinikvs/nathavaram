@@ -389,7 +389,8 @@ class VoterChangeRequest(Base):
 
 _IMPORT_TYPE_SQL = "'full', 'partial'"
 _IMPORT_STATUS_SQL = (
-    "'pending', 'approved', 'rejected', 'committed', 'rolled_back', 'partially_rolled_back'"
+    "'pending', 'approved', 'rejected', 'committed', 'rolled_back', "
+    "'partially_rolled_back', 'expired'"
 )
 _IMPORT_CLASS_SQL = (
     "'new', 'matched_changed', 'matched_unchanged', 'duplicate', 'invalid', "
@@ -452,6 +453,10 @@ class VoterImportBatch(Base):
     count_deleted_existing: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     rollback_skipped_json: Mapped[str | None] = mapped_column(Text)
     source_id: Mapped[str | None] = mapped_column(String(64))
+    # True only after a batch-level retention scrub (not per-row hard-delete scrubbing).
+    retention_scrubbed: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=false()
+    )
 
 
 class VoterImportRow(Base):
