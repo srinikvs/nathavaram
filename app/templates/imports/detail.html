@@ -23,6 +23,9 @@
       <tr><th>Missing from import</th><td>{{ summary.count_missing }}</td></tr>
       <tr><th>Duplicates</th><td>{{ summary.count_duplicate }}</td></tr>
       <tr><th>Invalid</th><td>{{ summary.count_invalid }}</td></tr>
+      {% if summary.count_deleted_existing %}
+      <tr><th>Soft-deleted (restore opt-in)</th><td>{{ summary.count_deleted_existing }}</td></tr>
+      {% endif %}
       <tr><th>Conflicts at commit</th><td>{{ summary.count_conflict }}</td></tr>
       <tr><th>Submitted by</th><td>{{ usernames.get(batch.submitted_by, batch.submitted_by) }} · {{ batch.submitted_at }}</td></tr>
       {% if batch.reviewed_by %}
@@ -48,6 +51,19 @@
   </table>
 </section>
 
+{% if scrubbed %}
+<p class="banner bad" role="alert">This batch was scrubbed by retention and cannot be rolled back.</p>
+{% endif %}
+{% if rollback_skipped %}
+<section class="report-block">
+  <h2>Rollback skipped rows</h2>
+  <ul>
+    {% for item in rollback_skipped %}
+    <li translate="no">{{ item.voter_id }} — {{ item.reason }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
 {% if can_review and batch.status == 'pending' %}
 <section class="stack">
   <h2>Review</h2>
@@ -55,8 +71,13 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label for="approve_note">Note (optional)</label>
     <textarea id="approve_note" name="review_note" rows="2" maxlength="2000"></textarea>
+    {% if batch.count_deleted_existing %}
+    <label><input type="checkbox" name="restore_deleted"> Restore soft-deleted voters matched in this file</label>
+    {% endif %}
     {% if batch.count_missing and batch.scope_confirmed %}
     <label><input type="checkbox" name="mark_missing_inactive"> On commit, mark missing-from-file voters inactive (soft-delete). Never hard-delete.</label>
+    <label for="missing_confirm_count">Type the missing count ({{ batch.count_missing }}) to confirm</label>
+    <input id="missing_confirm_count" name="missing_confirm_count" type="number" min="0" step="1">
     {% elif batch.count_missing %}
     <p class="lede">Missing rows are listed for review only. Confirm an explicit scope at upload before marking them inactive.</p>
     {% endif %}
@@ -82,10 +103,10 @@
 </section>
 {% endif %}
 
-{% if can_rollback and batch.status == 'committed' %}
+{% if can_rollback and batch.status == 'committed' and not scrubbed %}
 <section class="stack">
   <h2>Rollback</h2>
-  <p class="lede">Super Admin only. Restores stored before-values and soft-deletes rows created by this import.</p>
+  <p class="lede">Super Admin only. Restores stored before-values and soft-deletes rows created by this import. Rows edited after commit are skipped and the batch becomes partially rolled back.</p>
   <form method="post" action="/imports/{{ batch.id }}/rollback" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label for="rollback_note">Note (optional)</label>
@@ -93,6 +114,8 @@
     <button type="submit" class="danger">Roll back</button>
   </form>
 </section>
+{% elif batch.status == 'partially_rolled_back' %}
+<p class="lede">This import was partially rolled back; skipped rows are listed above.</p>
 {% endif %}
 
 <section class="report-block">

@@ -16,6 +16,10 @@ def ctx(tmp_path, monkeypatch):
     monkeypatch.setenv("ADMIN_PASSWORD", "admin-pass-123")
     monkeypatch.setenv("BCRYPT_ROUNDS", "4")
     monkeypatch.setenv("APP_ENV", "test")
+    # Existing import/export tests expect voters to land immediately. Approval-required
+    # behaviour is covered explicitly in test_voter_imports (settings override / env on).
+    monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_FULL", "false")
+    monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_PARTIAL", "false")
     from fastapi.testclient import TestClient
 
     from app.main import create_app

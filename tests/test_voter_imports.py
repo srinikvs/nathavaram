@@ -20,6 +20,14 @@ from tests.conftest import csrf_from_page, make_user, voter_payload
 USER, USER_PW = "imp.user", "imp-user-pass-123"
 MANAGER, MANAGER_PW = "imp.manager", "imp-mgr-pass-123"
 
+# conftest turns approval off so legacy/API import tests keep writing voters.
+# These tests need the approval-required path.
+APPROVAL_ON = __import__("types").SimpleNamespace(
+    import_approval_full=True,
+    import_approval_partial=True,
+    import_missing_inactive_cap=500,
+)
+
 
 def _csv(rows: list[dict]) -> bytes:
     buf = io.StringIO()
@@ -112,6 +120,7 @@ def test_full_classifies_new_changed_unchanged_duplicate_invalid_missing(ctx):
             source_id="test",
             explicit_scope=_scope(village="ScopeVillage", booth="1", ward="1", constituency="Const"),
             scope_confirmed=True,
+            settings=APPROVAL_ON,
         )
         assert batch.status == "pending"
         assert batch.count_new == 1
@@ -173,6 +182,7 @@ def test_partial_blank_does_not_overwrite_unless_clear_blanks(ctx):
             source_id="test",
             clear_blanks=False,
             selected_fields=["party", "mobile"],
+            settings=APPROVAL_ON,
         )
         row = db.scalars(
             select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
@@ -189,6 +199,7 @@ def test_partial_blank_does_not_overwrite_unless_clear_blanks(ctx):
             source_id="test",
             clear_blanks=True,
             selected_fields=["party", "mobile"],
+            settings=APPROVAL_ON,
         )
         row2 = db.scalars(
             select(VoterImportRow).where(VoterImportRow.batch_id == batch2.id)
@@ -223,6 +234,7 @@ def test_partial_selected_fields_only_and_empty_rejected(ctx):
                 payload=_csv([_row("ZZZ2000011", Party="INC")]),
                 source_id="test",
                 selected_fields=[],
+                settings=APPROVAL_ON,
             )
         assert empty.value.status_code == 400
 
@@ -236,6 +248,7 @@ def test_partial_selected_fields_only_and_empty_rejected(ctx):
             ),
             source_id="test",
             selected_fields=["party"],
+            settings=APPROVAL_ON,
         )
         row = db.scalars(
             select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
@@ -272,6 +285,7 @@ def test_commit_skips_concurrent_edits_as_conflict(ctx):
             payload=_csv([_row("ZZZ2000025", Party="INC")]),
             source_id="test",
             selected_fields=["party"],
+            settings=APPROVAL_ON,
         )
         # Concurrent edit after staging.
         voter = db.get(Voter, "ZZZ2000025")
@@ -312,6 +326,7 @@ def test_rbac_self_approve_blocked_and_commit_field_only(ctx):
             filename="self.csv",
             payload=_csv([_row("ZZZ2000020", FirstName="NewName", Party="INC")]),
             source_id="test",
+            settings=APPROVAL_ON,
         )
         with pytest.raises(ServiceError) as exc:
             import_svc.approve_batch(db, batch.id, manager)
@@ -351,6 +366,7 @@ def test_status_transition_races_are_409(ctx):
             payload=_csv([_row("ZZZ2000026", Party="INC")]),
             source_id="test",
             selected_fields=["party"],
+            settings=APPROVAL_ON,
         )
         import_svc.approve_batch(db, batch.id, admin)
         with pytest.raises(ServiceError) as again:
@@ -391,6 +407,7 @@ def test_rollback_restores_only_changed_fields_and_skips_later_edits(ctx):
                 ]
             ),
             source_id="test",
+            settings=APPROVAL_ON,
         )
         import_svc.approve_batch(db, batch.id, admin)
         import_svc.commit_batch(db, batch.id, admin)
@@ -416,7 +433,9 @@ def test_rollback_restores_only_changed_fields_and_skips_later_edits(ctx):
         assert voter.party == "INC"
         created = db.get(Voter, "ZZZ2000031")
         assert created is not None and created.deleted_at is not None
-        assert db.get(VoterImportBatch, batch.id).status == "rolled_back"
+        rolled = db.get(VoterImportBatch, batch.id)
+        assert rolled.status == "partially_rolled_back"
+        assert rolled.rollback_skipped_json
     finally:
         db.close()
 
@@ -469,6 +488,7 @@ def test_commit_bumps_revision_for_sync_pull(ctx):
             payload=_csv([_row("ZZZ2000040", Party="INC")]),
             source_id="android-test",
             selected_fields=["party"],
+            settings=APPROVAL_ON,
         )
         import_svc.approve_batch(db, batch.id, admin)
         import_svc.commit_batch(db, batch.id, admin)
@@ -502,6 +522,7 @@ def test_large_file_10k_rows_stages_within_budget(ctx):
             filename="big.csv",
             payload=payload,
             source_id="test",
+            settings=APPROVAL_ON,
         )
         elapsed = time.perf_counter() - started
         assert batch.total_rows == 10_000
@@ -676,6 +697,7 @@ def test_mark_missing_requires_confirmed_scope(ctx):
             filename="noscope.csv",
             payload=_csv([_row("ZZZ2000071", FirstName="Only")]),
             source_id="test",
+            settings=APPROVAL_ON,
             # inferred only — not confirmed
         )
         assert batch.scope_confirmed is False
@@ -705,3 +727,310 @@ def test_post_import_routes_to_staged_flow(ctx):
     )
     assert response.status_code == 303
     assert response.headers["location"].startswith("/imports/")
+
+
+def test_full_blanks_and_absent_do_not_overwrite_unless_clear_blanks(ctx):
+    # Seed with the same non-blank values _row() would write, so only blanks differ.
+    seeded = _row("ZZZ2000100", FirstName="KeepMe", Party="TDP", Mobile="9000000300", Caste="KeptCaste")
+    created = ctx.client.post(
+        "/api/voters/import.csv",
+        headers=ctx.auth,
+        files={"file": ("seed.csv", _csv([seeded]), "text/csv")},
+    )
+    assert created.status_code == 200, created.text
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        # Blank party/mobile/caste must not clear existing values when clear_blanks is off.
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="full-blank.csv",
+            payload=_csv(
+                [_row("ZZZ2000100", FirstName="KeepMe", Party="", Mobile="", Caste="")]
+            ),
+            source_id="test",
+            clear_blanks=False,
+            settings=APPROVAL_ON,
+        )
+        row = db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+        ).first()
+        assert row.classification == "matched_unchanged", row.diff_json
+        assert not row.diff_json
+        voter = db.get(Voter, "ZZZ2000100")
+        assert voter.party == "TDP"
+        assert voter.mobile == "9000000300"
+        assert voter.caste == "KeptCaste"
+
+        batch_clear = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="full-clear.csv",
+            payload=_csv(
+                [_row("ZZZ2000100", FirstName="KeepMe", Party="", Mobile="9000000300", Caste="KeptCaste")]
+            ),
+            source_id="test",
+            clear_blanks=True,
+            settings=APPROVAL_ON,
+        )
+        row_clear = db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch_clear.id)
+        ).first()
+        assert row_clear.classification == "matched_changed"
+        import json
+
+        diffs = json.loads(row_clear.diff_json)
+        assert "party" in diffs
+    finally:
+        db.close()
+
+
+def test_soft_deleted_classified_deleted_existing_and_hard_deleted_invalid(ctx):
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000110", first_name="Soft", party="TDP"),
+    )
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000111", first_name="Hard", party="TDP"),
+    )
+    assert (
+        ctx.client.delete("/api/voters/ZZZ2000110", headers=ctx.auth).status_code == 200
+    )
+    soft = ctx.client.delete("/api/voters/ZZZ2000111", headers=ctx.auth)
+    assert soft.status_code == 200
+    hard = ctx.client.post("/api/voters/ZZZ2000111/hard-delete", headers=ctx.auth)
+    assert hard.status_code == 200, hard.text
+
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        admin = _user(db, "admin")
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="deleted.csv",
+            payload=_csv(
+                [
+                    _row("ZZZ2000110", FirstName="SoftRestored"),
+                    _row("ZZZ2000111", FirstName="HardAttempt"),
+                ]
+            ),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        classes = {
+            r.voter_id: r.classification
+            for r in db.scalars(
+                select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+            ).all()
+        }
+        assert classes["ZZZ2000110"] == "deleted_existing"
+        assert classes["ZZZ2000111"] == "invalid"
+        assert batch.count_deleted_existing == 1
+
+        # Without restore opt-in, commit must not revive and must not 500.
+        import_svc.approve_batch(db, batch.id, admin, restore_deleted=False)
+        import_svc.commit_batch(db, batch.id, admin)
+        soft_v = db.get(Voter, "ZZZ2000110")
+        assert soft_v is not None and soft_v.deleted_at is not None
+        assert soft_v.first_name == "Soft"
+    finally:
+        db.close()
+
+    # Fresh batch with restore opt-in.
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        admin = _user(db, "admin")
+        batch2 = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="restore.csv",
+            payload=_csv([_row("ZZZ2000110", FirstName="SoftRestored", Party="INC")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        import_svc.approve_batch(db, batch2.id, admin, restore_deleted=True)
+        import_svc.commit_batch(db, batch2.id, admin)
+        restored = db.get(Voter, "ZZZ2000110")
+        assert restored.deleted_at is None
+        assert restored.first_name == "SoftRestored"
+        assert restored.party == "INC"
+    finally:
+        db.close()
+
+
+def test_rollback_refuses_scrubbed_batch(ctx):
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        admin = _user(db, "admin")
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="scrub.csv",
+            payload=_csv([_row("ZZZ2000120", FirstName="ScrubMe")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        import_svc.approve_batch(db, batch.id, admin)
+        import_svc.commit_batch(db, batch.id, admin)
+        from app.services.retention import SCRUBBED_MARKER
+        import json
+
+        for row in db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+        ).all():
+            marker = json.dumps(SCRUBBED_MARKER)
+            row.payload_json = marker
+            row.before_json = marker
+            row.diff_json = marker
+        db.commit()
+        assert import_svc.is_scrubbed_batch(db, batch) is True
+        with pytest.raises(ServiceError) as exc:
+            import_svc.rollback_batch(db, batch.id, admin, review_note="undo")
+        assert exc.value.status_code == 409
+        assert "scrub" in exc.value.message.lower()
+        assert db.get(Voter, "ZZZ2000120") is not None
+        assert db.get(Voter, "ZZZ2000120").deleted_at is None
+    finally:
+        db.close()
+
+
+def test_approval_gate_on_api_and_legacy_when_enabled(ctx, monkeypatch):
+    monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_FULL", "true")
+    monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_PARTIAL", "true")
+
+    payload = _csv([_row("ZZZ2000130", FirstName="PendingApi")])
+    api = ctx.client.post(
+        "/api/voters/import.csv",
+        headers=ctx.auth,
+        files={"file": ("p.csv", payload, "text/csv")},
+    )
+    assert api.status_code == 202, api.text
+    body = api.json()
+    assert body["status"] == "pending"
+    assert body["batch_id"]
+    assert ctx.client.get("/api/voters/ZZZ2000130", headers=ctx.auth).status_code == 404
+
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": "admin", "password": "admin-pass-123"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    token = csrf_from_page(ctx.client.get("/import/legacy").text)
+    legacy = ctx.client.post(
+        "/import/legacy",
+        data={"csrf_token": token},
+        files={"file": ("l.csv", _csv([_row("ZZZ2000131", FirstName="PendingLegacy")]), "text/csv")},
+        follow_redirects=False,
+    )
+    assert legacy.status_code == 303
+    assert legacy.headers["location"].startswith("/imports/")
+    assert ctx.client.get("/api/voters/ZZZ2000131", headers=ctx.auth).status_code == 404
+
+
+def test_upload_size_cap_before_multipart_parse(ctx):
+    from app.constants import IMPORT_BYTE_LIMIT
+    from app.services.voter_imports.constants import MULTIPART_OVERHEAD
+
+    oversize = IMPORT_BYTE_LIMIT + MULTIPART_OVERHEAD + 10
+    # Content-Length alone must 413 before multipart is parsed (middleware).
+    blocked = ctx.client.post(
+        "/api/voters/import.csv",
+        headers={**ctx.auth, "Content-Length": str(oversize)},
+        content=b"x" * 16,
+    )
+    assert blocked.status_code == 413, blocked.text
+
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": "admin", "password": "admin-pass-123"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    token = csrf_from_page(ctx.client.get("/imports/new").text)
+    web = ctx.client.post(
+        "/imports/new",
+        data={"csrf_token": token, "import_type": "full"},
+        files={"file": ("big.csv", b"0" * (IMPORT_BYTE_LIMIT + 1), "text/csv")},
+        follow_redirects=False,
+    )
+    assert web.status_code in (303, 413)
+    if web.status_code == 303:
+        loc = web.headers.get("location", "")
+        assert "error=" in loc or loc.startswith("/imports/new")
+
+
+def test_missing_inactive_requires_typed_count(ctx):
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(
+            voter_id="ZZZ2000140",
+            first_name="Stay",
+            village="ScopeVillage",
+            booth="1",
+            ward="1",
+            constituency="Const",
+            panchayath=None,
+            mandal=None,
+        ),
+    )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        admin = _user(db, "admin")
+        batch = import_svc.stage_import(
+            db,
+            manager,
+            import_type="full",
+            filename="miss.csv",
+            payload=_csv([_row("ZZZ2000141", FirstName="Only")]),
+            source_id="test",
+            explicit_scope=_scope(
+                village="ScopeVillage", booth="1", ward="1", constituency="Const"
+            ),
+            scope_confirmed=True,
+            settings=APPROVAL_ON,
+        )
+        assert batch.count_missing >= 1
+        with pytest.raises(ServiceError) as wrong:
+            import_svc.approve_batch(
+                db,
+                batch.id,
+                admin,
+                mark_missing_inactive=True,
+                missing_confirm_count=0,
+            )
+        assert wrong.value.status_code == 400
+        import_svc.approve_batch(
+            db,
+            batch.id,
+            admin,
+            mark_missing_inactive=True,
+            missing_confirm_count=batch.count_missing,
+        )
+        assert db.get(VoterImportBatch, batch.id).mark_missing_inactive is True
+    finally:
+        db.close()

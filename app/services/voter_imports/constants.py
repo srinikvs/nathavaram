@@ -1,0 +1,40 @@
+"""Shared constants for staged voter imports."""
+
+from __future__ import annotations
+
+TYPE_FULL = "full"
+TYPE_PARTIAL = "partial"
+TYPES = frozenset({TYPE_FULL, TYPE_PARTIAL})
+
+STATUS_PENDING = "pending"
+STATUS_APPROVED = "approved"
+STATUS_REJECTED = "rejected"
+STATUS_COMMITTED = "committed"
+STATUS_ROLLED_BACK = "rolled_back"
+STATUS_PARTIALLY_ROLLED_BACK = "partially_rolled_back"
+
+CLASS_NEW = "new"
+CLASS_MATCHED_CHANGED = "matched_changed"
+CLASS_MATCHED_UNCHANGED = "matched_unchanged"
+CLASS_DUPLICATE = "duplicate"
+CLASS_INVALID = "invalid"
+CLASS_MISSING = "missing"
+CLASS_DELETED_EXISTING = "deleted_existing"
+
+ROW_APPROVED = "approved"
+ROW_REJECTED = "rejected"
+ROW_CONFLICT = "conflict"
+ROW_SKIPPED = "skipped"
+
+SCOPE_FIELDS = ("village", "booth", "ward", "panchayath", "mandal", "constituency")
+APPLY_CLASSES = frozenset({CLASS_NEW, CLASS_MATCHED_CHANGED, CLASS_DELETED_EXISTING})
+REVIEW_NOTE_MAX = 2000
+SELF_APPROVE_MESSAGE = "You cannot approve or commit your own import batch"
+NOT_PENDING = "Only a pending import can be reviewed"
+NOT_APPROVED = "Only an approved import can be committed"
+NOT_COMMITTED = "Only a committed import can be rolled back"
+SCRUBBED_ROLLBACK_MESSAGE = (
+    "This import batch was scrubbed by retention and cannot be rolled back"
+)
+IN_CHUNK = 900
+MULTIPART_OVERHEAD = 512 * 1024  # allowance for multipart boundaries + form fields

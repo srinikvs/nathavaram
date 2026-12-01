@@ -42,7 +42,9 @@ from app.services.bulk import (
     bulk_hard_delete_voters,
     normalize_ids,
 )
-from app.services.impex import ImportRejected, import_csv, import_upload, voters_to_csv, voters_to_xlsx
+from app.schemas import ImportReport
+from app.services.impex import ImportRejected, voters_to_csv, voters_to_xlsx
+from app.services import voter_imports as import_svc
 from app.services.voters import (
     create_voter,
     export_voters,
@@ -240,34 +242,100 @@ def export_xlsx(
     )
 
 
+def _stage_api_import(
+    db: Session, user: User, *, filename: str, content: bytes
+) -> ImportReport | JSONResponse:
+    """Honor the Full-import approval gate on every API path.
+
+    Approval on → stage_import (202 pending batch). Approval off → legacy insert-only
+    impex write (ImportReport), which is the only allowed direct-write mode.
+    """
+    from app.services.impex import import_upload
+
+    if import_svc.approval_required(import_svc.TYPE_FULL):
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type=import_svc.TYPE_FULL,
+            filename=filename,
+            payload=content,
+            source_id=source_for(user),
+            clear_blanks=False,
+        )
+        summary = import_svc.batch_summary(batch)
+        if batch.status == import_svc.STATUS_COMMITTED:
+            # Defensive: approval-off should not reach here, but keep a report shape.
+            return ImportReport(
+                rows_read=batch.total_rows,
+                imported=batch.count_new
+                + batch.count_matched_changed
+                + batch.count_deleted_existing,
+                skipped=batch.count_invalid + batch.count_duplicate + batch.count_conflict,
+                errors=[],
+            )
+        return JSONResponse(
+            {
+                "status": batch.status,
+                "batch_id": batch.id,
+                "detail": "Import staged pending approval",
+                **summary,
+            },
+            status_code=202,
+        )
+    return import_upload(db, filename, content, source_for(user))
+
+
 @router.post("/import.csv")
 def post_import(
+    request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     user: User = Depends(require_admin),
 ):
+    from app.deps import import_body_too_large
+
+    if import_body_too_large(request):
+        raise HTTPException(status_code=413, detail="CSV larger than 5 MB")
     content = file.file.read(IMPORT_BYTE_LIMIT + 1)
     if len(content) > IMPORT_BYTE_LIMIT:
         raise HTTPException(status_code=413, detail="CSV larger than 5 MB")
     try:
-        return import_csv(db, content, source_for(user))
+        return _stage_api_import(db, user, filename=file.filename or "upload.csv", content=content)
     except ImportRejected as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 @router.post("/import.xlsx")
 def post_import_xlsx(
+    request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     user: User = Depends(require_admin),
 ):
+    from app.deps import import_body_too_large
+
+    if import_body_too_large(request):
+        raise HTTPException(status_code=413, detail="Excel file larger than 5 MB")
     content = file.file.read(IMPORT_BYTE_LIMIT + 1)
     if len(content) > IMPORT_BYTE_LIMIT:
         raise HTTPException(status_code=413, detail="Excel file larger than 5 MB")
     try:
-        return import_upload(db, file.filename or "", content, source_for(user), only="xlsx")
+        from app.services.impex import detect_upload_kind
+
+        kind = detect_upload_kind(file.filename or "", content)
+        if kind != "xlsx":
+            raise ImportRejected(
+                "This endpoint takes an Excel (.xlsx) file; use /api/voters/import.csv for CSV"
+            )
+        return _stage_api_import(
+            db, user, filename=file.filename or "upload.xlsx", content=content
+        )
     except ImportRejected as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 @router.get("/{voter_id}", response_model=VoterPublic)

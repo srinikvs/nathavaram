@@ -183,6 +183,40 @@ def create_app() -> FastAPI:
     app.state.login_throttle = LoginThrottle()
 
     @app.middleware("http")
+    async def limit_import_upload_body(request: Request, call_next):
+        """Reject oversize import uploads before Starlette buffers the multipart body."""
+        from app.constants import IMPORT_BYTE_LIMIT
+        from app.deps import IMPORT_UPLOAD_PATHS, import_body_too_large
+        from app.services.voter_imports.constants import MULTIPART_OVERHEAD
+
+        if request.method == "POST" and request.url.path in IMPORT_UPLOAD_PATHS:
+            if import_body_too_large(request):
+                return JSONResponse({"detail": "Upload larger than 5 MB"}, status_code=413)
+            # Streamed byte counter when Content-Length is absent or understated.
+            limit = IMPORT_BYTE_LIMIT + MULTIPART_OVERHEAD
+            received = {"n": 0, "over": False}
+            inner = request._receive
+
+            async def receive():  # noqa: ANN202
+                message = await inner()
+                if message["type"] == "http.request":
+                    body = message.get("body", b"") or b""
+                    received["n"] += len(body)
+                    if received["n"] > limit:
+                        received["over"] = True
+                        raise RuntimeError("import_upload_too_large")
+                return message
+
+            request._receive = receive  # type: ignore[method-assign]
+            try:
+                return await call_next(request)
+            except RuntimeError as exc:
+                if "import_upload_too_large" in str(exc) or received["over"]:
+                    return JSONResponse({"detail": "Upload larger than 5 MB"}, status_code=413)
+                raise
+        return await call_next(request)
+
+    @app.middleware("http")
     async def security_headers(request: Request, call_next):
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"

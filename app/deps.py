@@ -44,6 +44,16 @@ SAFE_METHODS = {"GET", "HEAD", "OPTIONS", "TRACE"}
 CSRF_EXEMPT_PATHS = {"/login", "/api/auth/login"}
 CSRF_HEADER = "x-csrf-token"
 CSRF_FORM_FIELD = "csrf_token"
+# Upload routes where parsing the whole body before a size check is unsafe.
+IMPORT_UPLOAD_PATHS = frozenset(
+    {
+        "/import",
+        "/import/legacy",
+        "/imports/new",
+        "/api/voters/import.csv",
+        "/api/voters/import.xlsx",
+    }
+)
 
 
 def _uses_bearer(request: Request) -> bool:
@@ -52,16 +62,40 @@ def _uses_bearer(request: Request) -> bool:
     return scheme.lower() == "bearer" and bool(value.strip())
 
 
+def import_body_too_large(request: Request) -> bool:
+    """True when Content-Length already exceeds the import upload budget (+ multipart overhead)."""
+    from app.constants import IMPORT_BYTE_LIMIT
+    from app.services.voter_imports.constants import MULTIPART_OVERHEAD
+
+    if request.method not in {"POST", "PUT", "PATCH"}:
+        return False
+    path = request.url.path
+    if path not in IMPORT_UPLOAD_PATHS:
+        return False
+    raw = request.headers.get("content-length")
+    if raw is None:
+        return False
+    try:
+        return int(raw) > IMPORT_BYTE_LIMIT + MULTIPART_OVERHEAD
+    except ValueError:
+        return True
+
+
 async def csrf_guard(request: Request) -> None:
     """Reject cookie-authenticated unsafe requests that lack the session's CSRF token.
 
     Bearer-token requests are exempt: a browser never attaches that header on its own.
     The token is read from the X-CSRF-Token header or the csrf_token form field.
+
+    For import upload paths, Content-Length is checked **before** multipart parsing so a
+    huge body cannot be buffered just to read the CSRF field.
     """
     if request.method in SAFE_METHODS or request.url.path in CSRF_EXEMPT_PATHS:
         return
     if _uses_bearer(request):
         return
+    if import_body_too_large(request):
+        raise HTTPException(status_code=413, detail="Upload larger than 5 MB")
     settings = request.app.state.settings
     session_token = request.cookies.get(settings.cookie_name)
     if not session_token:

@@ -36,7 +36,7 @@ RETENTION_SCRUB_BATCH = 200
 REVIEW_CODE_HARD_DELETE_CANCEL = "hard_delete_cancel"
 
 IMPORT_DECIDED_STATUSES = frozenset(
-    {"approved", "rejected", "committed", "rolled_back"}
+    {"approved", "rejected", "committed", "rolled_back", "partially_rolled_back"}
 )
 
 

@@ -22,11 +22,14 @@ depends_on: Union[str, Sequence[str], None] = None
 
 TYPE_CHECK = "import_type IN ('full', 'partial')"
 STATUS_CHECK = (
-    "status IN ('pending', 'approved', 'rejected', 'committed', 'rolled_back')"
+    "status IN ("
+    "'pending', 'approved', 'rejected', 'committed', 'rolled_back', 'partially_rolled_back'"
+    ")"
 )
 ROW_CLASS_CHECK = (
     "classification IN ("
-    "'new', 'matched_changed', 'matched_unchanged', 'duplicate', 'invalid', 'missing'"
+    "'new', 'matched_changed', 'matched_unchanged', 'duplicate', 'invalid', "
+    "'missing', 'deleted_existing'"
     ")"
 )
 ROW_DECISION_CHECK = (
@@ -53,6 +56,7 @@ def upgrade() -> None:
         sa.Column("clear_blanks", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("selected_fields_json", sa.Text(), nullable=True),
         sa.Column("mark_missing_inactive", sa.Boolean(), nullable=False, server_default=sa.false()),
+        sa.Column("restore_deleted", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("scope_json", sa.Text(), nullable=True),
         sa.Column("scope_confirmed", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("total_rows", sa.Integer(), nullable=False, server_default="0"),
@@ -63,6 +67,8 @@ def upgrade() -> None:
         sa.Column("count_invalid", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("count_missing", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("count_conflict", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("count_deleted_existing", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("rollback_skipped_json", sa.Text(), nullable=True),
         sa.Column("source_id", sa.String(length=64), nullable=True),
         sa.CheckConstraint(TYPE_CHECK, name="ck_voter_import_batches_type"),
         sa.CheckConstraint(STATUS_CHECK, name="ck_voter_import_batches_status"),

@@ -20,6 +20,9 @@ from app.permissions import (
 )
 from app.services.impex import ImportRejected, oversize_message
 from app.services import voter_imports as import_svc
+from app.constants import USER_EDITABLE_FIELDS
+from app.permissions import can_edit_all_fields
+from app.services.approval_views import mask_field_value
 from app.services.issues import mask_issue_mobile
 from app.web.routes import web_user
 from app.web.templates import render
@@ -28,6 +31,8 @@ router = APIRouter(tags=["imports-web"])
 
 SCOPE_FIELDS = import_svc.SCOPE_FIELDS
 READ_CHUNK = 64 * 1024
+# Fields restricted for non-admins (same edit lock rules as voter form).
+_RESTRICTED_FOR_NON_ADMIN = frozenset(DATA_FIELDS) - USER_EDITABLE_FIELDS - {"voter_id"}
 
 
 def _forbidden(request: Request, user):
@@ -75,8 +80,18 @@ async def _read_upload_limited(upload) -> bytes:
     return b"".join(chunks)
 
 
-def _mask_row_json(raw: str | None) -> str | None:
-    """Mask mobile values inside staging JSON for display."""
+def _mask_value_for_user(user, field: str, value):
+    if field == "mobile":
+        return mask_field_value("mobile", value)
+    if not can_edit_all_fields(user) and field in _RESTRICTED_FOR_NON_ADMIN:
+        if value is None or value == "":
+            return value
+        return "••••"
+    return value
+
+
+def _mask_row_json(raw: str | None, user) -> str | None:
+    """Mask sensitive fields in staging JSON for display (role-aware)."""
     if not raw:
         return raw
     try:
@@ -87,32 +102,13 @@ def _mask_row_json(raw: str | None) -> str | None:
         return raw
     if data.get("_scrubbed"):
         return raw
-    changed = False
     for key, value in list(data.items()):
-        if key == "mobile" and isinstance(value, str) and value:
-            data[key] = mask_issue_mobile(value)
-            changed = True
-        elif isinstance(value, dict):
-            for nested_key, nested in list(value.items()):
-                if nested_key in {"existing", "imported"} and key == "mobile":
-                    if isinstance(nested, str) and nested:
-                        value[nested_key] = mask_issue_mobile(nested)
-                        changed = True
-            if "mobile" in value:
-                for nested_key in ("existing", "imported"):
-                    nested = value.get(nested_key)
-                    if isinstance(nested, str) and nested:
-                        value[nested_key] = mask_issue_mobile(nested)
-                        changed = True
-    # Diff shape: {"mobile": {"existing": "...", "imported": "..."}}
-    if "mobile" in data and isinstance(data["mobile"], dict):
-        for nested_key in ("existing", "imported"):
-            nested = data["mobile"].get(nested_key)
-            if isinstance(nested, str) and nested:
-                data["mobile"][nested_key] = mask_issue_mobile(nested)
-                changed = True
-    if not changed:
-        return raw
+        if isinstance(value, dict) and {"existing", "imported"} & set(value):
+            for nested_key in ("existing", "imported"):
+                if nested_key in value:
+                    value[nested_key] = _mask_value_for_user(user, key, value[nested_key])
+        else:
+            data[key] = _mask_value_for_user(user, key, value)
     return __import__("json").dumps(data, ensure_ascii=False, sort_keys=True)
 
 
@@ -142,7 +138,6 @@ def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(w
             "usernames": names,
             "can_review": can_review_imports(user),
             "can_upload": can_upload_staged_import(user),
-            "summaries": [import_svc.batch_summary(b) for b in batches],
         },
     )
 
@@ -180,6 +175,7 @@ async def import_new_submit(
     selected_fields = None
     if import_type == import_svc.TYPE_PARTIAL and mode == "selected":
         selected_fields = [str(s) for s in selected]
+    # clear_blanks applies to both Full and Partial (default off).
     scope_confirmed = form.get("scope_confirmed") == "on"
     explicit_scope = {
         field: str(form.get(f"scope_{field}") or "").strip()
@@ -244,7 +240,7 @@ def import_detail(
             .limit(500)
         ).all()
     )
-    # Display-only: mask mobiles in staging JSON (do not mutate ORM).
+    # Display-only: mask sensitive fields (do not mutate ORM).
     display_rows = []
     for row in rows:
         display_rows.append(
@@ -254,12 +250,19 @@ def import_detail(
                 "classification": row.classification,
                 "voter_id": row.voter_id,
                 "invalid_reason": row.invalid_reason,
-                "diff_json": _mask_row_json(row.diff_json),
+                "diff_json": _mask_row_json(row.diff_json, user),
                 "row_decision": row.row_decision,
             }
         )
     names = _usernames(db, [batch])
     error = request.query_params.get("error")
+    scrubbed = import_svc.is_scrubbed_batch(db, batch)
+    skipped = []
+    if batch.rollback_skipped_json:
+        try:
+            skipped = __import__("json").loads(batch.rollback_skipped_json)
+        except Exception:
+            skipped = []
     return render(
         request,
         "imports/detail.html",
@@ -270,7 +273,9 @@ def import_detail(
             "rows": display_rows,
             "usernames": names,
             "can_review": can_review_imports(user) and batch.submitted_by != user.id,
-            "can_rollback": can_rollback_import(user),
+            "can_rollback": can_rollback_import(user) and not scrubbed,
+            "scrubbed": scrubbed,
+            "rollback_skipped": skipped if isinstance(skipped, list) else [],
             "labels": LABEL_BY_FIELD,
             "error": error,
         },
@@ -284,9 +289,21 @@ async def import_approve(
     form = await request.form()
     note = str(form.get("review_note") or "")
     mark_missing = form.get("mark_missing_inactive") == "on"
+    restore_deleted = form.get("restore_deleted") == "on"
+    missing_confirm = form.get("missing_confirm_count")
+    try:
+        missing_count = int(missing_confirm) if missing_confirm not in (None, "") else None
+    except ValueError:
+        missing_count = -1
     try:
         import_svc.approve_batch(
-            db, batch_id, user, review_note=note, mark_missing_inactive=mark_missing
+            db,
+            batch_id,
+            user,
+            review_note=note,
+            mark_missing_inactive=mark_missing,
+            restore_deleted=restore_deleted,
+            missing_confirm_count=missing_count,
         )
     except ServiceError as exc:
         return _error_redirect(batch_id, exc.message, exc.status_code)

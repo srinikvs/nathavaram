@@ -387,9 +387,12 @@ class VoterChangeRequest(Base):
 
 
 _IMPORT_TYPE_SQL = "'full', 'partial'"
-_IMPORT_STATUS_SQL = "'pending', 'approved', 'rejected', 'committed', 'rolled_back'"
+_IMPORT_STATUS_SQL = (
+    "'pending', 'approved', 'rejected', 'committed', 'rolled_back', 'partially_rolled_back'"
+)
 _IMPORT_CLASS_SQL = (
-    "'new', 'matched_changed', 'matched_unchanged', 'duplicate', 'invalid', 'missing'"
+    "'new', 'matched_changed', 'matched_unchanged', 'duplicate', 'invalid', "
+    "'missing', 'deleted_existing'"
 )
 
 
@@ -429,6 +432,9 @@ class VoterImportBatch(Base):
     mark_missing_inactive: Mapped[bool] = mapped_column(
         nullable=False, default=False, server_default=false()
     )
+    restore_deleted: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=false()
+    )
     scope_json: Mapped[str | None] = mapped_column(Text)
     scope_confirmed: Mapped[bool] = mapped_column(
         nullable=False, default=False, server_default=false()
@@ -441,6 +447,8 @@ class VoterImportBatch(Base):
     count_invalid: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     count_missing: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     count_conflict: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_deleted_existing: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rollback_skipped_json: Mapped[str | None] = mapped_column(Text)
     source_id: Mapped[str | None] = mapped_column(String(64))
 
 

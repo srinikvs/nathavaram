@@ -4,7 +4,7 @@
 <div class="page-head">
   <div>
     <h1>Import CSV / Excel</h1>
-    <p class="lede">Upload a UTF-8 CSV or an Excel (.xlsx) file with the exact column names; Excel files use the first sheet. Valid rows are saved. Invalid rows are listed and skipped.</p>
+    <p class="lede">Upload a UTF-8 CSV or an Excel (.xlsx) file with the exact column names; Excel files use the first sheet. When import approval is on, rows are staged for review; when approval is off, valid rows are saved and invalid rows are listed and skipped.</p>
   </div>
   <div class="actions">
     <a class="button ghost" href="/sample.csv">Download fake CSV sample</a>
@@ -14,7 +14,7 @@
 <p class="columns" translate="no">Booth, Booth S.No, Ward, Ward S.No, VoterId, FirstName, LastName, RelativeName, HouseNo, Gender, Age, Street, Mobile, Caste, Village, Panchayath, Mandal, Current City, Local/Non-Local, Party, Constituency</p>
 <p class="lede">Only VoterId and FirstName are required; other columns may be left out. Gender is optional: Male, Female, Other or blank, and a file without a Gender column leaves gender blank. Local/Non-Local is Local or Non-Local; a blank cell, or a file with no Local/Non-Local column, is imported as Local, while an explicit Non-Local stays Non-Local. VoterId is the unique key: a VoterId that already exists is skipped. Older files still work: "SurName", "Address", "C_City", "B.S.No", "2024 B.S.No", "Ward S No", "Local", "2024 Booth" and "2026 Ward" headers are accepted, and the removed Permanent address and Profession columns are ignored. Only .csv and .xlsx files are accepted (not legacy .xls), up to 5 MB.</p>
 {% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
-<p class="lede"><a href="/imports/new">Prefer the staged Full/Partial import</a> (approval required). This legacy page writes voters immediately (admin only).</p>
+<p class="lede"><a href="/imports/new">Prefer the staged Full/Partial import</a>. This page stages a Full import and follows the approval config (admin only).</p>
 <form method="post" action="/import/legacy" enctype="multipart/form-data" class="stack">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <label for="file">CSV or Excel file (.csv, .xlsx)</label>

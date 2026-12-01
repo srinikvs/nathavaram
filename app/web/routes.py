@@ -27,7 +27,6 @@ from app.schemas import PasswordChange, ResetPassword, UserCreate, VoterSearch, 
 from app.security import create_access_token
 from app.services.impex import (
     ImportRejected,
-    import_upload,
     oversize_message,
     sample_xlsx_bytes,
     voters_to_csv,
@@ -940,7 +939,7 @@ async def master_bulk_delete(request: Request, db: Session = Depends(get_db), us
 
 @router.get("/import/legacy")
 def import_form(request: Request, user=Depends(web_user)):
-    """Admin-only direct import (writes voters immediately). Prefer /imports/new."""
+    """Admin-only import entry that still uses the staged Full flow (approval config applies)."""
     if not is_admin(user):
         return _forbidden(request, user)
     return render(request, "import.html", {"user": user, "report": None, "error": None})
@@ -948,6 +947,12 @@ def import_form(request: Request, user=Depends(web_user)):
 
 @router.post("/import/legacy")
 async def import_submit(request: Request, db: Session = Depends(get_db), user=Depends(web_user)):
+    """Honor NATHAVARAM_IMPORT_APPROVAL_FULL: stage when on; insert-only impex when off."""
+    from fastapi.responses import RedirectResponse
+
+    from app.services import voter_imports as import_svc
+    from app.services.impex import import_upload
+
     if not is_admin(user):
         return _forbidden(request, user)
     form = await request.form()
@@ -960,15 +965,36 @@ async def import_submit(request: Request, db: Session = Depends(get_db), user=De
             status_code=400,
         )
     filename = getattr(upload, "filename", "") or ""
-    content = await upload.read()
-    if len(content) > IMPORT_BYTE_LIMIT:
-        return render(
-            request,
-            "import.html",
-            {"user": user, "report": None, "error": oversize_message(filename)},
-            status_code=413,
-        )
+    # Stream with a hard cap (Content-Length already checked in middleware/csrf).
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > IMPORT_BYTE_LIMIT:
+            return render(
+                request,
+                "import.html",
+                {"user": user, "report": None, "error": oversize_message(filename)},
+                status_code=413,
+            )
+        chunks.append(chunk)
+    content = b"".join(chunks)
+    clear_blanks = form.get("clear_blanks") == "on"
     try:
+        if import_svc.approval_required(import_svc.TYPE_FULL):
+            batch = import_svc.stage_import(
+                db,
+                user,
+                import_type=import_svc.TYPE_FULL,
+                filename=filename,
+                payload=content,
+                source_id=source_for(user),
+                clear_blanks=clear_blanks,
+            )
+            return RedirectResponse(f"/imports/{batch.id}", status_code=303)
         report = import_upload(db, filename, content, source_for(user))
     except ImportRejected as exc:
         return render(
@@ -976,6 +1002,13 @@ async def import_submit(request: Request, db: Session = Depends(get_db), user=De
             "import.html",
             {"user": user, "report": None, "error": exc.message},
             status_code=400,
+        )
+    except ServiceError as exc:
+        return render(
+            request,
+            "import.html",
+            {"user": user, "report": None, "error": exc.message},
+            status_code=exc.status_code,
         )
     return render(request, "import.html", {"user": user, "report": report, "error": None})
 

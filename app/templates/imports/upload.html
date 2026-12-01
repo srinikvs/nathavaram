@@ -21,6 +21,8 @@
   </select>
   <label for="file">CSV or Excel file (.csv, .xlsx)</label>
   <input id="file" name="file" type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required>
+  <label><input type="checkbox" name="clear_blanks" id="clear_blanks"> Clear blanks — blank cells overwrite existing values</label>
+  <p class="lede">Blank cells and missing columns never overwrite existing values unless Clear blanks is checked (Full and Partial). This flag is shown on the approval screen.</p>
   <fieldset id="partial-options">
     <legend>Partial options</legend>
     <label><input type="radio" name="partial_mode" value="all" checked> Update all supplied columns</label>
@@ -30,8 +32,7 @@
       <label><input type="checkbox" name="selected_fields" value="{{ name }}"> {{ label }}</label>
       {% endfor %}
     </div>
-    <label><input type="checkbox" name="clear_blanks" id="clear_blanks"> Clear blanks — blank cells overwrite existing values</label>
-    <p class="lede">Blank cells never overwrite existing values unless Clear blanks is checked. This flag is shown on the approval screen. Selected-fields mode requires at least one field.</p>
+    <p class="lede">Selected-fields mode requires at least one field.</p>
   </fieldset>
   <fieldset id="scope-options">
     <legend>Full import scope (optional)</legend>
