@@ -38,6 +38,8 @@ def ctx(tmp_path, monkeypatch):
         )
         assert login.status_code == 200, login.text
         token = login.json()["access_token"]
+        # Only on the shared API ``ctx`` client (not a session-wide autouse). Dual-auth
+        # CSRF cases set ``client.keep_session_with_bearer = True`` — see test_csrf.py.
         install_csrf_bearer_isolation(client)
         yield SimpleNamespace(
             client=client,

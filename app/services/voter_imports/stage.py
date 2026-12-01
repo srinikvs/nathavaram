@@ -82,6 +82,14 @@ def _minimal_error_row(
     )
 
 
+def _invalid_field_reason(err: str | None) -> str:
+    """Attach a display field label to invalid_field when validate_write names one."""
+    if not err:
+        return REASON_INVALID_FIELD
+    display = err.split(":", 1)[0].strip() if ":" in err else None
+    return f"{REASON_INVALID_FIELD}:{display}" if display else REASON_INVALID_FIELD
+
+
 def _prepare_ids(
     mapped: list[tuple[int, dict[str, Any]]],
 ) -> tuple[list[tuple[int, dict[str, Any], str | None, str | None]], list[str], dict[str, int]]:
@@ -143,7 +151,7 @@ def _classify_update(
                 offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
-                reason_code=REASON_INVALID_FIELD,
+                reason_code=_invalid_field_reason(err),
             ),
             CLASS_INVALID,
         )
@@ -166,6 +174,17 @@ def _classify_update(
         clear_blanks=clear_blanks,
         supplied_keys=supplied,
     )
+    if diffs is None:
+        return (
+            _minimal_error_row(
+                batch_id=batch_id,
+                offset=offset,
+                classification=CLASS_INVALID,
+                voter_id=voter_id,
+                reason_code=REASON_VALIDATION,
+            ),
+            CLASS_INVALID,
+        )
     if selected_fields is not None:
         diffs = {k: v for k, v in diffs.items() if k in selected_fields}
     klass = CLASS_MATCHED_CHANGED if diffs else CLASS_MATCHED_UNCHANGED
@@ -301,11 +320,19 @@ def _classify_row(
         )
 
     if existing is not None and existing.deleted_at is not None:
-        # Soft-deleted: never store existing field values. Minimal before_json for CAS;
-        # commit reads the live record and fills rollback snapshot then.
+        # Soft-deleted: never *store* existing field values in before_json (minimal CAS
+        # keys only). Merge in memory with the same clear_blanks rules as normal updates
+        # so blanks do not overwrite live fields (e.g. blank is_local → Local).
         supplied = set(payload_row.keys()) - {"voter_id"}
-        # Validate incoming payload alone (no merge with deleted PII).
-        parsed, err = validate_write(payload_row)
+        before = snapshot_voter(existing)
+        merged = apply_merge_values(
+            before,
+            payload_row,
+            selected=None,
+            clear_blanks=clear_blanks,
+            supplied_keys=supplied,
+        )
+        parsed, err = validate_write(merged)
         if err:
             return (
                 _minimal_error_row(
@@ -313,7 +340,7 @@ def _classify_row(
                     offset=offset,
                     classification=CLASS_INVALID,
                     voter_id=voter_id,
-                    reason_code=REASON_INVALID_FIELD,
+                    reason_code=_invalid_field_reason(err),
                 ),
                 CLASS_INVALID,
             )
@@ -329,7 +356,26 @@ def _classify_row(
                 CLASS_INVALID,
             )
         after = {f: getattr(parsed, f) for f in DATA_FIELDS}
-        apply_payload = {k: v for k, v in after.items() if k in supplied or k == "voter_id"}
+        diffs = field_diff(
+            before,
+            after,
+            fields=None,
+            clear_blanks=clear_blanks,
+            supplied_keys=supplied,
+        )
+        if diffs is None:
+            return (
+                _minimal_error_row(
+                    batch_id=batch.id,
+                    offset=offset,
+                    classification=CLASS_INVALID,
+                    voter_id=voter_id,
+                    reason_code=REASON_VALIDATION,
+                ),
+                CLASS_INVALID,
+            )
+        apply_payload = changed_payload(diffs)
+        apply_payload["voter_id"] = voter_id
         apply_payload["_restore"] = True
         return (
             VoterImportRow(
@@ -354,7 +400,7 @@ def _classify_row(
                 offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
-                reason_code=REASON_INVALID_FIELD,
+                reason_code=_invalid_field_reason(err),
             ),
             CLASS_INVALID,
         )

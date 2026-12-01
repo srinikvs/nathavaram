@@ -14,7 +14,8 @@ from jwt import InvalidTokenError
 from app.config import Settings
 from app.models import User
 
-_EPIC_IN_FLASH = re.compile(r"\b[A-Z]{3}\d{7,}\b")
+# Defense-in-depth: any EPIC-like token (2–5 letters + 5+ digits), not only XXX#######.
+_EPIC_IN_FLASH = re.compile(r"\b[A-Z]{2,5}\d{5,}\b", re.IGNORECASE)
 
 
 def hash_password(password: str, rounds: int) -> str:

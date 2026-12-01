@@ -96,13 +96,16 @@ def import_body_too_large(request: Request) -> bool:
 
 
 async def csrf_guard(request: Request) -> None:
-    """Reject cookie-authenticated unsafe requests that lack the session's CSRF token.
+    """Enforce CSRF for cookie-authenticated unsafe (non-safe-method) requests.
 
-    Size checks on import upload paths run first. CSRF is skipped only when the request
-    authenticates with a **valid** bearer token and carries **no** session cookie (API
-    clients). A bearer header alongside a session cookie still requires CSRF.
+    Order of checks:
+    1. Safe methods and CSRF_EXEMPT_PATHS return immediately.
+    2. Import upload paths with an oversize Content-Length raise 413 before body parse.
+    3. A **valid** Bearer token with **no** session cookie skips CSRF (API clients).
+    4. Requests with no session cookie also skip CSRF (nothing to bind a token to).
+    5. Otherwise the X-CSRF-Token header or csrf_token form field must match the session.
 
-    The token is read from the X-CSRF-Token header or the csrf_token form field.
+    A Bearer header alongside a session cookie still requires CSRF (browser dual-auth).
     """
     if request.method in SAFE_METHODS or request.url.path in CSRF_EXEMPT_PATHS:
         return

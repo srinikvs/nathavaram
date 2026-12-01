@@ -330,11 +330,17 @@ def test_csv_import_still_rejects_unknown_and_missing_columns(ctx):
 def test_csv_import_duplicate_voter_id_is_reported_per_row(ctx):
     _create(ctx, voter_id="ZZZ0000506", mobile="9000000026")
 
+    # Gate-off stage apply rules: existing EPICs update (matched_changed), not insert-only skip.
     imported = _import(ctx, "\n".join([NEW_HEADER, ROW.format(vid="ZZZ0000506")]))
 
     report = imported.json()
-    assert report["imported"] == 0
-    assert report["errors"][0]["message"] == "VoterId ZZZ0000506 already exists"
+    assert imported.status_code == 200, imported.text
+    assert report["imported"] == 1
+    assert report["errors"] == []
+    stored = ctx.client.post(
+        "/api/voters/search", headers=ctx.auth, json={"voter_id": "ZZZ0000506"}
+    ).json()["items"][0]
+    assert stored["first_name"] == "Csvperson"
 
 
 # --- Migration -------------------------------------------------------------

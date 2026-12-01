@@ -38,6 +38,8 @@ ACCEPTED_SUFFIXES = frozenset({".csv", ".xlsx"})
 ZIP_MAGIC = b"PK"
 OLE_MAGIC = b"\xd0\xcf\x11\xe0"
 XLSX_UNPACKED_LIMIT = 100 * 1024 * 1024
+XLSX_ENTRY_LIMIT = 512
+XLSX_DECOMPRESS_CHUNK = 64 * 1024
 LEGACY_OR_LOCKED_MESSAGE = (
     "This looks like a legacy .xls or password-protected Excel file. Only .csv and .xlsx "
     "are accepted; remove the password and save as .xlsx"
@@ -148,6 +150,26 @@ def _cell_text(value: object) -> str:
     return str(value)
 
 
+def _assert_xlsx_unpacked_safe(payload: bytes) -> None:
+    """Stream-decompress ZIP entries; do not trust header ``file_size`` (zip bombs)."""
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        infos = [info for info in archive.infolist() if not info.is_dir()]
+        if len(infos) > XLSX_ENTRY_LIMIT:
+            raise ImportRejected(
+                f"{XLSX_LABEL} has too many entries (max {XLSX_ENTRY_LIMIT})"
+            )
+        total = 0
+        for info in infos:
+            with archive.open(info, "r") as handle:
+                while True:
+                    chunk = handle.read(XLSX_DECOMPRESS_CHUNK)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > XLSX_UNPACKED_LIMIT:
+                        raise ImportRejected(f"{XLSX_LABEL} is too large when unpacked")
+
+
 def _read_xlsx(payload: bytes) -> tuple[list[str], list[tuple[int, dict[str, str]]]]:
     """First sheet as (headers, [(sheet row number, {header: text})]); blank rows are dropped."""
     if payload.startswith(OLE_MAGIC):
@@ -161,9 +183,7 @@ def _read_xlsx(payload: bytes) -> tuple[list[str], list[tuple[int, dict[str, str
     if not payload.startswith(ZIP_MAGIC):
         raise corrupt
     try:
-        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            if sum(info.file_size for info in archive.infolist()) > XLSX_UNPACKED_LIMIT:
-                raise ImportRejected(f"{XLSX_LABEL} is too large when unpacked")
+        _assert_xlsx_unpacked_safe(payload)
         book = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
     except ImportRejected:
         raise

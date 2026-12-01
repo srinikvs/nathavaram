@@ -1,8 +1,26 @@
-"""Approve, reject, commit, rollback for staged imports."""
+"""Approve, reject, commit, rollback for staged imports.
+
+Revision allocation vs apply
+----------------------------
+``allocate_revisions_short`` bumps ``sync_state`` in its own short transaction so the
+FOR UPDATE lock is not held across the apply loop. Unused reserved revisions are
+acceptable on failure.
+
+Recovery when apply fails
+-------------------------
+* ``commit_batch``: APPROVED→COMMITTED and apply share one transaction. On failure the
+  session rolls back, so the batch stays ``approved`` and a later ``commit_batch`` retry
+  is safe (revisions may have been burned by the prior allocate).
+* Auto-commit in ``stage_import``: on apply failure the batch is transitioned back to
+  ``pending`` via ``transition_batch`` (see stage.py). A batch stuck in ``approved``
+  after a crashed auto-commit path is returned to ``pending`` the same way on the next
+  recovery attempt.
+"""
 
 from __future__ import annotations
 
 import math
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -11,8 +29,9 @@ from sqlalchemy.orm import Session
 from app.config import load_settings
 from app.constants import DATA_FIELDS
 from app.errors import ServiceError
-from app.models import User, Voter, VoterImportBatch, VoterImportRow
+from app.models import ImportMissingInactiveLedger, User, Voter, VoterImportBatch, VoterImportRow
 from app.permissions import can_rollback_import, is_admin
+from app.services.retention import hash_voter_id_for_retention, retention_hmac_key
 from app.services.revision import allocate_revision
 from app.services.voters import is_unrecoverable_soft_delete, normalize_voter_id, soft_delete_voter
 from app.services.voter_imports.constants import (
@@ -53,7 +72,6 @@ from app.services.voter_imports.constants import (
     STATUS_PENDING,
     STATUS_REJECTED,
     STATUS_ROLLED_BACK,
-    truncate_voter_id,
 )
 from app.services.voter_imports.queries import ensure_can_review, get_batch
 from app.services.voter_imports.util import (
@@ -65,17 +83,109 @@ from app.services.voter_imports.util import (
     load_voters_by_ids,
     now,
 )
+from app.validation import dump_dt
 
 
-def _skip_entry(voter_id: str | None, reason: str, *, row_id: int | None = None) -> dict[str, Any]:
-    """Rollback-skipped record: truncated id + reason code only (no raw EPIC)."""
+def _retention_salt() -> str:
+    settings = load_settings()
+    return retention_hmac_key(
+        secret_key=settings.secret_key,
+        retention_hash_key=getattr(settings, "retention_hash_key", None),
+    )
+
+
+def _skip_entry(
+    voter_id: str | None,
+    reason: str,
+    *,
+    row_id: int | None = None,
+    hash_salt: str | None = None,
+) -> dict[str, Any]:
+    """Rollback-skipped record: hashed voter_id + reason code only (no EPIC prefix)."""
+    hashed: str | None = None
+    if voter_id:
+        text = str(voter_id)
+        if text.startswith("h:"):
+            hashed = text
+        else:
+            salt = hash_salt or _retention_salt()
+            hashed = hash_voter_id_for_retention(text, salt)
     entry: dict[str, Any] = {
-        "voter_id": truncate_voter_id(voter_id),
+        "voter_id": hashed,
         "reason": reason,
     }
     if row_id is not None:
         entry["row_id"] = row_id
     return entry
+
+
+def _planned_missing_inactive(rows: list[VoterImportRow], batch: VoterImportBatch) -> int:
+    if not batch.mark_missing_inactive:
+        return 0
+    return sum(
+        1
+        for row in rows
+        if row.row_decision == ROW_APPROVED and row.classification == CLASS_MISSING and row.voter_id
+    )
+
+
+def _reserve_missing_daily_cap(
+    db: Session,
+    batch: VoterImportBatch,
+    actor: User,
+    planned: int,
+) -> ImportMissingInactiveLedger | None:
+    """Atomically reserve against the Manager 24h mark-missing ledger (actual count later).
+
+    Serializes on the actor's ``User`` row (SELECT FOR UPDATE), then inserts a ledger
+    row for this batch. Super Admin is exempt from the cap but still gets a ledger row.
+    """
+    if planned <= 0:
+        return None
+    # Serialize concurrent commits for this manager.
+    locked = db.execute(select(User).where(User.id == actor.id).with_for_update()).scalar_one()
+    assert locked.id == actor.id
+    settings = load_settings()
+    daily_cap = int(getattr(settings, "import_missing_inactive_daily_cap", 1000) or 0)
+    stamp = now()
+    if daily_cap > 0 and not is_admin(actor):
+        cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(hours=24))
+        prior = int(
+            db.scalar(
+                select(func.coalesce(func.sum(ImportMissingInactiveLedger.count), 0)).where(
+                    ImportMissingInactiveLedger.user_id == actor.id,
+                    ImportMissingInactiveLedger.created_at >= cutoff,
+                )
+            )
+            or 0
+        )
+        if prior + planned > daily_cap:
+            raise ServiceError(
+                f"Marking missing inactive would exceed your 24-hour cap "
+                f"({daily_cap}; already used {prior}). Super Admin only above the cap.",
+                403,
+                "mark_missing_inactive",
+            )
+    existing = db.scalar(
+        select(ImportMissingInactiveLedger).where(
+            ImportMissingInactiveLedger.batch_id == batch.id
+        )
+    )
+    if existing is not None:
+        existing.count = planned
+        existing.created_at = stamp
+        existing.user_id = actor.id
+        db.flush()
+        return existing
+    row = ImportMissingInactiveLedger(
+        user_id=actor.id,
+        batch_id=batch.id,
+        count=planned,
+        created_at=stamp,
+    )
+    db.add(row)
+    db.flush()
+    return row
 
 
 def _auto_approve_rows(db: Session, batch: VoterImportBatch) -> None:
@@ -233,35 +343,8 @@ def approve_batch(
                     403,
                     "mark_missing_inactive",
                 )
-        # Rolling 24h cumulative cap for Managers (Super Admin exempt).
-        daily_cap = int(getattr(settings, "import_missing_inactive_daily_cap", 1000) or 0)
-        if daily_cap > 0 and not is_admin(user):
-            from datetime import datetime, timedelta, timezone
-
-            from app.validation import dump_dt
-
-            cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(hours=24))
-            prior = int(
-                db.scalar(
-                    select(func.coalesce(func.sum(VoterImportBatch.count_missing), 0)).where(
-                        VoterImportBatch.reviewed_by == user.id,
-                        VoterImportBatch.mark_missing_inactive.is_(True),
-                        VoterImportBatch.reviewed_at >= cutoff,
-                        VoterImportBatch.status.in_(
-                            (STATUS_APPROVED, STATUS_COMMITTED, STATUS_ROLLED_BACK,
-                             STATUS_PARTIALLY_ROLLED_BACK)
-                        ),
-                    )
-                )
-                or 0
-            )
-            if prior + batch.count_missing > daily_cap:
-                raise ServiceError(
-                    f"Marking missing inactive would exceed your 24-hour cap "
-                    f"({daily_cap}; already used {prior}). Super Admin only above the cap.",
-                    403,
-                    "mark_missing_inactive",
-                )
+        # Daily rolling cap is enforced atomically at commit (ledger of rows actually
+        # marked inactive), not here against staged count_missing.
 
     stamp = now()
     batch = transition_batch(
@@ -408,6 +491,9 @@ def apply_commit_rows(
     )
     rev_iter = iter(rev_pool)
     conflicts = 0
+    planned_missing = _planned_missing_inactive(rows, batch)
+    ledger = _reserve_missing_daily_cap(db, batch, actor, planned_missing)
+    marked_inactive = 0
 
     for row in rows:
         if row.row_decision != ROW_APPROVED:
@@ -457,6 +543,7 @@ def apply_commit_rows(
             voter.updated_at = stamp
             voter.source_id = batch.source_id
             row.applied_revision = new_rev
+            marked_inactive += 1
             continue
 
         payload = decode_json(row.payload_json)
@@ -561,15 +648,23 @@ def apply_commit_rows(
             continue
         row.applied_revision = new_rev
 
+    if ledger is not None:
+        # Authoritative count = rows actually soft-deactivated this commit.
+        ledger.count = marked_inactive
     batch.count_conflict = conflicts
     return conflicts
 
 
 def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
+    """Apply an approved batch. On apply failure the batch stays ``approved`` (retryable).
+
+    See module docstring for revision-allocation recovery notes.
+    """
     batch = get_batch(db, batch_id)
     ensure_can_review(user, batch)
     if is_scrubbed_batch(db, batch):
         raise ServiceError(SCRUBBED_COMMIT_MESSAGE, 409, "scrubbed")
+    # Recovery: approved batch left after a failed apply is retried here as usual.
     rows = list(
         db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
     )
@@ -593,6 +688,7 @@ def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
         apply_commit_rows(db, batch, actor=user, revisions=rev_pool)
         db.commit()
     except Exception:
+        # Roll back APPROVED→COMMITTED; batch remains approved for a later retry.
         db.rollback()
         raise
     db.refresh(batch)

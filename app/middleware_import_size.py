@@ -50,6 +50,7 @@ class ImportUploadSizeLimitMiddleware:
                 return
 
         received = 0
+        response_started = False
 
         async def limited_receive() -> Message:
             nonlocal received
@@ -61,10 +62,18 @@ class ImportUploadSizeLimitMiddleware:
                     raise ImportUploadTooLarge()
             return message
 
+        async def tracking_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
         try:
-            await self.app(scope, limited_receive, send)
+            await self.app(scope, limited_receive, tracking_send)
         except ImportUploadTooLarge:
-            await self._send_413(send)
+            # Never start a second response if the app already began one.
+            if not response_started:
+                await self._send_413(send)
 
     async def _send_413(self, send: Send) -> None:
         body = b'{"detail":"Upload larger than 5 MB"}'

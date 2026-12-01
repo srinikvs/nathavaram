@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from tests.conftest import csrf_from_page, make_user, voter_payload
+from tests.csrf_helpers import install_csrf_bearer_isolation
 
 ADMIN = {"username": "admin", "password": "admin-pass-123"}
 
 
 def _cookie_login(ctx, credentials: dict | None = None) -> str:
     """Sign in with a cookie only and return the CSRF token the server issued."""
+    install_csrf_bearer_isolation(ctx.client)
     ctx.client.cookies.clear()
     response = ctx.client.post("/api/auth/login", json=credentials or ADMIN)
     assert response.status_code == 200, response.text
@@ -136,6 +138,7 @@ def test_login_is_exempt_even_with_a_stale_cookie(ctx):
 
 
 def test_html_forms_include_the_token_and_enforce_it(ctx):
+    install_csrf_bearer_isolation(ctx.client)
     ctx.client.cookies.clear()
     signed = ctx.client.post(
         "/login", data={**ADMIN, "next": "/voters"}, follow_redirects=False
@@ -171,6 +174,7 @@ def test_html_forms_include_the_token_and_enforce_it(ctx):
 
 
 def test_multipart_import_form_is_checked(ctx):
+    install_csrf_bearer_isolation(ctx.client)
     ctx.client.cookies.clear()
     ctx.client.post("/login", data=ADMIN, follow_redirects=False)
     token = csrf_from_page(ctx.client.get("/import/legacy").text)
@@ -179,6 +183,12 @@ def test_multipart_import_form_is_checked(ctx):
     files = {"file": ("fake.csv", f"{header}\n{row}\n".encode("utf-8"), "text/csv")}
 
     assert ctx.client.post("/import/legacy", files=files).status_code == 403
-    ok = ctx.client.post("/import/legacy", data={"csrf_token": token}, files=files)
-    assert ok.status_code == 200
-    assert "1 imported" in ok.text
+    ok = ctx.client.post(
+        "/import/legacy",
+        data={"csrf_token": token},
+        files=files,
+        follow_redirects=False,
+    )
+    assert ok.status_code == 303
+    assert ok.headers["location"].startswith("/imports/")
+    assert ctx.client.get("/api/voters/ZZZ0000400", headers=ctx.auth).status_code == 200

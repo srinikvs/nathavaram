@@ -16,7 +16,7 @@
   <label for="status">Status</label>
   <select id="status" name="status" onchange="this.form.submit()">
     <option value="">All</option>
-    {% for s in ['pending','approved','rejected','committed','rolled_back','partially_rolled_back'] %}
+    {% for s in ['pending','approved','rejected','committed','rolled_back','partially_rolled_back','expired'] %}
     <option value="{{ s }}" {% if status_filter == s %}selected{% endif %}>{{ s }}</option>
     {% endfor %}
   </select>

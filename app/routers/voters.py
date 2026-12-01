@@ -242,66 +242,89 @@ def export_xlsx(
     )
 
 
+def _imported_count(batch) -> int:
+    """Count applied/applicable rows; omit deleted_existing unless restore_deleted is set."""
+    imported = (batch.count_new or 0) + (batch.count_matched_changed or 0)
+    if batch.restore_deleted:
+        imported += batch.count_deleted_existing or 0
+    return imported
+
+
 def _stage_api_import(
     db: Session, user: User, *, filename: str, content: bytes
 ) -> ImportReport | JSONResponse:
     """Honor the Full-import approval gate on every API path.
 
-    Approval on → stage_import (202 pending batch with ImportReport keys).
-    Approval off → legacy insert-only impex write (admin/manager auto-commit paths).
+    Always goes through ``stage_import`` (same apply rules as web/legacy):
+    * Approval on → 202 pending batch.
+    * Approval off → Manager/Admin auto-commit; User stages as pending.
     """
     from sqlalchemy import select
 
     from app.models import VoterImportRow
-    from app.schemas import ImportErrorItem
-    from app.services.impex import import_upload
+    from app.schemas import ImportErrorItem, ImportReport
 
-    if import_svc.approval_required(import_svc.TYPE_FULL):
-        batch = import_svc.stage_import(
-            db,
-            user,
-            import_type=import_svc.TYPE_FULL,
-            filename=filename,
-            payload=content,
-            source_id=source_for(user),
-            clear_blanks=False,
+    batch = import_svc.stage_import(
+        db,
+        user,
+        import_type=import_svc.TYPE_FULL,
+        filename=filename,
+        payload=content,
+        source_id=source_for(user),
+        clear_blanks=False,
+    )
+    summary = import_svc.batch_summary(batch)
+    imported = _imported_count(batch)
+    skipped = (
+        (batch.count_invalid or 0)
+        + (batch.count_duplicate or 0)
+        + (batch.count_conflict or 0)
+        + (batch.count_matched_unchanged or 0)
+    )
+    errors: list[dict] = []
+    for row in db.scalars(
+        select(VoterImportRow).where(
+            VoterImportRow.batch_id == batch.id,
+            VoterImportRow.classification.in_(
+                [import_svc.CLASS_INVALID, import_svc.CLASS_DUPLICATE]
+            ),
         )
-        summary = import_svc.batch_summary(batch)
-        imported = (
-            batch.count_new + batch.count_matched_changed + batch.count_deleted_existing
+    ).all():
+        reason = row.invalid_reason or row.classification
+        field = None
+        message = reason
+        if isinstance(reason, str) and reason.startswith("invalid_field:"):
+            field = reason.split(":", 1)[1] or None
+            message = reason
+        elif row.voter_id:
+            field = "VoterId"
+        errors.append(
+            ImportErrorItem(
+                row=row.row_number,
+                field=field,
+                message=message,
+            ).model_dump()
         )
-        skipped = batch.count_invalid + batch.count_duplicate + batch.count_conflict
-        errors: list[dict] = []
-        for row in db.scalars(
-            select(VoterImportRow).where(
-                VoterImportRow.batch_id == batch.id,
-                VoterImportRow.classification.in_(
-                    [import_svc.CLASS_INVALID, import_svc.CLASS_DUPLICATE]
-                ),
-            )
-        ).all():
-            errors.append(
-                ImportErrorItem(
-                    row=row.row_number,
-                    field="VoterId" if row.voter_id else None,
-                    message=row.invalid_reason or row.classification,
-                ).model_dump()
-            )
-        # Approval-on path always stages (never auto-commits); approval-off uses impex below.
-        return JSONResponse(
-            {
-                "status": batch.status,
-                "batch_id": batch.id,
-                "detail": "Import staged pending approval",
-                "rows_read": batch.total_rows,
-                "imported": imported,
-                "skipped": skipped,
-                "errors": errors,
-                **summary,
-            },
-            status_code=202,
+    if batch.status == import_svc.STATUS_COMMITTED:
+        return ImportReport(
+            rows_read=batch.total_rows or 0,
+            imported=imported,
+            skipped=skipped,
+            errors=[ImportErrorItem(**e) for e in errors],
         )
-    return import_upload(db, filename, content, source_for(user))
+    return JSONResponse(
+        {
+            "status": batch.status,
+            "batch_id": batch.id,
+            "detail": "Import staged pending approval",
+            "rows_read": batch.total_rows,
+            "imported": imported,
+            "skipped": skipped,
+            "errors": errors,
+            **summary,
+        },
+        status_code=202,
+    )
 
 
 @router.post("/import.csv")

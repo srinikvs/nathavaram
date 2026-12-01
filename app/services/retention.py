@@ -127,6 +127,9 @@ def scrub_change_requests_for_voters(
 
 def _hash_or_clear_filename(filename: str | None, hash_salt: str | None) -> str:
     name = (filename or "upload").strip() or "upload"
+    # Idempotent: never re-hash an already-scrubbed filename.
+    if name.startswith("scrubbed-") or name == "scrubbed.csv":
+        return name
     if hash_salt:
         digest = hash_voter_id_for_retention(name, hash_salt)
         return f"scrubbed-{digest[2:10]}.csv" if digest.startswith("h:") else "scrubbed.csv"
@@ -145,18 +148,14 @@ def _scrub_rollback_skipped_json(
         return None
     if not isinstance(data, list):
         return None
-    from app.services.voter_imports.constants import truncate_voter_id
-
     cleaned: list[dict] = []
     for item in data:
         if not isinstance(item, dict):
             continue
         vid = item.get("voter_id")
         if isinstance(vid, str) and vid and not vid.startswith(HASHED_VOTER_ID_PREFIX):
-            if hash_salt:
-                vid = hash_voter_id_for_retention(vid, hash_salt)
-            else:
-                vid = truncate_voter_id(vid)
+            # Hash only — never store a truncated EPIC prefix in rollback_skipped_json.
+            vid = hash_voter_id_for_retention(vid, hash_salt) if hash_salt else None
         entry = {k: v for k, v in item.items() if k != "voter_id"}
         entry["voter_id"] = vid
         # Prefer reason codes; drop free-text that might embed EPICs.
@@ -417,6 +416,7 @@ def scrub_expired_import_batches(
                 .where(
                     VoterImportBatch.id > after_id,
                     VoterImportBatch.status.in_(tuple(IMPORT_DECIDED_STATUSES)),
+                    VoterImportBatch.retention_scrubbed.is_(False),
                     func.coalesce(
                         VoterImportBatch.rolled_back_at,
                         VoterImportBatch.committed_at,
@@ -432,6 +432,7 @@ def scrub_expired_import_batches(
         if not batches:
             break
         batch_scrubbed = 0
+        page_touched = False
         for batch in batches:
             after_id = batch.id
             rows = list(
@@ -478,7 +479,9 @@ def scrub_expired_import_batches(
             if touched:
                 batch.review_note = None
                 batch.retention_scrubbed = True
-        if batch_scrubbed:
+                page_touched = True
+        # Always persist row-level changes (including hash-only / reason clears).
+        if page_touched:
             db.commit()
             count += batch_scrubbed
         if len(batches) < RETENTION_SCRUB_BATCH:

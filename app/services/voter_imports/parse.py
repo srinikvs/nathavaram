@@ -163,14 +163,19 @@ def field_diff(
     fields: list[str] | None,
     clear_blanks: bool,
     supplied_keys: set[str] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """field → {existing, imported} for values that would change after VoterWrite normalize."""
+) -> dict[str, dict[str, Any]] | None:
+    """field → {existing, imported} for values that would change after VoterWrite normalize.
+
+    Returns ``None`` when ``after`` cannot be normalized — callers must classify invalid
+    rather than comparing raw values (avoids spurious matched_changed).
+    """
     watch = fields if fields is not None else [f for f in DATA_FIELDS if f != "voter_id"]
-    before = normalize_compare_snapshot(before or {})
+    before_norm = normalize_compare_snapshot(before or {})
+    if before_norm is None:
+        before_norm = {}
     after_norm = normalize_compare_snapshot(after)
-    # Prefer already-validated after values when normalize fails on sparse payloads.
-    if not after_norm and after:
-        after_norm = after
+    if after_norm is None:
+        return None
     present = supplied_keys
     diffs: dict[str, dict[str, Any]] = {}
     for field in watch:
@@ -180,14 +185,14 @@ def field_diff(
             continue
         if fields is not None and field not in (present or after):
             continue
-        imported = after_norm.get(field, after.get(field))
+        imported = after_norm.get(field)
         blank = imported is None or imported == ""
-        if blank and not clear_blanks and before:
+        if blank and not clear_blanks and before_norm:
             continue
         # Absent column (not in file): never treat as a change unless clear_blanks.
         if present is not None and field not in present:
             continue
-        existing = before.get(field)
+        existing = before_norm.get(field)
         if existing != imported:
             if field == "is_local" and existing is not None and imported is not None:
                 if bool(existing) == bool(imported):
@@ -214,8 +219,12 @@ def validate_write(payload: dict[str, Any]) -> tuple[VoterWrite | None, str | No
         return None, msg
 
 
-def normalize_compare_snapshot(data: dict[str, Any]) -> dict[str, Any]:
-    """Run values through VoterWrite rules so staging comparisons match stored forms."""
+def normalize_compare_snapshot(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Run values through VoterWrite rules so staging comparisons match stored forms.
+
+    Returns ``None`` when validation fails — never fall back to raw values (that caused
+    spurious matched_changed rows).
+    """
     # Ensure required keys for validation; use placeholders then drop if not in input.
     probe = {**data}
     if "voter_id" not in probe or not probe.get("voter_id"):
@@ -224,7 +233,7 @@ def normalize_compare_snapshot(data: dict[str, Any]) -> dict[str, Any]:
         probe["first_name"] = "Placeholder"
     parsed, err = validate_write(probe)
     if err or parsed is None:
-        return data
+        return None
     out = {f: getattr(parsed, f) for f in DATA_FIELDS}
     # Keep only keys that were present (or voter_id/first_name placeholders).
     return {k: out[k] for k in data if k in out}

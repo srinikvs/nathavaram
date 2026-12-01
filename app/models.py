@@ -495,3 +495,18 @@ class VoterImportRow(Base):
     row_decision: Mapped[str | None] = mapped_column(String(16))
     before_revision: Mapped[int | None] = mapped_column(Integer)
     applied_revision: Mapped[int | None] = mapped_column(Integer)
+
+
+class ImportMissingInactiveLedger(Base):
+    """Authoritative count of missing voters soft-deactivated at commit (Manager daily cap)."""
+
+    __tablename__ = "import_missing_inactive_ledger"
+    __table_args__ = (
+        UniqueConstraint("batch_id", name="uq_import_missing_ledger_batch"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    batch_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    count: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False, index=True)

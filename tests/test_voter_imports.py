@@ -26,6 +26,15 @@ APPROVAL_ON = __import__("types").SimpleNamespace(
     import_approval_full=True,
     import_approval_partial=True,
     import_missing_inactive_cap=500,
+    import_missing_inactive_daily_cap=1000,
+    import_scope_max_voters=20_000,
+)
+APPROVAL_OFF = __import__("types").SimpleNamespace(
+    import_approval_full=False,
+    import_approval_partial=False,
+    import_missing_inactive_cap=500,
+    import_missing_inactive_daily_cap=1000,
+    import_scope_max_voters=20_000,
 )
 
 
@@ -2207,7 +2216,8 @@ def test_user_import_detail_matches_api_visibility(ctx):
     assert "0510" in page.text or "****" in page.text or "masked" in page.text.lower() or "510" in page.text
 
 
-def test_missing_inactive_daily_cap_blocks_manager(ctx, monkeypatch):
+def test_missing_inactive_daily_cap_blocks_manager_at_commit(ctx, monkeypatch):
+    """Daily cap is enforced at commit against rows actually marked inactive (ledger)."""
     monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_DAILY_CAP", "1")
     monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP", "500")
     from app.config import load_settings
@@ -2216,7 +2226,6 @@ def test_missing_inactive_daily_cap_blocks_manager(ctx, monkeypatch):
 
     make_user(ctx, MANAGER, MANAGER_PW, role="manager")
     make_user(ctx, USER, USER_PW, role="user")
-    # Seed a few live voters in a village scope.
     for i in range(3):
         assert (
             ctx.client.post(
@@ -2236,7 +2245,6 @@ def test_missing_inactive_daily_cap_blocks_manager(ctx, monkeypatch):
         user = _user(db, USER)
         manager = _user(db, MANAGER)
         admin = _user(db, "admin")
-        # File contains only one of the three → two missing.
         batch = import_svc.stage_import(
             db,
             user,
@@ -2249,17 +2257,8 @@ def test_missing_inactive_daily_cap_blocks_manager(ctx, monkeypatch):
             settings=APPROVAL_ON,
         )
         assert batch.count_missing == 2
-        with pytest.raises(ServiceError) as exc:
-            import_svc.approve_batch(
-                db,
-                batch.id,
-                manager,
-                mark_missing_inactive=True,
-                missing_confirm_count=2,
-            )
-        assert exc.value.status_code == 403
-        assert "24-hour" in exc.value.message or "cap" in exc.value.message.lower()
-        # Super Admin may still approve.
+        # Per-approve 10% safety cap still blocks Manager for 2-of-3; Admin approves,
+        # then Manager hits the rolling daily ledger cap at commit.
         import_svc.approve_batch(
             db,
             batch.id,
@@ -2267,7 +2266,14 @@ def test_missing_inactive_daily_cap_blocks_manager(ctx, monkeypatch):
             mark_missing_inactive=True,
             missing_confirm_count=2,
         )
+        with pytest.raises(ServiceError) as exc:
+            import_svc.commit_batch(db, batch.id, manager)
+        assert exc.value.status_code == 403
+        assert "24-hour" in exc.value.message or "cap" in exc.value.message.lower()
         assert db.get(VoterImportBatch, batch.id).status == "approved"
+        # Super Admin may still commit.
+        import_svc.commit_batch(db, batch.id, admin)
+        assert db.get(VoterImportBatch, batch.id).status == "committed"
     finally:
         db.close()
         if hasattr(load_settings, "cache_clear"):
@@ -2324,3 +2330,403 @@ def test_default_approval_gates_stage_without_commit(ctx):
         assert db.get(Voter, "ZZZ2000710") is None
     finally:
         db.close()
+
+
+def test_restore_soft_deleted_blank_is_local_does_not_flip(ctx):
+    """HIGH#1: blank is_local on restore must not overwrite Non-Local → Local."""
+    created = ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(
+            voter_id="ZZZ2000800",
+            first_name="SoftLocal",
+            is_local=False,
+            party="TDP",
+        ),
+    )
+    assert created.status_code == 201, created.text
+    assert ctx.client.delete("/api/voters/ZZZ2000800", headers=ctx.auth).status_code == 200
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        admin = _user(db, "admin")
+        # Blank Local/Non-Local in file; clear_blanks=False (default).
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="restore-blank-local.csv",
+            payload=_csv(
+                [_row("ZZZ2000800", FirstName="SoftLocal", **{"Local/Non-Local": ""})]
+            ),
+            source_id="test",
+            clear_blanks=False,
+            settings=APPROVAL_ON,
+        )
+        row = db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+        ).one()
+        assert row.classification == "deleted_existing"
+        payload = __import__("json").loads(row.payload_json)
+        assert "is_local" not in payload
+        import_svc.approve_batch(db, batch.id, admin, restore_deleted=True)
+        import_svc.commit_batch(db, batch.id, admin)
+        live = db.get(Voter, "ZZZ2000800")
+        assert live.deleted_at is None
+        assert live.is_local is False  # still Non-Local
+    finally:
+        db.close()
+
+
+def test_concurrent_missing_daily_cap_at_commit(ctx, monkeypatch):
+    """MEDIUM#4: concurrent commits cannot both exceed the Manager daily ledger cap."""
+    import threading
+
+    from sqlalchemy.exc import OperationalError
+
+    monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_DAILY_CAP", "1")
+    monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP", "500")
+    from app.config import load_settings
+
+    if hasattr(load_settings, "cache_clear"):
+        load_settings.cache_clear()
+
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    make_user(ctx, USER, USER_PW, role="user")
+    # Two disjoint scopes, one missing each → planned=1 per batch; cap=1 total.
+    for vid, village in (("ZZZ2000810", "CapA"), ("ZZZ2000811", "CapB")):
+        assert (
+            ctx.client.post(
+                "/api/voters",
+                headers=ctx.auth,
+                json=voter_payload(voter_id=vid, first_name="C", village=village),
+            ).status_code
+            in (200, 201)
+        )
+        # Extra live voter in each village so scope has a missing row when file is empty-ish.
+        assert (
+            ctx.client.post(
+                "/api/voters",
+                headers=ctx.auth,
+                json=voter_payload(
+                    voter_id=vid.replace("810", "820").replace("811", "821"),
+                    first_name="Keep",
+                    village=village,
+                ),
+            ).status_code
+            in (200, 201)
+        )
+
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        manager = _user(db, MANAGER)
+        batch_ids = []
+        for keep_id, village in (("ZZZ2000820", "CapA"), ("ZZZ2000821", "CapB")):
+            batch = import_svc.stage_import(
+                db,
+                user,
+                import_type="full",
+                filename=f"{village}.csv",
+                payload=_csv([_row(keep_id, FirstName="Keep", Village=village)]),
+                source_id="test",
+                explicit_scope={"village": village},
+                scope_confirmed=True,
+                settings=APPROVAL_ON,
+            )
+            assert batch.count_missing == 1
+            import_svc.approve_batch(
+                db,
+                batch.id,
+                manager,
+                mark_missing_inactive=True,
+                missing_confirm_count=1,
+            )
+            batch_ids.append(batch.id)
+        manager_id = manager.id
+    finally:
+        db.close()
+
+    barrier = threading.Barrier(2)
+    outcomes: list[str | int] = []
+    lock = threading.Lock()
+
+    def _commit(batch_id: int):
+        barrier.wait(timeout=5)
+        last_lock = None
+        for attempt in range(8):
+            s = database.SessionLocal()
+            try:
+                from app.models import User
+
+                actor = s.get(User, manager_id)
+                try:
+                    import_svc.commit_batch(s, batch_id, actor)
+                    with lock:
+                        outcomes.append("ok")
+                    return
+                except ServiceError as exc:
+                    with lock:
+                        outcomes.append(exc.status_code)
+                    return
+                except OperationalError as exc:
+                    last_lock = exc
+                    if "locked" not in str(exc).lower():
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            finally:
+                s.close()
+        raise last_lock  # pragma: no cover
+
+    threads = [threading.Thread(target=_commit, args=(bid,)) for bid in batch_ids]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert outcomes.count("ok") == 1
+    assert outcomes.count(403) == 1
+    if hasattr(load_settings, "cache_clear"):
+        load_settings.cache_clear()
+
+
+def test_gate_off_auto_commit_all_paths_user_stages(ctx, monkeypatch):
+    """MEDIUM#5: gate off → Manager/Admin auto-commit on API/legacy/web; User always stages."""
+    monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_FULL", "false")
+    from app.config import load_settings
+
+    if hasattr(load_settings, "cache_clear"):
+        load_settings.cache_clear()
+
+    make_user(ctx, USER, USER_PW, role="user")
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+
+    # API admin (gate off) auto-commits.
+    api = ctx.client.post(
+        "/api/voters/import.csv",
+        headers=ctx.auth,
+        files={
+            "file": (
+                "a.csv",
+                _csv([_row("ZZZ2000830", FirstName="ApiAuto")]),
+                "text/csv",
+            )
+        },
+    )
+    assert api.status_code == 200, api.text
+    body = api.json()
+    assert body["imported"] >= 1
+    assert ctx.client.get("/api/voters/ZZZ2000830", headers=ctx.auth).status_code == 200
+
+    # stage_import User always pending even when gate off.
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="user.csv",
+            payload=_csv([_row("ZZZ2000831", FirstName="UserStage")]),
+            source_id="test",
+            settings=APPROVAL_OFF,
+        )
+        assert batch.status == "pending"
+        assert db.get(Voter, "ZZZ2000831") is None
+    finally:
+        db.close()
+
+    # Legacy POST redirects to batch; admin auto-commits when gate off.
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": "admin", "password": "admin-pass-123"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    token = csrf_from_page(ctx.client.get("/import/legacy").text)
+    legacy = ctx.client.post(
+        "/import/legacy",
+        data={"csrf_token": token},
+        files={
+            "file": (
+                "l.csv",
+                _csv([_row("ZZZ2000832", FirstName="LegacyAuto")]),
+                "text/csv",
+            )
+        },
+        follow_redirects=False,
+    )
+    assert legacy.status_code == 303
+    assert legacy.headers["location"].startswith("/imports/")
+    bid = int(legacy.headers["location"].rstrip("/").split("/")[-1])
+    db = database.SessionLocal()
+    try:
+        assert db.get(VoterImportBatch, bid).status == "committed"
+        assert db.get(Voter, "ZZZ2000832") is not None
+    finally:
+        db.close()
+
+    # POST /import same semantics.
+    token = csrf_from_page(ctx.client.get("/imports/new").text)
+    web = ctx.client.post(
+        "/import",
+        data={"csrf_token": token, "import_type": "full"},
+        files={
+            "file": (
+                "w.csv",
+                _csv([_row("ZZZ2000833", FirstName="WebAuto")]),
+                "text/csv",
+            )
+        },
+        follow_redirects=False,
+    )
+    assert web.status_code == 303
+    wbid = int(web.headers["location"].rstrip("/").split("/")[-1])
+    db = database.SessionLocal()
+    try:
+        assert db.get(VoterImportBatch, wbid).status == "committed"
+        assert db.get(Voter, "ZZZ2000833") is not None
+    finally:
+        db.close()
+    if hasattr(load_settings, "cache_clear"):
+        load_settings.cache_clear()
+
+
+def test_api_imported_omits_deleted_existing_unless_restore(ctx, monkeypatch):
+    """MEDIUM#6: API imported count excludes deleted_existing unless restore_deleted."""
+    monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_FULL", "true")
+    assert (
+        ctx.client.post(
+            "/api/voters",
+            headers=ctx.auth,
+            json=voter_payload(voter_id="ZZZ2000840", first_name="Del"),
+        ).status_code
+        == 201
+    )
+    assert ctx.client.delete("/api/voters/ZZZ2000840", headers=ctx.auth).status_code == 200
+    payload = _csv(
+        [
+            _row("ZZZ2000840", FirstName="Del"),
+            _row("ZZZ2000841", FirstName="BrandNew"),
+        ]
+    )
+    api = ctx.client.post(
+        "/api/voters/import.csv",
+        headers=ctx.auth,
+        files={"file": ("d.csv", payload, "text/csv")},
+    )
+    assert api.status_code == 202, api.text
+    body = api.json()
+    assert body["count_deleted_existing"] == 1
+    assert body["count_new"] == 1
+    # deleted_existing not counted in imported without restore_deleted.
+    assert body["imported"] == 1
+
+
+def test_xlsx_zip_bomb_rejected_by_stream_guard(ctx, monkeypatch):
+    """MEDIUM#7: zip-bomb with tiny compressed / huge declared size is rejected while streaming."""
+    import struct
+    import zlib
+
+    monkeypatch.setattr("app.services.impex.XLSX_UNPACKED_LIMIT", 1024)
+
+    # Build a minimal ZIP with one stored entry whose compressed stream expands past the limit.
+    # Use DEFLATE with a highly compressible payload so the upload stays small.
+    raw = b"A" * 50_000
+    compressed = zlib.compress(raw, 9)[2:-4]  # raw deflate stream (strip zlib wrapper)
+
+    def _u32(n: int) -> bytes:
+        return struct.pack("<I", n)
+
+    def _u16(n: int) -> bytes:
+        return struct.pack("<H", n)
+
+    name = b"xl/big.bin"
+    # Local file header with lied file_size (small) — guard must not trust it.
+    local = (
+        b"PK\x03\x04"
+        + _u16(20)
+        + _u16(0)
+        + _u16(8)  # deflate
+        + _u16(0)
+        + _u16(0)
+        + _u32(0)  # crc placeholder
+        + _u32(len(compressed))
+        + _u32(100)  # lied uncompressed size in header
+        + _u16(len(name))
+        + _u16(0)
+        + name
+        + compressed
+    )
+    # Central directory
+    crc = zlib.crc32(raw) & 0xFFFFFFFF
+    central = (
+        b"PK\x01\x02"
+        + _u16(20)
+        + _u16(20)
+        + _u16(0)
+        + _u16(8)
+        + _u16(0)
+        + _u16(0)
+        + _u32(crc)
+        + _u32(len(compressed))
+        + _u32(len(raw))  # real size in central dir — still must stream-check
+        + _u16(len(name))
+        + _u16(0)
+        + _u16(0)
+        + _u16(0)
+        + _u16(0)
+        + _u32(0)
+        + _u32(0)
+        + name
+    )
+    end = (
+        b"PK\x05\x06"
+        + _u16(0)
+        + _u16(0)
+        + _u16(1)
+        + _u16(1)
+        + _u32(len(central))
+        + _u32(len(local))
+        + _u16(0)
+    )
+    bomb = local + central + end
+    from app.services.impex import ImportRejected, _assert_xlsx_unpacked_safe
+
+    with pytest.raises(ImportRejected) as exc:
+        _assert_xlsx_unpacked_safe(bomb)
+    assert "too large" in exc.value.message.lower()
+
+
+def test_normalize_compare_snapshot_invalid_is_not_raw_fallback():
+    """MEDIUM#8: validate_write failure → None (no raw fallback / spurious matched_changed)."""
+    from app.services.voter_imports.parse import field_diff, normalize_compare_snapshot
+
+    assert normalize_compare_snapshot({"age": "not-a-number", "first_name": "X"}) is None
+    diffs = field_diff(
+        {"age": 40, "first_name": "A"},
+        {"age": "nope", "first_name": "A", "voter_id": "ZZZ2000850"},
+        fields=None,
+        clear_blanks=False,
+        supplied_keys={"age", "first_name"},
+    )
+    assert diffs is None
+
+
+def test_imports_list_status_filter_includes_expired(ctx):
+    """LOW#14: expired is a selectable status filter on /imports."""
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": "admin", "password": "admin-pass-123"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    page = ctx.client.get("/imports")
+    assert page.status_code == 200
+    assert 'value="expired"' in page.text

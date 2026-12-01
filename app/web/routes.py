@@ -26,7 +26,6 @@ from app.schemas import PasswordChange, ResetPassword, UserCreate, VoterSearch, 
 from app.security import create_access_token
 from app.services.impex import (
     ImportRejected,
-    import_upload,
     oversize_message,
     sample_xlsx_bytes,
     voters_to_csv,
@@ -947,7 +946,10 @@ def import_form(request: Request, user=Depends(web_user)):
 
 @router.post("/import/legacy")
 async def import_submit(request: Request, db: Session = Depends(get_db), user=Depends(web_user)):
-    """Honor NATHAVARAM_IMPORT_APPROVAL_FULL: stage when on; insert-only impex when off."""
+    """Same gate semantics as ``/import`` and the API: always ``stage_import``.
+
+    Approval off → Manager/Admin auto-commit; User stages. Approval on → always pending.
+    """
     from app.services import voter_imports as import_svc
 
     if not is_admin(user):
@@ -967,18 +969,16 @@ async def import_submit(request: Request, db: Session = Depends(get_db), user=De
         from app.web.import_routes import read_upload_limited
 
         content = await read_upload_limited(upload)
-        if import_svc.approval_required(import_svc.TYPE_FULL):
-            batch = import_svc.stage_import(
-                db,
-                user,
-                import_type=import_svc.TYPE_FULL,
-                filename=filename,
-                payload=content,
-                source_id=source_for(user),
-                clear_blanks=clear_blanks,
-            )
-            return RedirectResponse(f"/imports/{batch.id}", status_code=303)
-        report = import_upload(db, filename, content, source_for(user))
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type=import_svc.TYPE_FULL,
+            filename=filename,
+            payload=content,
+            source_id=source_for(user),
+            clear_blanks=clear_blanks,
+        )
+        return RedirectResponse(f"/imports/{batch.id}", status_code=303)
     except ImportRejected as exc:
         status = 413 if "larger than" in exc.message.lower() else 400
         return render(
@@ -994,7 +994,6 @@ async def import_submit(request: Request, db: Session = Depends(get_db), user=De
             {"user": user, "report": None, "error": exc.message},
             status_code=exc.status_code,
         )
-    return render(request, "import.html", {"user": user, "report": report, "error": None})
 
 
 @router.get("/sample.csv")
