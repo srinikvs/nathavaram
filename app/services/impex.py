@@ -1,7 +1,8 @@
 """CSV/Excel read helpers for staged imports, plus CSV and Excel export.
 
-Direct voter writes (legacy ``import_csv`` / ``import_upload``) were removed — every
-import path must go through ``stage_import``.
+Write paths go through ``stage_import``. Thin ``import_csv`` / ``import_xlsx`` /
+``import_upload`` wrappers remain for deploy/seed scripts that still call the
+pre-approval signatures.
 """
 
 from __future__ import annotations
@@ -14,9 +15,12 @@ from decimal import Decimal
 from pathlib import Path, PurePath
 
 from openpyxl import Workbook, load_workbook
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from app.constants import CSV_HEADERS, IMPORT_ROW_LIMIT, VOTER_COLUMNS
-from app.models import Voter
+from app.constants import CSV_HEADERS, IMPORT_ROW_LIMIT, ROLE_ADMIN, ROLE_MANAGER, VOTER_COLUMNS
+from app.models import User, Voter
+from app.schemas import ImportErrorItem, ImportReport
 from app.validation import csv_safe, local_label
 
 
@@ -53,6 +57,155 @@ def _decode(payload: bytes) -> str:
         return payload.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ImportRejected("CSV must be UTF-8 so Telugu text is preserved.") from exc
+
+
+def _seed_actor(db: Session) -> User:
+    """Prefer a Super Admin, else Manager — first-run seed creates the admin first."""
+    user = db.scalar(
+        select(User).where(User.role == ROLE_ADMIN, User.deleted_at.is_(None)).order_by(User.id)
+    )
+    if user is None:
+        user = db.scalar(
+            select(User)
+            .where(User.role == ROLE_MANAGER, User.deleted_at.is_(None))
+            .order_by(User.id)
+        )
+    if user is None:
+        raise RuntimeError(
+            "import_csv requires an admin or manager user; seed ADMIN_USERNAME first"
+        )
+    return user
+
+
+def _ensure_import_hash_salt() -> None:
+    from app.config import load_settings
+    from app.services.retention import retention_hmac_key
+    from app.services.voter_imports.constants import (
+        configure_import_hash_salt,
+        require_import_hash_salt,
+    )
+
+    try:
+        require_import_hash_salt()
+    except RuntimeError:
+        settings = load_settings()
+        configure_import_hash_salt(
+            retention_hmac_key(
+                secret_key=settings.secret_key,
+                retention_hash_key=getattr(settings, "retention_hash_key", None),
+            )
+        )
+
+
+def _gate_off_settings():
+    """Force approval gates off so seed/compat callers auto-commit."""
+    from app.config import load_settings
+
+    settings = load_settings()
+    return settings.model_copy(
+        update={"import_approval_full": False, "import_approval_partial": False}
+    )
+
+
+def _report_from_batch(db: Session, batch) -> ImportReport:
+    from app.models import VoterImportRow
+    from app.services import voter_imports as import_svc
+
+    imported = (batch.count_new or 0) + (batch.count_matched_changed or 0)
+    if batch.restore_deleted:
+        imported += batch.count_deleted_existing or 0
+    skipped = (
+        (batch.count_invalid or 0)
+        + (batch.count_duplicate or 0)
+        + (batch.count_conflict or 0)
+        + (batch.count_matched_unchanged or 0)
+    )
+    errors: list[ImportErrorItem] = []
+    for row in db.scalars(
+        select(VoterImportRow).where(
+            VoterImportRow.batch_id == batch.id,
+            VoterImportRow.classification.in_(
+                [import_svc.CLASS_INVALID, import_svc.CLASS_DUPLICATE]
+            ),
+        )
+    ).all():
+        reason = row.invalid_reason or row.classification
+        field = None
+        message = reason
+        if isinstance(reason, str) and reason.startswith("invalid_field:"):
+            field = reason.split(":", 1)[1] or None
+        elif row.voter_id:
+            field = "VoterId"
+        errors.append(ImportErrorItem(row=row.row_number, field=field, message=message))
+    return ImportReport(
+        rows_read=batch.total_rows or 0,
+        imported=imported,
+        skipped=skipped,
+        errors=errors,
+    )
+
+
+def _stage_commit_import(
+    db: Session,
+    *,
+    filename: str,
+    payload: bytes,
+    source_id: str,
+) -> ImportReport:
+    """Stage a Full import with blanks-never-overwrite and auto-commit (gate forced off)."""
+    from app.services import voter_imports as import_svc
+
+    _ensure_import_hash_salt()
+    actor = _seed_actor(db)
+    batch = import_svc.stage_import(
+        db,
+        actor,
+        import_type=import_svc.TYPE_FULL,
+        filename=filename,
+        payload=payload,
+        source_id=source_id,
+        clear_blanks=False,
+        settings=_gate_off_settings(),
+    )
+    if batch.status != import_svc.STATUS_COMMITTED:
+        raise RuntimeError(
+            f"Compatibility import did not auto-commit (status={batch.status!r})"
+        )
+    return _report_from_batch(db, batch)
+
+
+def import_csv(db: Session, payload: bytes, source_id: str) -> ImportReport:
+    """Seed/deploy compatibility: stage + auto-commit a Full CSV (no direct writes).
+
+    Signature matches the pre-approval writer:
+    ``import_csv(db: Session, payload: bytes, source_id: str) -> ImportReport``.
+    """
+    return _stage_commit_import(
+        db, filename="upload.csv", payload=payload, source_id=source_id
+    )
+
+
+def import_xlsx(db: Session, payload: bytes, source_id: str) -> ImportReport:
+    """Compatibility wrapper: stage + auto-commit the first sheet of an .xlsx."""
+    return _stage_commit_import(
+        db, filename="upload.xlsx", payload=payload, source_id=source_id
+    )
+
+
+def import_upload(
+    db: Session, filename: str, payload: bytes, source_id: str, only: str | None = None
+) -> ImportReport:
+    """Compatibility wrapper: choose CSV/XLSX by name (and ZIP signature), then stage."""
+    kind = detect_upload_kind(filename, payload)
+    if only is not None and kind != only:
+        raise ImportRejected(
+            "This endpoint takes an Excel (.xlsx) file; use /api/voters/import.csv for CSV"
+            if only == "xlsx"
+            else "This endpoint takes a CSV file; use /api/voters/import.xlsx for Excel"
+        )
+    if kind == "xlsx":
+        return import_xlsx(db, payload, source_id)
+    return import_csv(db, payload, source_id)
 
 
 def detect_upload_kind(filename: str, payload: bytes) -> str:

@@ -7,12 +7,39 @@ import io
 from pathlib import Path
 
 from openpyxl import load_workbook
+from sqlalchemy import func, select
 
 from app.constants import CSV_HEADERS
 from tests.conftest import csrf_from_page as csrf_value
 from tests.conftest import make_user, search, voter_payload
 
 SAMPLE = Path("sample/voters_sample.csv")
+
+
+def test_import_csv_compat_seeds_empty_database(ctx):
+    """Deploy/seed compatibility: ``import_csv(db, payload, source_id)`` writes via stage."""
+    from app import database
+    from app.models import Voter
+    from app.services.impex import import_csv
+
+    db = database.SessionLocal()
+    try:
+        assert db.scalar(select(func.count()).select_from(Voter)) == 0
+        report = import_csv(db, SAMPLE.read_bytes(), "seed")
+        assert report.rows_read == 9
+        assert report.imported == 9
+        assert report.skipped == 0
+        assert report.errors == []
+        assert (
+            db.scalar(
+                select(func.count()).select_from(Voter).where(Voter.deleted_at.is_(None))
+            )
+            == 9
+        )
+        assert db.get(Voter, "ZZZ0000001") is not None
+        assert db.get(Voter, "ZZZ0000001").source_id == "seed"
+    finally:
+        db.close()
 
 
 def test_sample_header_and_import(ctx):
