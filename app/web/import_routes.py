@@ -21,9 +21,15 @@ from app.permissions import (
     can_upload_staged_import,
     is_admin,
 )
+from app.security import sign_flash_message, unsign_flash_message
 from app.services import voter_imports as import_svc
 from app.services.approval_views import mask_field_value
 from app.services.impex import ImportRejected, oversize_message
+from app.services.voter_imports.constants import (
+    CLASS_DELETED_EXISTING,
+    CLASS_INVALID,
+    VOTER_ID_NOT_AVAILABLE,
+)
 from app.web.routes import web_user
 from app.web.templates import render
 
@@ -38,11 +44,14 @@ def _forbidden(request: Request, user):
     return render(request, "403.html", {"user": user}, status_code=403)
 
 
-def _flash_redirect(url: str, message: str, *, cookie_secure: bool = False) -> RedirectResponse:
+def _flash_redirect(
+    request: Request, url: str, message: str, *, cookie_secure: bool = False
+) -> RedirectResponse:
     response = RedirectResponse(url, status_code=303)
+    signed = sign_flash_message(message, request.app.state.settings)
     response.set_cookie(
         FLASH_COOKIE,
-        quote(message, safe=""),
+        quote(signed, safe=""),
         max_age=120,
         httponly=True,
         samesite="lax",
@@ -58,9 +67,11 @@ def _pop_flash(request: Request) -> tuple[str | None, bool]:
     if not raw:
         return None, False
     try:
-        return unquote(raw), True
+        decoded = unquote(raw)
     except Exception:
         return None, True
+    message = unsign_flash_message(decoded, request.app.state.settings)
+    return message, True
 
 
 def _clear_flash(response) -> None:
@@ -76,6 +87,7 @@ def _error_redirect(
     # status kept for callers; flash carries the message (no ?error=).
     _ = status
     return _flash_redirect(
+        request,
         f"/imports/{batch_id}",
         message,
         cookie_secure=bool(request.app.state.settings.cookie_secure),
@@ -270,16 +282,37 @@ def import_detail(
             .limit(500)
         ).all()
     )
+    is_reviewer = can_review_imports(user)
     display_rows = []
     for row in rows:
+        classification = row.classification
+        reason = row.invalid_reason
+        diff = _mask_row_json(row.diff_json)
+        # Below Manager: soft-/hard-deleted / not-found look like get_active() 404.
+        if not is_reviewer and classification in {CLASS_DELETED_EXISTING, CLASS_INVALID}:
+            if classification == CLASS_DELETED_EXISTING or (
+                reason
+                and (
+                    "not found" in reason.lower()
+                    or "soft-deleted" in reason.lower()
+                    or "permanently deleted" in reason.lower()
+                    or "deleted record" in reason.lower()
+                )
+            ):
+                classification = CLASS_INVALID
+                reason = VOTER_ID_NOT_AVAILABLE
+                diff = None
         display_rows.append(
             {
                 "id": row.id,
                 "row_number": row.row_number,
-                "classification": row.classification,
-                "voter_id": row.voter_id,
-                "invalid_reason": row.invalid_reason,
-                "diff_json": _mask_row_json(row.diff_json),
+                "classification": classification,
+                "voter_id": row.voter_id if is_reviewer else (
+                    None if classification == CLASS_INVALID and reason == VOTER_ID_NOT_AVAILABLE
+                    else row.voter_id
+                ),
+                "invalid_reason": reason,
+                "diff_json": diff,
                 "row_decision": row.row_decision,
             }
         )
@@ -292,16 +325,25 @@ def import_detail(
             skipped = json.loads(batch.rollback_skipped_json)
         except Exception:
             skipped = []
+    summary = import_svc.batch_summary(batch)
+    # Non-managers must not learn soft-delete classification — fold into invalid.
+    if not is_reviewer and summary.get("count_deleted_existing"):
+        summary = dict(summary)
+        summary["count_invalid"] = (summary.get("count_invalid") or 0) + (
+            summary.get("count_deleted_existing") or 0
+        )
+        summary["count_deleted_existing"] = 0
     response = render(
         request,
         "imports/detail.html",
         {
             "user": user,
             "batch": batch,
-            "summary": import_svc.batch_summary(batch),
+            "summary": summary,
             "rows": display_rows,
             "usernames": names,
-            "can_review": can_review_imports(user) and batch.submitted_by != user.id,
+            "is_reviewer": is_reviewer,
+            "can_review": is_reviewer and batch.submitted_by != user.id,
             "can_rollback": can_rollback_import(user) and not scrubbed,
             "scrubbed": scrubbed,
             "rollback_skipped": skipped if isinstance(skipped, list) else [],

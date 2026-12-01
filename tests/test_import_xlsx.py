@@ -283,7 +283,7 @@ def test_other_file_types_are_rejected_on_the_xlsx_api(ctx, name):
 
 def test_csv_upload_to_the_xlsx_endpoint_is_rejected(ctx):
     response = _api_xlsx(ctx, _csv([_row("ZZZ5200001")]), name="voters.csv")
-    assert response.status_code == 400
+    assert response.status_code == 415
     assert "import.csv" in response.json()["detail"]
 
 

@@ -29,6 +29,7 @@ from app.schemas import (
     BulkVoterHardDelete,
     ChangeRequestPublic,
     DeletedVoterPage,
+    ImportReport,
     VoterPage,
     VoterPatch,
     VoterPublic,
@@ -42,8 +43,7 @@ from app.services.bulk import (
     bulk_hard_delete_voters,
     normalize_ids,
 )
-from app.schemas import ImportReport
-from app.services.impex import ImportRejected, voters_to_csv, voters_to_xlsx
+from app.services.impex import ImportRejected, detect_upload_kind, voters_to_csv, voters_to_xlsx
 from app.services import voter_imports as import_svc
 from app.services.voters import (
     create_voter,
@@ -325,6 +325,12 @@ def post_import(
     if len(content) > IMPORT_BYTE_LIMIT:
         raise HTTPException(status_code=413, detail="CSV larger than 5 MB")
     try:
+        kind = detect_upload_kind(file.filename or "upload.csv", content)
+        if kind != "csv":
+            raise HTTPException(
+                status_code=415,
+                detail="This endpoint accepts CSV only; use /api/voters/import.xlsx for Excel",
+            )
         return _stage_api_import(db, user, filename=file.filename or "upload.csv", content=content)
     except ImportRejected as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
@@ -347,12 +353,11 @@ def post_import_xlsx(
     if len(content) > IMPORT_BYTE_LIMIT:
         raise HTTPException(status_code=413, detail="Excel file larger than 5 MB")
     try:
-        from app.services.impex import detect_upload_kind
-
-        kind = detect_upload_kind(file.filename or "", content)
+        kind = detect_upload_kind(file.filename or "upload.xlsx", content)
         if kind != "xlsx":
-            raise ImportRejected(
-                "This endpoint takes an Excel (.xlsx) file; use /api/voters/import.csv for CSV"
+            raise HTTPException(
+                status_code=415,
+                detail="This endpoint accepts Excel (.xlsx) only; use /api/voters/import.csv for CSV",
             )
         return _stage_api_import(
             db, user, filename=file.filename or "upload.xlsx", content=content

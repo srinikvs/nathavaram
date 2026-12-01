@@ -50,6 +50,37 @@ from app.services.voter_imports.util import (
 )
 
 
+def _truncate_voter_id(voter_id: str | None) -> str | None:
+    """Short opaque id for INVALID/DUPLICATE staging (no full EPIC in payload)."""
+    if not voter_id:
+        return None
+    text = str(voter_id)
+    if len(text) <= 8:
+        return text
+    return f"{text[:3]}…{text[-3:]}"
+
+
+def _minimal_error_row(
+    *,
+    batch_id: int,
+    offset: int,
+    classification: str,
+    voter_id: str | None,
+    invalid_reason: str,
+) -> VoterImportRow:
+    """INVALID/DUPLICATE: error + row number + truncated id only (no full snapshots)."""
+    return VoterImportRow(
+        batch_id=batch_id,
+        row_number=offset,
+        classification=classification,
+        voter_id=_truncate_voter_id(voter_id),
+        invalid_reason=invalid_reason,
+        payload_json=encode({}),
+        before_json=None,
+        diff_json=None,
+    )
+
+
 def _prepare_ids(
     mapped: list[tuple[int, dict[str, Any]]],
 ) -> tuple[list[tuple[int, dict[str, Any], str | None, str | None]], list[str], dict[str, int]]:
@@ -180,63 +211,60 @@ def _classify_row(
 ) -> tuple[VoterImportRow, str]:
     if early_error and voter_id and "Duplicate VoterId" in early_error:
         return (
-            VoterImportRow(
+            _minimal_error_row(
                 batch_id=batch.id,
-                row_number=offset,
+                offset=offset,
                 classification=CLASS_DUPLICATE,
                 voter_id=voter_id,
                 invalid_reason=early_error,
-                payload_json=encode(payload_row),
             ),
             CLASS_DUPLICATE,
         )
     if early_error:
         return (
-            VoterImportRow(
+            _minimal_error_row(
                 batch_id=batch.id,
-                row_number=offset,
+                offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
                 invalid_reason=early_error,
-                payload_json=encode(payload_row),
             ),
             CLASS_INVALID,
         )
     if voter_id is None:
         return (
-            VoterImportRow(
+            _minimal_error_row(
                 batch_id=batch.id,
-                row_number=offset,
+                offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=None,
                 invalid_reason=early_error or "VoterId is required",
-                payload_json=encode(payload_row),
             ),
             CLASS_INVALID,
         )
 
     if import_type == TYPE_PARTIAL:
+        # Match get_active(): soft-/hard-deleted look like not found to non-reviewers.
         if existing is None or existing.deleted_at is not None:
-            reason = f"VoterId {voter_id} not found for partial update"
-            if existing is not None and existing.deleted_at is not None:
-                if is_unrecoverable_soft_delete(existing):
-                    reason = (
-                        f"VoterId {voter_id} belongs to a permanently deleted record "
-                        "and cannot be updated"
-                    )
-                else:
-                    reason = (
-                        f"VoterId {voter_id} is soft-deleted; use a Full import with "
-                        "restore-deleted opt-in to revive it"
-                    )
+            if existing is None:
+                manager_reason = f"VoterId {voter_id} not found for partial update"
+            elif existing.hard_deleted_at is not None or is_unrecoverable_soft_delete(existing):
+                manager_reason = (
+                    f"VoterId {voter_id} belongs to a permanently deleted record "
+                    "and cannot be updated"
+                )
+            else:
+                manager_reason = (
+                    f"VoterId {voter_id} is soft-deleted; use a Full import with "
+                    "restore-deleted opt-in to revive it"
+                )
             return (
-                VoterImportRow(
+                _minimal_error_row(
                     batch_id=batch.id,
-                    row_number=offset,
+                    offset=offset,
                     classification=CLASS_INVALID,
                     voter_id=voter_id,
-                    invalid_reason=reason,
-                    payload_json=encode(payload_row),
+                    invalid_reason=manager_reason,
                 ),
                 CLASS_INVALID,
             )
@@ -267,81 +295,64 @@ def _classify_row(
 
     if existing is not None and existing.hard_deleted_at is not None:
         return (
-            VoterImportRow(
+            _minimal_error_row(
                 batch_id=batch.id,
-                row_number=offset,
+                offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
                 invalid_reason=(
                     f"VoterId {voter_id} was permanently deleted (hard-delete / retention) "
                     "and cannot be re-imported until the tombstone is removed"
                 ),
-                payload_json=encode(payload_row),
             ),
             CLASS_INVALID,
         )
 
     if existing is not None and is_unrecoverable_soft_delete(existing):
         return (
-            VoterImportRow(
+            _minimal_error_row(
                 batch_id=batch.id,
-                row_number=offset,
+                offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
                 invalid_reason=(
                     f"VoterId {voter_id} belongs to a deleted record whose details were "
                     "removed and cannot be restored; permanently delete it first"
                 ),
-                payload_json=encode(payload_row),
             ),
             CLASS_INVALID,
         )
 
     if existing is not None and existing.deleted_at is not None:
-        # Soft-deleted: revive only with explicit restore_deleted on approve.
-        before = snapshot_voter(existing)
+        # Soft-deleted: never store existing field values. Minimal before_json for CAS;
+        # commit reads the live record and fills rollback snapshot then.
         supplied = set(payload_row.keys()) - {"voter_id"}
-        merged = apply_merge_values(
-            before,
-            payload_row,
-            selected=None,
-            clear_blanks=clear_blanks,
-            supplied_keys=supplied,
-        )
-        parsed, err = validate_write(merged)
+        # Validate incoming payload alone (no merge with deleted PII).
+        parsed, err = validate_write(payload_row)
         if err:
             return (
-                VoterImportRow(
+                _minimal_error_row(
                     batch_id=batch.id,
-                    row_number=offset,
+                    offset=offset,
                     classification=CLASS_INVALID,
                     voter_id=voter_id,
                     invalid_reason=err,
-                    payload_json=encode(payload_row),
-                    before_json=encode(before),
-                    before_revision=existing.revision,
                 ),
                 CLASS_INVALID,
             )
         if parsed is None:
             return (
-                VoterImportRow(
+                _minimal_error_row(
                     batch_id=batch.id,
-                    row_number=offset,
+                    offset=offset,
                     classification=CLASS_INVALID,
                     voter_id=voter_id,
                     invalid_reason="Validation failed",
-                    payload_json=encode(payload_row),
-                    before_json=encode(before),
-                    before_revision=existing.revision,
                 ),
                 CLASS_INVALID,
             )
         after = {f: getattr(parsed, f) for f in DATA_FIELDS}
-        diffs = field_diff(
-            before, after, fields=None, clear_blanks=clear_blanks, supplied_keys=supplied
-        )
-        apply_payload = changed_payload(diffs)
+        apply_payload = {k: v for k, v in after.items() if k in supplied or k == "voter_id"}
         apply_payload["_restore"] = True
         return (
             VoterImportRow(
@@ -350,8 +361,8 @@ def _classify_row(
                 classification=CLASS_DELETED_EXISTING,
                 voter_id=voter_id,
                 payload_json=encode(apply_payload),
-                before_json=encode({**{f: before[f] for f in diffs}, "deleted_at": existing.deleted_at}),
-                diff_json=encode(diffs) if diffs else None,
+                before_json=encode({"voter_id": voter_id, "revision": existing.revision}),
+                diff_json=None,
                 before_revision=existing.revision,
                 invalid_reason="Soft-deleted voter; restore requires approver opt-in",
             ),
@@ -406,26 +417,55 @@ def _add_missing_rows(
     seen_in_file: dict[str, int],
     staging_rows: list[VoterImportRow],
     counts: dict[str, int],
+    scope_max_voters: int,
 ) -> None:
-    stmt = select(Voter).where(Voter.deleted_at.is_(None))
+    from sqlalchemy import func
+
+    from app.services.voter_imports.constants import IN_CHUNK
+
+    filters = [Voter.deleted_at.is_(None)]
     for field, value in scope.items():
-        stmt = stmt.where(getattr(Voter, field) == value)
-    for voter in db.scalars(stmt).all():
-        if voter.voter_id in seen_in_file:
-            continue
-        staging_rows.append(
-            VoterImportRow(
-                batch_id=batch.id,
-                row_number=0,
-                classification=CLASS_MISSING,
-                voter_id=voter.voter_id,
-                payload_json=encode({}),
-                before_json=encode({"deleted_at": None}),
-                before_revision=voter.revision,
-                invalid_reason="Present in confirmed scope but missing from import file",
-            )
+        filters.append(getattr(Voter, field) == value)
+    scope_total = int(db.scalar(select(func.count()).select_from(Voter).where(*filters)) or 0)
+    if scope_total > scope_max_voters:
+        raise ServiceError(
+            f"Confirmed scope covers {scope_total} live voters; the limit is "
+            f"{scope_max_voters}. Narrow the scope or raise "
+            "NATHAVARAM_IMPORT_SCOPE_MAX_VOTERS.",
+            400,
+            "scope",
         )
-        counts[CLASS_MISSING] += 1
+    after_id = ""
+    while True:
+        page = list(
+            db.scalars(
+                select(Voter)
+                .where(*filters, Voter.voter_id > after_id)
+                .order_by(Voter.voter_id.asc())
+                .limit(IN_CHUNK)
+            ).all()
+        )
+        if not page:
+            break
+        for voter in page:
+            after_id = voter.voter_id
+            if voter.voter_id in seen_in_file:
+                continue
+            staging_rows.append(
+                VoterImportRow(
+                    batch_id=batch.id,
+                    row_number=0,
+                    classification=CLASS_MISSING,
+                    voter_id=voter.voter_id,
+                    payload_json=encode({}),
+                    before_json=encode({"deleted_at": None}),
+                    before_revision=voter.revision,
+                    invalid_reason="Present in confirmed scope but missing from import file",
+                )
+            )
+            counts[CLASS_MISSING] += 1
+        if len(page) < IN_CHUNK:
+            break
 
 
 def stage_import(
@@ -464,11 +504,14 @@ def stage_import(
         raise ImportRejected(f"{label} has no data rows")
 
     cfg = settings or load_settings()
+    # clear_blanks always requires approval (even when the type gate is off).
     # Approval-off auto-commit is Manager / Super Admin only. A User always stages.
-    auto_commit = (not approval_required(import_type, cfg)) and can_review_imports(user)
+    gate_off = not approval_required(import_type, cfg)
+    auto_commit = gate_off and can_review_imports(user) and not bool(clear_blanks)
 
     cleaned_explicit: dict[str, str] = {}
-    if explicit_scope:
+    # Partial imports never persist scope_json (missing expansion is Full-only).
+    if import_type == TYPE_FULL and explicit_scope:
         for field, value in explicit_scope.items():
             if field not in SCOPE_FIELDS:
                 raise ServiceError(f"Unknown scope field: {field}", 400, "scope")
@@ -492,11 +535,13 @@ def stage_import(
         submitted_at=now(),
         clear_blanks=bool(clear_blanks),
         selected_fields_json=encode(selected_fields) if selected_fields is not None else None,
-        scope_confirmed=bool(scope_confirmed and cleaned_explicit),
+        scope_confirmed=bool(
+            import_type == TYPE_FULL and scope_confirmed and cleaned_explicit
+        ),
         source_id=source_id,
         total_rows=rows_read,
     )
-    if cleaned_explicit and scope_confirmed:
+    if import_type == TYPE_FULL and cleaned_explicit and scope_confirmed:
         batch.scope_json = encode(cleaned_explicit)
     db.add(batch)
     db.flush()
@@ -536,6 +581,7 @@ def stage_import(
         if cleaned_explicit and scope_confirmed:
             batch.scope_json = encode(cleaned_explicit)
             batch.scope_confirmed = True
+            scope_max = int(getattr(cfg, "import_scope_max_voters", 20_000) or 20_000)
             _add_missing_rows(
                 db,
                 batch,
@@ -543,6 +589,7 @@ def stage_import(
                 seen_in_file=seen_in_file,
                 staging_rows=staging_rows,
                 counts=counts,
+                scope_max_voters=max(1, scope_max),
             )
         elif inferred and not batch.scope_json:
             batch.scope_json = encode(inferred)
@@ -564,6 +611,7 @@ def stage_import(
             _auto_approve_rows,
             _count_commit_revisions,
             apply_commit_rows,
+            transition_batch,
         )
         from app.services.voter_imports.util import allocate_revisions_short
 
@@ -576,13 +624,34 @@ def stage_import(
         rev_pool = allocate_revisions_short(db, _count_commit_revisions(rows_for_rev, batch))
         # allocate_revisions_short commits; re-attach batch for the apply transaction.
         db.refresh(batch)
-        apply_commit_rows(db, batch, actor=user, revisions=rev_pool)
-        batch.status = STATUS_COMMITTED
-        batch.committed_at = now()
-        batch.committed_by = user.id
-        batch.reviewed_by = user.id
-        batch.reviewed_at = batch.committed_at
-        audit("auto_commit", user, batch)
+        try:
+            apply_commit_rows(db, batch, actor=user, revisions=rev_pool)
+            batch.status = STATUS_COMMITTED
+            batch.committed_at = now()
+            batch.committed_by = user.id
+            batch.reviewed_by = user.id
+            batch.reviewed_at = batch.committed_at
+            audit("auto_commit", user, batch)
+        except Exception as exc:
+            db.rollback()
+            # Do not leave an orphan approved batch after a failed apply.
+            try:
+                transition_batch(
+                    db,
+                    batch.id,
+                    from_status=STATUS_APPROVED,
+                    values={
+                        "status": STATUS_PENDING,
+                        "review_note": f"Auto-commit failed: {type(exc).__name__}",
+                        "reviewed_by": None,
+                        "reviewed_at": None,
+                    },
+                    conflict_message="Auto-commit recovery race",
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+            raise
 
     db.commit()
     db.refresh(batch)

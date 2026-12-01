@@ -13,7 +13,6 @@ from app.config import ROOT
 from app.constants import (
     BULK_EDIT_FIELDS,
     DATA_FIELDS,
-    IMPORT_BYTE_LIMIT,
     LABEL_BY_FIELD,
     PARTIES,
     SEARCH_FILTER_FIELDS,
@@ -27,6 +26,7 @@ from app.schemas import PasswordChange, ResetPassword, UserCreate, VoterSearch, 
 from app.security import create_access_token
 from app.services.impex import (
     ImportRejected,
+    import_upload,
     oversize_message,
     sample_xlsx_bytes,
     voters_to_csv,
@@ -61,6 +61,7 @@ from app.services.master_data import ENTITIES, build_master_table, tab_list
 from app.services.reports import build_report
 from app.services.users import create_user, delete_user, list_users, reset_user_password
 from app.services.voters import (
+    VOTER_ID_LOCKED_MESSAGE,
     check_hard_deletable,
     create_voter,
     export_voters,
@@ -75,7 +76,6 @@ from app.services.voters import (
     soft_delete,
 )
 from app.validation import local_label
-from app.services.voters import VOTER_ID_LOCKED_MESSAGE
 from app.web.nav import COMING_SOON_PAGES, MANAGER, can_see
 from app.web.templates import render
 
@@ -948,10 +948,7 @@ def import_form(request: Request, user=Depends(web_user)):
 @router.post("/import/legacy")
 async def import_submit(request: Request, db: Session = Depends(get_db), user=Depends(web_user)):
     """Honor NATHAVARAM_IMPORT_APPROVAL_FULL: stage when on; insert-only impex when off."""
-    from fastapi.responses import RedirectResponse
-
     from app.services import voter_imports as import_svc
-    from app.services.impex import import_upload
 
     if not is_admin(user):
         return _forbidden(request, user)

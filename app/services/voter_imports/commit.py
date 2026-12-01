@@ -443,6 +443,13 @@ def apply_commit_rows(
                 conflicts += 1
                 continue
             clean = {k: v for k, v in payload.items() if not k.startswith("_")}
+            # Capture live field values now for rollback (staging kept minimal before_json).
+            live_before = {f: getattr(voter, f) for f in DATA_FIELDS if f != "voter_id"}
+            live_before["deleted_at"] = voter.deleted_at
+            changed_keys = [k for k in clean if k in DATA_FIELDS and k != "voter_id"]
+            snap = {k: live_before.get(k) for k in changed_keys}
+            snap["deleted_at"] = voter.deleted_at
+            row.before_json = encode(snap)
             new_rev = _cas_update_voter(
                 db,
                 voter,
@@ -606,11 +613,25 @@ def rollback_batch(
 
             if row.classification == CLASS_NEW:
                 if voter.deleted_at is None:
-                    soft_delete_voter(db, voter, batch.source_id or "import-rollback", now())
+                    ok = soft_delete_voter(
+                        db,
+                        voter,
+                        batch.source_id or "import-rollback",
+                        now(),
+                        expected_revision=row.applied_revision,
+                    )
+                    if not ok:
+                        skipped.append(
+                            {
+                                "voter_id": row.voter_id,
+                                "reason": "voter edited after commit",
+                                "row_id": row.id,
+                            }
+                        )
                 continue
 
             if row.classification == CLASS_DELETED_EXISTING:
-                # Restore pre-restore field values, then re-soft-delete.
+                # Restore pre-restore field values, then re-soft-delete (both CAS).
                 if voter.deleted_at is not None:
                     continue
                 before = decode_json(row.before_json)
@@ -635,7 +656,21 @@ def rollback_batch(
                         }
                     )
                     continue
-                soft_delete_voter(db, voter, batch.source_id or "import-rollback", now())
+                ok = soft_delete_voter(
+                    db,
+                    voter,
+                    batch.source_id or "import-rollback",
+                    now(),
+                    expected_revision=new_rev,
+                )
+                if not ok:
+                    skipped.append(
+                        {
+                            "voter_id": row.voter_id,
+                            "reason": "soft-delete race after restore",
+                            "row_id": row.id,
+                        }
+                    )
                 continue
 
             if row.classification == CLASS_MISSING:

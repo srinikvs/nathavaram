@@ -65,7 +65,11 @@ def _bearer_credentials(request: Request) -> str | None:
 
 
 def _valid_bearer_no_session(request: Request) -> bool:
-    """True when auth is a valid bearer token and no session cookie is present."""
+    """True when auth is a valid active bearer and no session cookie is present.
+
+    Reuses ``resolve_user`` rules: token must decode, user must exist and be active,
+    and ``tv`` must match ``token_version``.
+    """
     settings = request.app.state.settings
     if request.cookies.get(settings.cookie_name):
         return False
@@ -73,10 +77,22 @@ def _valid_bearer_no_session(request: Request) -> bool:
     if not token:
         return False
     try:
-        decode_access_token(token, settings)
+        payload = decode_access_token(token, settings)
     except InvalidTokenError:
         return False
-    return True
+    from app.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        user = db.get(User, str(payload.get("sub", "")))
+        if user is None or not user.is_active:
+            return False
+        claim = payload.get("tv")
+        if not isinstance(claim, int) or isinstance(claim, bool) or claim != user.token_version:
+            return False
+        return True
+    finally:
+        db.close()
 
 
 def import_body_too_large(request: Request) -> bool:

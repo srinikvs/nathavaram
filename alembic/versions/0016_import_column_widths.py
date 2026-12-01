@@ -22,10 +22,19 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+_ALLOWED_LEN_CHECKS = {
+    ("voter_change_requests", "voter_id"),
+    ("voter_import_rows", "voter_id"),
+    ("voter_import_batches", "status"),
+}
+
+
 def _max_len(conn, table: str, column: str) -> int:
-    value = conn.execute(
-        sa.text(f"SELECT MAX(LENGTH({column})) FROM {table}")
-    ).scalar()
+    if (table, column) not in _ALLOWED_LEN_CHECKS:
+        raise ValueError(f"Refusing length check on unexpected {table}.{column}")
+    # Identifiers are allowlisted above; quote via SQLAlchemy for dialect safety.
+    tbl = sa.table(table, sa.column(column))
+    value = conn.execute(sa.select(sa.func.max(sa.func.length(tbl.c[column])))).scalar()
     return int(value or 0)
 
 

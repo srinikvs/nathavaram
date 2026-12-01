@@ -91,6 +91,11 @@ class Settings(BaseSettings):
         default=30,
         validation_alias="NATHAVARAM_IMPORT_PENDING_MAX_DAYS",
     )
+    # Max live voters a confirmed missing-scope expansion may cover.
+    import_scope_max_voters: int = Field(
+        default=20_000,
+        validation_alias="NATHAVARAM_IMPORT_SCOPE_MAX_VOTERS",
+    )
 
 
 def normalize_database_url(url: str) -> str:

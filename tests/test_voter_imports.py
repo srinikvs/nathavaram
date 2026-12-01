@@ -560,7 +560,9 @@ def test_commit_bumps_revision_for_sync_pull(ctx):
     assert "ZZZ2000040" in ids
 
 
-def test_large_file_10k_rows_stages_within_budget(ctx):
+@pytest.mark.slow
+def test_large_file_10k_rows_stages_with_bounded_queries(ctx):
+    """Stage 10k rows; bound wall time generously and assert O(batches) voter lookups."""
     make_user(ctx, USER, USER_PW, role="user")
     rows = [
         _row(f"ZZZ3{i:06d}", FirstName=f"N{i}", Mobile=f"9{i:09d}"[-10:])
@@ -570,20 +572,35 @@ def test_large_file_10k_rows_stages_within_budget(ctx):
     db = database.SessionLocal()
     try:
         user = _user(db, USER)
+        from sqlalchemy import event
+
+        queries: list[str] = []
+
+        def _count(conn, cursor, statement, parameters, context, executemany):
+            queries.append(statement)
+
+        event.listen(db.bind, "before_cursor_execute", _count)
         started = time.perf_counter()
-        batch = import_svc.stage_import(
-            db,
-            user,
-            import_type="full",
-            filename="big.csv",
-            payload=payload,
-            source_id="test",
-            settings=APPROVAL_ON,
-        )
+        try:
+            batch = import_svc.stage_import(
+                db,
+                user,
+                import_type="full",
+                filename="big.csv",
+                payload=payload,
+                source_id="test",
+                settings=APPROVAL_ON,
+            )
+        finally:
+            event.remove(db.bind, "before_cursor_execute", _count)
         elapsed = time.perf_counter() - started
         assert batch.total_rows == 10_000
         assert batch.count_new == 10_000
-        assert elapsed < 120, f"staging took {elapsed:.1f}s"
+        # Generous bound (CI-friendly); primary check is query count stays chunked.
+        assert elapsed < 300, f"staging took {elapsed:.1f}s"
+        voter_selects = sum(1 for q in queries if "FROM voters" in q.upper() or "FROM voters " in q)
+        # load_voters_by_ids chunks at IN_CHUNK (~900) → expect ~12 selects, not 10k.
+        assert voter_selects < 50, f"too many voter queries: {voter_selects}"
         assert db.get(Voter, normalize_voter_id("ZZZ3000000")) is None
     finally:
         db.close()
@@ -595,7 +612,7 @@ def test_http_rbac_routes_user_manager_admin(ctx):
         headers=ctx.auth,
         json=voter_payload(voter_id="ZZZ2000060", first_name="Web", party="TDP"),
     )
-    user_h = make_user(ctx, USER, USER_PW, role="user")
+    make_user(ctx, USER, USER_PW, role="user")
     make_user(ctx, MANAGER, MANAGER_PW, role="manager")
 
     # User web session: can open staged upload; cannot approve.
@@ -641,11 +658,19 @@ def test_http_rbac_routes_user_manager_admin(ctx):
     assert approved.status_code == 303
     # Manager cannot rollback.
     token = csrf_from_page(ctx.client.get(f"/imports/{batch_id}").text)
-    ctx.client.post(
+    committed = ctx.client.post(
         f"/imports/{batch_id}/commit",
         data={"csrf_token": token},
         follow_redirects=False,
     )
+    assert committed.status_code == 303
+    from app import database as dbmod
+
+    check = dbmod.SessionLocal()
+    try:
+        assert check.get(VoterImportBatch, batch_id).status == "committed"
+    finally:
+        check.close()
     rb = ctx.client.post(
         f"/imports/{batch_id}/rollback",
         data={"csrf_token": token, "review_note": "no"},
@@ -656,11 +681,9 @@ def test_http_rbac_routes_user_manager_admin(ctx):
     assert detail.status_code == 200
     # Manager rollback is refused; batch must not show rolled_back.
     assert "rolled_back" not in detail.text.lower()
-    from app import database as dbmod
-
     check = dbmod.SessionLocal()
     try:
-        assert check.get(VoterImportBatch, batch_id).status != "rolled_back"
+        assert check.get(VoterImportBatch, batch_id).status == "committed"
     finally:
         check.close()
 
@@ -674,24 +697,6 @@ def test_http_rbac_routes_user_manager_admin(ctx):
         == 303
     )
     token = csrf_from_page(ctx.client.get(f"/imports/{batch_id}").text)
-    # Ensure committed first if manager commit succeeded.
-    from app import database as dbmod
-
-    db = dbmod.SessionLocal()
-    try:
-        batch = db.get(VoterImportBatch, batch_id)
-        if batch.status == "approved":
-            pass
-        status = batch.status
-    finally:
-        db.close()
-    if status != "committed":
-        ctx.client.post(
-            f"/imports/{batch_id}/commit",
-            data={"csrf_token": token},
-            follow_redirects=False,
-        )
-        token = csrf_from_page(ctx.client.get(f"/imports/{batch_id}").text)
     rolled = ctx.client.post(
         f"/imports/{batch_id}/rollback",
         data={"csrf_token": token, "review_note": "admin undo"},
@@ -717,7 +722,6 @@ def test_http_rbac_routes_user_manager_admin(ctx):
         files={"file": ("t2.csv", _csv([_row("ZZZ2000060", Party="BJP")]), "text/csv")},
         follow_redirects=False,
     )
-    # May 400 if voter conflict after rollback — still ok if 303
     assert own.status_code == 303, own.text
     own_id = int(own.headers["location"].rstrip("/").split("/")[-1])
     token = csrf_from_page(ctx.client.get(f"/imports/{own_id}").text)
@@ -729,11 +733,14 @@ def test_http_rbac_routes_user_manager_admin(ctx):
     assert denied.status_code == 303
     loc = denied.headers.get("location", "")
     assert loc.endswith(f"/imports/{own_id}")
-    # Flash cookie carries the error (no ?error= query string).
+    # Flash cookie carries the signed error (no ?error= query string).
     assert "import_flash" in denied.cookies
-    from urllib.parse import unquote
+    from tests.csrf_helpers import flash_message_from_cookie
 
-    assert "cannot approve" in unquote(denied.cookies["import_flash"]).lower()
+    flash = flash_message_from_cookie(
+        denied.cookies["import_flash"], ctx.client.app.state.settings
+    )
+    assert flash and "cannot approve" in flash.lower()
     detail = ctx.client.get(loc)
     assert "cannot approve" in detail.text.lower()
 
@@ -895,14 +902,17 @@ def test_soft_deleted_classified_deleted_existing_and_hard_deleted_invalid(ctx):
             source_id="test",
             settings=APPROVAL_ON,
         )
-        classes = {
-            r.voter_id: r.classification
-            for r in db.scalars(
+        rows = list(
+            db.scalars(
                 select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
             ).all()
-        }
-        assert classes["ZZZ2000110"] == "deleted_existing"
-        assert classes["ZZZ2000111"] == "invalid"
+        )
+        by_class = {r.classification: r for r in rows}
+        assert by_class["deleted_existing"].voter_id == "ZZZ2000110"
+        assert by_class["invalid"].classification == "invalid"
+        # Hard-deleted IDs are truncated on INVALID rows (PII minimization).
+        assert "ZZZ2000111" not in {r.voter_id for r in rows}
+        assert by_class["invalid"].voter_id.startswith("ZZZ")
         assert batch.count_deleted_existing == 1
 
         # Without restore opt-in, commit must not revive and must not 500.
@@ -1717,3 +1727,349 @@ def test_migration_0016_downgrade_aborts_when_value_too_long(tmp_path):
     with pytest.raises(Exception) as exc:
         command.downgrade(cfg, "0015_voter_imports")
     assert "Never truncating" in str(exc.value) or "exceeds" in str(exc.value).lower()
+
+
+def test_user_sees_generic_reason_for_deleted_ids_manager_sees_specific(ctx):
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000300", first_name="Soft", mobile="9000000300"),
+    )
+    assert ctx.client.delete("/api/voters/ZZZ2000300", headers=ctx.auth).status_code == 200
+    make_user(ctx, USER, USER_PW, role="user")
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="del.csv",
+            payload=_csv([_row("ZZZ2000300", FirstName="Revive")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        row = db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+        ).first()
+        assert row.classification == "deleted_existing"
+        before = __import__("json").loads(row.before_json)
+        assert set(before.keys()) <= {"voter_id", "revision"}
+        assert "first_name" not in before
+    finally:
+        db.close()
+
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login", data={"username": USER, "password": USER_PW}, follow_redirects=False
+        ).status_code
+        == 303
+    )
+    user_page = ctx.client.get(f"/imports/{batch.id}")
+    assert "Voter ID not available" in user_page.text
+    assert "Soft-deleted" not in user_page.text
+
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": MANAGER, "password": MANAGER_PW},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    mgr_page = ctx.client.get(f"/imports/{batch.id}")
+    assert "deleted_existing" in mgr_page.text.lower() or "soft-deleted" in mgr_page.text.lower()
+
+
+def test_expire_vs_commit_race_cas(ctx):
+    from sqlalchemy import update
+
+    from app.services.retention import expire_stale_import_batches
+
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        admin = _user(db, "admin")
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="race-exp.csv",
+            payload=_csv([_row("ZZZ2000310", FirstName="Race")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        import_svc.approve_batch(db, batch.id, admin)
+        batch.submitted_at = "2000-01-01T00:00:00+00:00"
+        db.commit()
+        # Concurrent commit wins: status no longer pending/approved when expire runs.
+        import_svc.commit_batch(db, batch.id, admin)
+        n = expire_stale_import_batches(db, pending_max_days=30)
+        db.refresh(batch)
+        assert batch.status == "committed"
+        assert batch.retention_scrubbed is False
+        # Force an approved old batch and expire it successfully.
+        batch2 = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="race-exp2.csv",
+            payload=_csv([_row("ZZZ2000311", FirstName="Exp")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        import_svc.approve_batch(db, batch2.id, admin)
+        db.execute(
+            update(VoterImportBatch)
+            .where(VoterImportBatch.id == batch2.id)
+            .values(submitted_at="2000-01-01T00:00:00+00:00")
+        )
+        db.commit()
+        n2 = expire_stale_import_batches(db, pending_max_days=30)
+        assert n2 >= 1
+        db.refresh(batch2)
+        assert batch2.status == "expired"
+        assert batch2.retention_scrubbed is True
+    finally:
+        db.close()
+
+
+def test_clear_blanks_always_requires_approval(ctx):
+    from types import SimpleNamespace
+
+    settings = SimpleNamespace(
+        import_approval_full=False,
+        import_approval_partial=False,
+        import_missing_inactive_cap=500,
+        import_scope_max_voters=20_000,
+    )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        batch = import_svc.stage_import(
+            db,
+            manager,
+            import_type="full",
+            filename="blanks.csv",
+            payload=_csv([_row("ZZZ2000320", FirstName="Blank")]),
+            source_id="test",
+            clear_blanks=True,
+            settings=settings,
+        )
+        assert batch.status == "pending"
+        assert batch.clear_blanks is True
+        assert db.get(Voter, "ZZZ2000320") is None
+    finally:
+        db.close()
+
+
+def test_auto_commit_failure_returns_batch_to_pending(ctx):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    settings = SimpleNamespace(
+        import_approval_full=False,
+        import_approval_partial=False,
+        import_missing_inactive_cap=500,
+        import_scope_max_voters=20_000,
+    )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        with patch(
+            "app.services.voter_imports.commit.apply_commit_rows",
+            side_effect=RuntimeError("boom"),
+        ):
+            with pytest.raises(RuntimeError):
+                import_svc.stage_import(
+                    db,
+                    manager,
+                    import_type="full",
+                    filename="fail.csv",
+                    payload=_csv([_row("ZZZ2000330", FirstName="Fail")]),
+                    source_id="test",
+                    settings=settings,
+                )
+        batch = db.scalars(
+            select(VoterImportBatch).order_by(VoterImportBatch.id.desc())
+        ).first()
+        assert batch is not None
+        assert batch.status == "pending"
+        assert "Auto-commit failed" in (batch.review_note or "")
+    finally:
+        db.close()
+
+
+def test_approve_reject_commit_rollback_races(ctx):
+    import threading
+
+    from sqlalchemy.exc import OperationalError
+
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000340", first_name="R", party="TDP"),
+    )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    make_user(ctx, "imp.mgrb", MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        admin = _user(db, "admin")
+        other = _user(db, "imp.mgrb")
+        batch = import_svc.stage_import(
+            db,
+            manager,
+            import_type="partial",
+            filename="races.csv",
+            payload=_csv([_row("ZZZ2000340", Party="INC")]),
+            source_id="test",
+            selected_fields=["party"],
+            settings=APPROVAL_ON,
+        )
+        batch_id = batch.id
+        admin_id, other_id = admin.id, other.id
+    finally:
+        db.close()
+
+    def _run_cas(action: str, actor_id: int):
+        """Retry SQLite lock; map ServiceError to status for race outcomes."""
+        from app.models import User
+
+        last_lock = None
+        for attempt in range(8):
+            s = database.SessionLocal()
+            try:
+                actor = s.get(User, actor_id)
+                try:
+                    if action == "approve":
+                        import_svc.approve_batch(s, batch_id, actor)
+                    else:
+                        import_svc.reject_batch(s, batch_id, actor, review_note="no")
+                    return "ok"
+                except ServiceError as exc:
+                    return exc.status_code
+                except OperationalError as exc:
+                    last_lock = exc
+                    if "locked" not in str(exc).lower():
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            finally:
+                s.close()
+        raise last_lock  # pragma: no cover
+
+    # approve vs reject
+    barrier = threading.Barrier(2)
+    outcomes: list[str | int] = []
+    lock = threading.Lock()
+
+    def _approve():
+        barrier.wait(timeout=5)
+        result = _run_cas("approve", admin_id)
+        with lock:
+            outcomes.append("approve" if result == "ok" else result)
+
+    def _reject():
+        barrier.wait(timeout=5)
+        result = _run_cas("reject", other_id)
+        with lock:
+            outcomes.append("reject" if result == "ok" else result)
+
+    threads = [threading.Thread(target=_approve), threading.Thread(target=_reject)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert outcomes.count(409) == 1
+    assert ("approve" in outcomes) ^ ("reject" in outcomes)
+
+    db = database.SessionLocal()
+    try:
+        from app.models import User
+
+        batch = db.get(VoterImportBatch, batch_id)
+        if batch.status == "rejected":
+            return
+        assert batch.status == "approved"
+        # commit vs second commit
+        import_svc.commit_batch(db, batch_id, db.get(User, admin_id))
+        with pytest.raises(ServiceError) as again:
+            import_svc.commit_batch(db, batch_id, db.get(User, other_id))
+        assert again.value.status_code == 409
+        # commit-vs-rollback: already committed; rollback then second rollback races
+        import_svc.rollback_batch(db, batch_id, db.get(User, admin_id), review_note="undo")
+        with pytest.raises(ServiceError) as rb:
+            import_svc.rollback_batch(db, batch_id, db.get(User, admin_id), review_note="again")
+        assert rb.value.status_code == 409
+    finally:
+        db.close()
+
+
+def test_migration_0017_upgrade_downgrade(tmp_path):
+    import sqlite3
+
+    from alembic import command
+    from alembic.config import Config
+    from app.config import ROOT
+
+    db_file = tmp_path / "imp-17.db"
+    cfg = Config(str(ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(ROOT / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", "sqlite:///" + db_file.as_posix())
+    command.upgrade(cfg, "0016_import_column_widths")
+    with sqlite3.connect(db_file) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(voter_import_batches)")}
+        assert "retention_scrubbed" not in cols
+    command.upgrade(cfg, "0017_import_scrub_expired")
+    with sqlite3.connect(db_file) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(voter_import_batches)")}
+        assert "retention_scrubbed" in cols
+    command.downgrade(cfg, "0016_import_column_widths")
+    with sqlite3.connect(db_file) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(voter_import_batches)")}
+        assert "retention_scrubbed" not in cols
+    command.upgrade(cfg, "0017_import_scrub_expired")
+    with sqlite3.connect(db_file) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(voter_import_batches)")}
+        assert "retention_scrubbed" in cols
+
+
+def test_partial_does_not_persist_scope_json(ctx):
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="partial",
+            filename="noscope.csv",
+            payload=_csv([_row("ZZZ2000350", Party="INC")]),
+            source_id="test",
+            selected_fields=["party"],
+            explicit_scope={"village": "X"},
+            scope_confirmed=True,
+            settings=APPROVAL_ON,
+        )
+        assert batch.scope_json is None
+        assert batch.scope_confirmed is False
+    finally:
+        db.close()
+
+
+def test_import_csv_rejects_xlsx_with_415(ctx, monkeypatch):
+    monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_FULL", "false")
+    # Minimal ZIP/xlsx magic
+    fake_xlsx = b"PK\x03\x04" + b"\x00" * 32
+    resp = ctx.client.post(
+        "/api/voters/import.csv",
+        headers=ctx.auth,
+        files={"file": ("book.xlsx", fake_xlsx, "application/vnd.ms-excel")},
+    )
+    assert resp.status_code == 415

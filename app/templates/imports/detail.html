@@ -23,7 +23,7 @@
       <tr><th>Missing from import</th><td>{{ summary.count_missing }}</td></tr>
       <tr><th>Duplicates</th><td>{{ summary.count_duplicate }}</td></tr>
       <tr><th>Invalid</th><td>{{ summary.count_invalid }}</td></tr>
-      {% if summary.count_deleted_existing %}
+      {% if summary.count_deleted_existing and is_reviewer %}
       <tr><th>Soft-deleted (restore opt-in)</th><td>{{ summary.count_deleted_existing }}</td></tr>
       {% endif %}
       <tr><th>Conflicts at commit</th><td>{{ summary.count_conflict }}</td></tr>

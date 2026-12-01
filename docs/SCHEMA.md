@@ -206,7 +206,7 @@ Web: `/my-requests` (users, under Voters), `/approvals` (Manager / Super Admin, 
 
 Staging `payload_json` / `before_json` / `diff_json` may hold PII (including mobiles). Hard-delete scrubs **only that voter's** staged rows and marks them `row_decision=skipped` / `voter_deleted` so they never commit; the rest of the batch stays committable and is **not** flagged scrubbed. Batch-level retention scrub sets `retention_scrubbed` (and `is_scrubbed_batch` checks that flag only). Retention age scrub never targets live `pending`/`approved` rows except via the expire path above; commit/rollback of a retention-scrubbed batch returns **409**.
 
-**Import diffs follow `VoterPublic` field visibility:** web detail shows the same voter fields as the public API, with **mobile masked** (last 4) on display — stored staging JSON keeps full values until scrubbed.
+**Mobile visibility:** the voter API (`VoterPublic`) returns the **full mobile** to authorized roles. Import web diffs **mask mobile** (last 4) on display; stored staging JSON keeps full values until scrubbed.
 
 Column widths: `voter_import_batches.status` is String(32) (fits `partially_rolled_back` / `expired`); `voter_import_rows.voter_id` and `voter_change_requests.voter_id` are String(64) (fits retention `h:` + 32-hex digests). Downgrade of `0016` aborts (never truncates) if any value exceeds the narrower width.
 

@@ -133,14 +133,24 @@ def scrub_import_rows_for_voters(
     Only those voters' rows are scrubbed and marked ``row_decision=skipped`` with
     reason ``voter_deleted``. The rest of each batch stays committable; the batch is
     **not** marked ``retention_scrubbed`` (that flag is batch-level retention only).
+    For rows on a committed batch, append a ``rollback_skipped`` entry so rollback
+    does not silently drop them.
     """
-    from app.services.voter_imports.constants import ROW_SKIPPED, VOTER_DELETED_REASON
+    import json
+
+    from app.services.voter_imports.constants import (
+        ROW_SKIPPED,
+        STATUS_COMMITTED,
+        STATUS_PARTIALLY_ROLLED_BACK,
+        VOTER_DELETED_REASON,
+    )
 
     ids = [normalize_voter_id(v) for v in voter_ids if v]
     if not ids:
         return 0
     scrubbed = _encode(SCRUBBED_MARKER)
     count = 0
+    touched_batches: dict[int, VoterImportBatch] = {}
     # Chunk for SQLite bind limits.
     for i in range(0, len(ids), 900):
         chunk = ids[i : i + 900]
@@ -148,6 +158,7 @@ def scrub_import_rows_for_voters(
             db.scalars(select(VoterImportRow).where(VoterImportRow.voter_id.in_(chunk))).all()
         )
         for row in rows:
+            raw_id = row.voter_id
             row.payload_json = scrubbed
             row.before_json = scrubbed
             row.diff_json = scrubbed
@@ -155,6 +166,33 @@ def scrub_import_rows_for_voters(
             row.invalid_reason = VOTER_DELETED_REASON
             if hash_salt and row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX):
                 row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+            batch = touched_batches.get(row.batch_id)
+            if batch is None:
+                batch = db.get(VoterImportBatch, row.batch_id)
+                if batch is not None:
+                    touched_batches[row.batch_id] = batch
+            if batch is not None and batch.status in {
+                STATUS_COMMITTED,
+                STATUS_PARTIALLY_ROLLED_BACK,
+            }:
+                skipped: list = []
+                if batch.rollback_skipped_json:
+                    try:
+                        skipped = json.loads(batch.rollback_skipped_json)
+                        if not isinstance(skipped, list):
+                            skipped = []
+                    except json.JSONDecodeError:
+                        skipped = []
+                skipped.append(
+                    {
+                        "voter_id": raw_id,
+                        "reason": VOTER_DELETED_REASON,
+                        "row_id": row.id,
+                    }
+                )
+                batch.rollback_skipped_json = json.dumps(
+                    skipped, ensure_ascii=False, sort_keys=True
+                )
             count += 1
     return count
 
@@ -338,12 +376,6 @@ def scrub_expired_import_batches(
                     select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
                 ).all()
             )
-            candidate_ids = [
-                normalize_voter_id(row.voter_id)
-                for row in rows
-                if row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
-            ]
-            deleted_ids = _deleted_voter_ids(db, candidate_ids)
             touched = False
             for row in rows:
                 try:
@@ -351,15 +383,23 @@ def scrub_expired_import_batches(
                 except ServiceError:
                     payload = {}
                 if is_scrubbed_payload(payload):
+                    # Still hash EPICs on already-scrubbed rows when salt is set.
+                    if (
+                        hash_salt
+                        and row.voter_id
+                        and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
+                    ):
+                        row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+                        touched = True
                     continue
                 row.payload_json = scrubbed
                 row.before_json = scrubbed
                 row.diff_json = scrubbed
                 row.invalid_reason = None
                 if (
-                    row.voter_id
+                    hash_salt
+                    and row.voter_id
                     and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
-                    and normalize_voter_id(row.voter_id) in deleted_ids
                 ):
                     row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
                 touched = True
@@ -388,7 +428,13 @@ def expire_stale_import_batches(
     should_stop: Callable[[], bool] | None = None,
     hash_salt: str | None = None,
 ) -> int:
-    """Expire pending/approved batches older than pending_max_days and scrub their PII."""
+    """Expire pending/approved batches older than pending_max_days and scrub their PII.
+
+    Uses a conditional UPDATE so a concurrent commit/approve wins the race; only
+    batches that actually transitioned are scrubbed.
+    """
+    from sqlalchemy import update
+
     if pending_max_days < 1:
         return 0
     if hash_salt is None:
@@ -407,9 +453,9 @@ def expire_stale_import_batches(
     while True:
         if should_stop is not None and should_stop():
             break
-        batches = list(
-            db.scalars(
-                select(VoterImportBatch)
+        candidates = list(
+            db.execute(
+                select(VoterImportBatch.id, VoterImportBatch.status)
                 .where(
                     VoterImportBatch.id > after_id,
                     VoterImportBatch.status.in_(("pending", "approved")),
@@ -419,37 +465,47 @@ def expire_stale_import_batches(
                 .limit(RETENTION_SCRUB_BATCH)
             ).all()
         )
-        if not batches:
+        if not candidates:
             break
-        for batch in batches:
-            after_id = batch.id
-            prior = batch.status
-            batch.status = "expired"
-            batch.retention_scrubbed = True
-            batch.reviewed_at = batch.reviewed_at or _now()
-            batch.reviewed_by = batch.reviewed_by or SYSTEM_REVIEWER_ID
-            note = (batch.review_note or "").strip()
+        for batch_id, prior in candidates:
+            after_id = batch_id
+            stamp = _now()
+            result = db.execute(
+                update(VoterImportBatch)
+                .where(
+                    VoterImportBatch.id == batch_id,
+                    VoterImportBatch.status.in_(("pending", "approved")),
+                    VoterImportBatch.submitted_at < cutoff,
+                )
+                .values(
+                    status="expired",
+                    retention_scrubbed=True,
+                    reviewed_at=stamp,
+                    reviewed_by=SYSTEM_REVIEWER_ID,
+                )
+            )
+            if result.rowcount != 1:
+                continue
+            batch = db.get(VoterImportBatch, batch_id)
+            if batch is None:
+                continue
             expire_note = f"Expired after {pending_max_days} days without commit"
+            note = (batch.review_note or "").strip()
             batch.review_note = f"{note}\n{expire_note}".strip() if note else expire_note
             rows = list(
                 db.scalars(
                     select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
                 ).all()
             )
-            candidate_ids = [
-                normalize_voter_id(row.voter_id)
-                for row in rows
-                if row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
-            ]
-            deleted_ids = _deleted_voter_ids(db, candidate_ids)
             for row in rows:
                 row.payload_json = scrubbed
                 row.before_json = scrubbed
                 row.diff_json = scrubbed
+                # After retention, hash EPICs as well (not only deleted voters).
                 if (
-                    row.voter_id
+                    hash_salt
+                    and row.voter_id
                     and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
-                    and normalize_voter_id(row.voter_id) in deleted_ids
                 ):
                     row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
                 count += 1
@@ -460,7 +516,7 @@ def expire_stale_import_batches(
                 prior,
             )
         db.commit()
-        if len(batches) < RETENTION_SCRUB_BATCH:
+        if len(candidates) < RETENTION_SCRUB_BATCH:
             break
     if count:
         logger.info(

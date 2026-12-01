@@ -63,3 +63,7 @@ ALL_BATCH_STATUSES = (
 BATCH_STATUS_MAX_LEN = 32
 IMPORT_VOTER_ID_MAX_LEN = 64
 VOTER_DELETED_REASON = "voter_deleted"
+# Shown to roles below Manager for not-found / soft-deleted / hard-deleted IDs.
+VOTER_ID_NOT_AVAILABLE = "Voter ID not available"
+# Minimal before_json keys for deleted_existing (CAS restore; live fields loaded at commit).
+DELETED_BEFORE_KEYS = ("voter_id", "revision")
