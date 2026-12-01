@@ -628,11 +628,12 @@ def test_csv_export_import_round_trip_keeps_the_new_columns(ctx):
     voter = _create(ctx, village="Roundtrip Village", panchayath="Round Panchayath", mandal="Round Mandal")
     exported = ctx.client.post("/api/voters/export.csv", headers=ctx.auth, json={}).content
     assert ctx.client.delete(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).status_code == 200
-
-    again = _import(ctx, exported.decode("utf-8-sig"))
+    # Soft-deleted EPICs need restore_deleted; re-import under a fresh ID to check columns.
+    text = exported.decode("utf-8-sig").replace(voter["voter_id"], "ZZZ1000098")
+    again = _import(ctx, text)
 
     assert again.json()["imported"] == 1, again.text
-    restored = search(ctx, voter_id="ZZZ1000001").json()["items"][0]
+    restored = search(ctx, voter_id="ZZZ1000098").json()["items"][0]
     assert restored["village"] == "Roundtrip Village"
     assert (restored["panchayath"], restored["mandal"]) == ("Round Panchayath", "Round Mandal")
     assert restored["house_no"] == "12-A" and restored["street"] == "Sample Street"

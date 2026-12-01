@@ -1,0 +1,174 @@
+{% extends "base.html" %}
+{% block title %}Import #{{ batch.id }} · Nathavaram{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Import #{{ batch.id }}</h1>
+    <p class="lede">{{ batch.import_type|capitalize }} · <span translate="no">{{ display_filename or batch.filename }}</span> · {{ batch.status }}{% if expires_on %} · Expires on {{ expires_on }}{% endif %}</p>
+  </div>
+  <div class="actions">
+    <a class="button ghost" href="/imports">All imports</a>
+  </div>
+</div>
+{% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
+
+<section class="report-block">
+  <h2>Summary</h2>
+  <table>
+    <tbody>
+      <tr><th>Total in file</th><td>{{ summary.total_rows }}</td></tr>
+      <tr><th>New</th><td>{{ summary.count_new }}</td></tr>
+      <tr><th>Matched — changed</th><td>{{ summary.count_matched_changed }}</td></tr>
+      <tr><th>Matched — unchanged</th><td>{{ summary.count_matched_unchanged }}</td></tr>
+      {% if is_reviewer %}
+      <tr><th>Missing from import</th><td>{{ summary.count_missing }}</td></tr>
+      {% endif %}
+      <tr><th>Duplicates</th><td>{{ summary.count_duplicate }}</td></tr>
+      <tr><th>Invalid</th><td>{{ summary.count_invalid }}</td></tr>
+      {% if summary.count_deleted_existing and is_reviewer %}
+      <tr><th>Soft-deleted (restore opt-in)</th><td>{{ summary.count_deleted_existing }}</td></tr>
+      {% endif %}
+      <tr><th>Conflicts at commit</th><td>{{ summary.count_conflict }}</td></tr>
+      <tr><th>Submitted by</th><td>{{ usernames.get(batch.submitted_by, batch.submitted_by) }} · {{ batch.submitted_at }}</td></tr>
+      {% if batch.reviewed_by %}
+      <tr><th>Reviewed by</th><td>{{ usernames.get(batch.reviewed_by, batch.reviewed_by) }} · {{ batch.reviewed_at }}</td></tr>
+      {% endif %}
+      {% if batch.committed_by %}
+      <tr><th>Committed by</th><td>{{ usernames.get(batch.committed_by, batch.committed_by) }} · {{ batch.committed_at }}</td></tr>
+      {% endif %}
+      {% if batch.rolled_back_by %}
+      <tr><th>Rolled back by</th><td>{{ usernames.get(batch.rolled_back_by, batch.rolled_back_by) }} · {{ batch.rolled_back_at }}</td></tr>
+      {% endif %}
+      <tr><th>Clear blanks</th><td>{% if batch.clear_blanks %}<strong>Yes — blank cells overwrite</strong>{% else %}No (blanks keep existing values){% endif %}</td></tr>
+      {% if summary.selected_fields %}
+      <tr><th>Selected fields</th><td translate="no">{{ summary.selected_fields|join(", ") }}</td></tr>
+      {% endif %}
+      {% if is_reviewer and summary.scope %}
+      <tr><th>Scope</th><td translate="no">{% for k, v in summary.scope.items() %}{{ k }}={{ v }} {% endfor %}{% if summary.scope_confirmed %} (confirmed — missing rows may be marked inactive on approve){% else %} (inferred — confirm scope below to enable mark-missing){% endif %}</td></tr>
+      {% endif %}
+      {% if batch.review_note %}
+      <tr><th>Notes</th><td>{{ batch.review_note }}</td></tr>
+      {% endif %}
+    </tbody>
+  </table>
+</section>
+
+{% if scrubbed %}
+<p class="banner bad" role="alert">This batch was scrubbed by retention and cannot be rolled back.</p>
+{% endif %}
+{% if rollback_skipped_count %}
+<section class="report-block">
+  <h2>Rollback skipped ({{ rollback_skipped_count }})</h2>
+  <ul>
+    {% for item in rollback_skipped %}
+    <li>{% if is_reviewer and item.voter_id %}<span translate="no">{{ item.voter_id }}</span> — {% endif %}{{ item.reason }}</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% if can_review and batch.status == 'pending' %}
+<section class="stack">
+  <h2>Review</h2>
+  <form method="post" action="/imports/{{ batch.id }}/approve" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="approve_note">Note (optional)</label>
+    <textarea id="approve_note" name="review_note" rows="2" maxlength="2000"></textarea>
+    {% if batch.count_deleted_existing %}
+    <label><input type="checkbox" name="restore_deleted"> Restore soft-deleted voters matched in this file</label>
+    {% endif %}
+    {% if not batch.scope_confirmed and summary.scope %}
+    <label><input type="checkbox" name="confirm_scope"> Confirm the scope above for missing-voter review (computes missing rows now)</label>
+    {% endif %}
+    {% if batch.count_missing and batch.scope_confirmed %}
+    <label><input type="checkbox" name="mark_missing_inactive"> On commit, mark missing-from-file voters inactive (soft-delete). Never hard-delete.</label>
+    <label for="missing_confirm_count">Type the missing count to confirm</label>
+    <input id="missing_confirm_count" name="missing_confirm_count" type="number" min="0" step="1">
+    {% elif batch.count_missing %}
+    <p class="lede">Missing rows are listed for review only. Confirm scope above to enable mark-missing.</p>
+    {% endif %}
+    <button type="submit">Approve</button>
+  </form>
+  <form method="post" action="/imports/{{ batch.id }}/reject" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="reject_note">Rejection reason</label>
+    <textarea id="reject_note" name="review_note" rows="2" maxlength="2000" required></textarea>
+    <button type="submit" class="danger">Reject</button>
+  </form>
+</section>
+{% endif %}
+
+{% if can_review and batch.status == 'approved' %}
+<section class="stack">
+  <h2>Commit</h2>
+  <p class="lede">Applies approved rows in one transaction and bumps sync revisions.</p>
+  <form method="post" action="/imports/{{ batch.id }}/commit">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit">Commit to voters</button>
+  </form>
+</section>
+{% endif %}
+
+{% if can_rollback and batch.status in ['committed', 'partially_rolled_back'] and not scrubbed %}
+<section class="stack">
+  <h2>{% if batch.status == 'partially_rolled_back' %}Retry rollback{% else %}Rollback{% endif %}</h2>
+  <p class="lede">Super Admin only. Restores stored before-values and soft-deletes rows created by this import. Rows edited after commit are skipped and the batch becomes partially rolled back; you may retry to finish remaining rows.</p>
+  <form method="post" action="/imports/{{ batch.id }}/rollback" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="rollback_note">Note (optional)</label>
+    <textarea id="rollback_note" name="review_note" rows="2" maxlength="2000"></textarea>
+    <button type="submit" class="danger">{% if batch.status == 'partially_rolled_back' %}Retry roll back{% else %}Roll back{% endif %}</button>
+  </form>
+</section>
+{% endif %}
+
+<section class="report-block">
+  <h2>Rows ({{ row_total }} total · page {{ row_page }} of {{ row_pages }})</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Row</th>
+        <th>VoterId</th>
+        <th>Class</th>
+        <th>Reason / diff</th>
+        <th>Decision</th>
+        {% if can_review and batch.status == 'pending' %}<th>Set</th>{% endif %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td>{{ row.row_number or "—" }}</td>
+        <td translate="no">{{ row.voter_id or "—" }}</td>
+        <td>{{ row.classification }}</td>
+        <td>
+          {% if row.invalid_reason %}{{ row.invalid_reason }}{% endif %}
+          {% if row.diff_json %}
+          <details><summary>Field diffs</summary>
+            <pre translate="no">{{ row.diff_json }}</pre>
+          </details>
+          {% endif %}
+        </td>
+        <td>{{ row.row_decision or "—" }}</td>
+        {% if can_review and batch.status == 'pending' %}
+        <td>
+          {% if row.classification not in ['invalid', 'duplicate'] %}
+          <form method="post" action="/imports/{{ batch.id }}/rows/{{ row.id }}/decision" class="inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button name="row_decision" value="approved" type="submit">Approve</button>
+            <button name="row_decision" value="rejected" type="submit">Reject</button>
+          </form>
+          {% endif %}
+        </td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if row_pages > 1 %}
+  <p class="actions">
+    {% if row_page > 1 %}<a class="button ghost" href="/imports/{{ batch.id }}?row_page={{ row_page - 1 }}">Previous rows</a>{% endif %}
+    {% if row_page < row_pages %}<a class="button ghost" href="/imports/{{ batch.id }}?row_page={{ row_page + 1 }}">Next rows</a>{% endif %}
+  </p>
+  {% endif %}
+</section>
+{% endblock %}

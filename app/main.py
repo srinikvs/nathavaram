@@ -26,6 +26,7 @@ from app.services.campaign_scheduler import scheduler_loop
 from app.services.throttle import LoginThrottle
 from app.web.approval_routes import router as approval_web_router
 from app.web.campaign_routes import router as campaign_web_router
+from app.web.import_routes import router as import_web_router
 from app.web.issue_routes import router as issue_web_router
 from app.web.routes import LoginRequired, PasswordChangeRequired
 from app.web.routes import router as web_router
@@ -77,6 +78,16 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         logging.basicConfig(level=logging.INFO)
+        # Imports hash EPICs with the retention key — fail closed if unavailable.
+        from app.services.retention import retention_hmac_key
+        from app.services.voter_imports.constants import configure_import_hash_salt
+
+        configure_import_hash_salt(
+            retention_hmac_key(
+                secret_key=settings.secret_key,
+                retention_hash_key=getattr(settings, "retention_hash_key", None),
+            )
+        )
         # Migrations open the SQLite file before init_db runs, so create its directory first.
         ensure_sqlite_parent(settings.database_url)
         run_migrations(settings.database_url)
@@ -100,15 +111,36 @@ def create_app() -> FastAPI:
 
         def _run_scrub() -> None:
             from app.services.approvals import scrub_expired_decided_requests
+            from app.services.retention import (
+                retention_hmac_key,
+                run_import_retention_pass,
+            )
 
             if database.SessionLocal is None:
                 return
             session = database.SessionLocal()
             try:
+                # Change-request scrub uses request_retention_days (may early-return when <1).
                 scrub_expired_decided_requests(
                     session,
                     settings.request_retention_days,
                     should_stop=retention_scrub_stop.is_set,
+                )
+                # Import scrub/expire are independent — always run with their own settings.
+                salt = retention_hmac_key(
+                    secret_key=settings.secret_key,
+                    retention_hash_key=getattr(settings, "retention_hash_key", None),
+                )
+                run_import_retention_pass(
+                    session,
+                    import_retention_days=int(
+                        getattr(settings, "import_retention_days", 180) or 180
+                    ),
+                    pending_max_days=int(
+                        getattr(settings, "import_pending_max_days", 30) or 30
+                    ),
+                    should_stop=retention_scrub_stop.is_set,
+                    hash_salt=salt,
                 )
             finally:
                 session.close()
@@ -181,6 +213,11 @@ def create_app() -> FastAPI:
     # In-memory, per-process login limiter; see docs/SECURITY.md for the caveats.
     app.state.login_throttle = LoginThrottle()
 
+    from app.middleware_import_size import ImportUploadSizeLimitMiddleware
+
+    # Pure ASGI wrapper — do not overwrite request._receive.
+    app.add_middleware(ImportUploadSizeLimitMiddleware)
+
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         response = await call_next(request)
@@ -232,6 +269,7 @@ def create_app() -> FastAPI:
     app.include_router(campaigns.router)
     app.include_router(web_router)
     app.include_router(approval_web_router)
+    app.include_router(import_web_router)
     app.include_router(issue_web_router)
     app.include_router(campaign_web_router)
     app.mount("/static", StaticFiles(directory=str(ROOT / "app" / "static")), name="static")

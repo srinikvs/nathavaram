@@ -83,9 +83,12 @@ def _web_login(ctx, username: str = "admin", password: str = "admin-pass-123") -
 
 
 def _web_upload(ctx, name: str, content: bytes, mime: str = XLSX_MIME):
-    token = csrf_from_page(ctx.client.get("/import").text)
+    token = csrf_from_page(ctx.client.get("/import/legacy").text)
     return ctx.client.post(
-        "/import", data={"csrf_token": token}, files={"file": (name, content, mime)}
+        "/import/legacy",
+        data={"csrf_token": token},
+        files={"file": (name, content, mime)},
+        follow_redirects=False,
     )
 
 
@@ -184,20 +187,23 @@ def test_only_the_first_sheet_is_read(ctx):
     assert ctx.client.get("/api/voters/ZZZ4500002", headers=ctx.auth).status_code == 404
 
 
-def test_duplicate_voter_id_is_skipped_and_reported_like_csv(ctx):
+def test_duplicate_voter_id_updates_matched_under_stage_apply_rules(ctx):
+    """Gate-off API uses stage_import apply rules: existing EPICs update, not insert-only skip."""
     assert _api_xlsx(ctx, _xlsx([_row("ZZZ4600001")])).json()["imported"] == 1
     again = _api_xlsx(ctx, _xlsx([_row("ZZZ4600001", FirstName="Changed"), _row("ZZZ4600002")]))
     report = again.json()
-    assert (report["imported"], report["skipped"]) == (1, 1)
-    assert report["errors"][0]["field"] == "VoterId"
-    assert report["errors"][0]["message"] == "VoterId ZZZ4600001 already exists"
-    assert _voter(ctx, "ZZZ4600001")["first_name"] == "Testperson"
+    assert again.status_code == 200, again.text
+    # 1 matched_changed + 1 new; no invalid/duplicate errors for the existing EPIC.
+    assert report["imported"] == 2
+    assert _voter(ctx, "ZZZ4600001")["first_name"] == "Changed"
+    assert _voter(ctx, "ZZZ4600002")["first_name"] == "Testperson"
 
 
 def test_duplicate_voter_id_inside_one_xlsx_matches_csv_message(ctx):
     report = _api_xlsx(ctx, _xlsx([_row("ZZZ4700001"), _row("ZZZ4700001")])).json()
     assert (report["imported"], report["skipped"]) == (1, 1)
-    assert report["errors"][0]["message"] == "Duplicate VoterId ZZZ4700001 earlier in this file"
+    # Staged path stores the reason code (no raw EPIC in the message).
+    assert report["errors"][0]["message"] == "duplicate"
 
 
 def test_legacy_headers_and_dropped_columns_work_on_xlsx(ctx):
@@ -255,6 +261,7 @@ def test_header_rules_match_csv_with_excel_wording(ctx):
 
 def test_row_limit_applies_to_xlsx(ctx, monkeypatch):
     monkeypatch.setattr("app.services.impex.IMPORT_ROW_LIMIT", 2)
+    monkeypatch.setattr("app.services.voter_imports.parse.IMPORT_ROW_LIMIT", 2)
     rows = [_row("ZZZ5100001"), _row("ZZZ5100002"), _row("ZZZ5100003")]
     response = _api_xlsx(ctx, _xlsx(rows))
     assert response.status_code == 400
@@ -283,7 +290,7 @@ def test_other_file_types_are_rejected_on_the_xlsx_api(ctx, name):
 
 def test_csv_upload_to_the_xlsx_endpoint_is_rejected(ctx):
     response = _api_xlsx(ctx, _csv([_row("ZZZ5200001")]), name="voters.csv")
-    assert response.status_code == 400
+    assert response.status_code == 415
     assert "import.csv" in response.json()["detail"]
 
 
@@ -328,24 +335,26 @@ def test_oversized_csv_keeps_its_message(ctx):
 def test_web_form_imports_xlsx_with_the_same_report(ctx):
     _web_login(ctx)
     ok = _web_upload(ctx, "voters.xlsx", _xlsx([_row("ZZZ5300001"), _row("ZZZ5300002", Gender="Robot")]))
-    assert ok.status_code == 200, ok.text
-    assert "1 imported, 1 skipped, 2 rows read." in ok.text
-    assert "Validation report" in ok.text
+    # Legacy form always stages (auto-commits when gate off) and redirects to the batch.
+    assert ok.status_code == 303, ok.text
+    assert ok.headers["location"].startswith("/imports/")
     assert _voter(ctx, "ZZZ5300001")["gender"] == "Female"
+    assert ctx.client.get("/api/voters/ZZZ5300002", headers=ctx.auth).status_code == 404
 
 
 def test_web_form_still_imports_csv(ctx):
     _web_login(ctx)
     ok = _web_upload(ctx, "voters.csv", _csv([_row("ZZZ5400001")]), mime="text/csv")
-    assert ok.status_code == 200, ok.text
-    assert "1 imported, 0 skipped, 1 rows read." in ok.text
+    assert ok.status_code == 303, ok.text
+    assert ok.headers["location"].startswith("/imports/")
+    assert _voter(ctx, "ZZZ5400001")["first_name"] == "Testperson"
 
 
 def test_web_form_detects_xlsx_by_signature_when_named_csv(ctx):
     _web_login(ctx)
     ok = _web_upload(ctx, "voters.csv", _xlsx([_row("ZZZ5500001")]), mime="text/csv")
-    assert ok.status_code == 200, ok.text
-    assert "1 imported" in ok.text
+    assert ok.status_code == 303, ok.text
+    assert _voter(ctx, "ZZZ5500001")["first_name"] == "Testperson"
 
 
 @pytest.mark.parametrize("name", ["voters.xls", "voters.ods", "voters.txt"])
@@ -384,11 +393,13 @@ def test_regular_user_gets_403_for_xlsx_import_and_sample(ctx):
     assert _api_xlsx(ctx, _xlsx([_row("ZZZ5600001")]), headers=headers).status_code == 403
     _web_login(ctx, *FIELD_USER)
     token = csrf_from_page(ctx.client.get("/voters").text)
-    assert ctx.client.get("/import").status_code == 403
-    assert ctx.client.get("/sample.xlsx").status_code == 403
-    assert ctx.client.get("/sample.csv").status_code == 403
+    # Legacy direct import stays admin-only; staged /import redirects; samples allowed for uploaders.
+    assert ctx.client.get("/import/legacy").status_code == 403
+    assert ctx.client.get("/import", follow_redirects=False).status_code == 303
+    assert ctx.client.get("/sample.xlsx").status_code == 200
+    assert ctx.client.get("/sample.csv").status_code == 200
     blocked = ctx.client.post(
-        "/import",
+        "/import/legacy",
         data={"csrf_token": token},
         files={"file": ("voters.xlsx", _xlsx([_row("ZZZ5600002")]), XLSX_MIME)},
     )
@@ -430,6 +441,8 @@ def test_sample_xlsx_has_expected_header_and_only_fake_data(ctx):
 def test_sample_xlsx_imports_cleanly(ctx):
     _web_login(ctx)
     content = ctx.client.get("/sample.xlsx").content
+    # Bearer API calls must not also carry the session cookie (CSRF).
+    ctx.client.cookies.clear()
     report = _api_xlsx(ctx, content, name="voters_sample.xlsx").json()
     assert (report["imported"], report["skipped"]) == (9, 0), report
 
@@ -439,7 +452,7 @@ def test_sample_xlsx_imports_cleanly(ctx):
 
 def test_import_page_copy_and_sidebar(ctx):
     _web_login(ctx)
-    page = ctx.client.get("/import")
+    page = ctx.client.get("/import/legacy")
     assert page.status_code == 200
     assert "<title>Import CSV / Excel" in page.text
     assert "<h1>Import CSV / Excel</h1>" in page.text
@@ -452,4 +465,7 @@ def test_import_page_copy_and_sidebar(ctx):
     assert "removed Gender" not in page.text
     assert "Gender is optional" in page.text
     assert "Permanent address and Profession columns are ignored" in page.text
+    staged = ctx.client.get("/imports/new")
+    assert staged.status_code == 200
+    assert "New voter import" in staged.text
     assert "Import CSV / Excel" in ctx.client.get("/voters").text

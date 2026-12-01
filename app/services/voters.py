@@ -245,15 +245,47 @@ def strip_to_tombstone(voter: Voter) -> None:
     voter.first_name = ""
 
 
-def soft_delete_voter(db: Session, voter: Voter, source_id: str, now: str) -> None:
+def soft_delete_voter(
+    db: Session,
+    voter: Voter,
+    source_id: str,
+    now: str,
+    *,
+    expected_revision: int | None = None,
+    new_revision: int | None = None,
+) -> bool:
     """Soft-delete one loaded row without committing (shared by single and bulk delete).
 
     Every field is kept, so the row can be restored exactly. It leaves the active list.
+    When ``expected_revision`` is set, uses a CAS ``UPDATE … WHERE revision=?`` and returns
+    whether the row matched; otherwise bumps revision in-session and returns True.
     """
+    from sqlalchemy import update
+
+    rev = new_revision if new_revision is not None else allocate_revision(db)
+    if expected_revision is not None:
+        result = db.execute(
+            update(Voter)
+            .where(Voter.voter_id == voter.voter_id, Voter.revision == expected_revision)
+            .values(
+                deleted_at=now,
+                updated_at=now,
+                source_id=source_id,
+                revision=rev,
+            )
+        )
+        if result.rowcount != 1:
+            return False
+        voter.deleted_at = now
+        voter.updated_at = now
+        voter.source_id = source_id
+        voter.revision = rev
+        return True
     voter.deleted_at = now
     voter.updated_at = now
     voter.source_id = source_id
-    voter.revision = allocate_revision(db)
+    voter.revision = rev
+    return True
 
 
 def soft_delete(db: Session, voter_id: str, source_id: str) -> Voter:
@@ -293,20 +325,19 @@ def hard_delete(db: Session, voter_id: str, source_id: str) -> Voter:
         scrub_change_requests_for_voters,
     )
     from app.services.campaigns import scrub_recipient_mobiles_for_voters
+    from app.services.retention import scrub_import_rows_for_voters
 
     voter = load_any(db, voter_id)
     check_hard_deletable(voter)
     hard_delete_voter(db, voter, source_id, _now())
     scrub_recipient_mobiles_for_voters(db, [voter_id])
     settings = load_settings()
-    scrub_change_requests_for_voters(
-        db,
-        [voter_id],
-        hash_salt=retention_hmac_key(
-            secret_key=settings.secret_key,
-            retention_hash_key=settings.retention_hash_key,
-        ),
+    salt = retention_hmac_key(
+        secret_key=settings.secret_key,
+        retention_hash_key=settings.retention_hash_key,
     )
+    scrub_change_requests_for_voters(db, [voter_id], hash_salt=salt)
+    scrub_import_rows_for_voters(db, [voter_id], hash_salt=salt)
     db.commit()
     db.refresh(voter)
     return voter

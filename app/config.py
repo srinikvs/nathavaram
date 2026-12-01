@@ -71,6 +71,47 @@ class Settings(BaseSettings):
         default=None,
         validation_alias="NATHAVARAM_RETENTION_HASH_KEY",
     )
+    # Per-import-type approval gates (default required for all). No UI toggle yet.
+    import_approval_full: bool = Field(
+        default=True,
+        validation_alias="NATHAVARAM_IMPORT_APPROVAL_FULL",
+    )
+    import_approval_partial: bool = Field(
+        default=True,
+        validation_alias="NATHAVARAM_IMPORT_APPROVAL_PARTIAL",
+    )
+    # Max missing voters a non-admin may mark inactive (also capped at ceil(10% of scope)).
+    # Minimum 1 (Super Admin may still exceed the effective cap at approve).
+    import_missing_inactive_cap: int = Field(
+        default=500,
+        validation_alias="NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP",
+    )
+    # Auto-expire pending/approved import batches older than this many days (scrub PII).
+    import_pending_max_days: int = Field(
+        default=30,
+        validation_alias="NATHAVARAM_IMPORT_PENDING_MAX_DAYS",
+    )
+    # Scrub PII on decided import batches older than this many days (independent of
+    # change-request retention). Env: NATHAVARAM_IMPORT_RETENTION_DAYS (default 180).
+    import_retention_days: int = Field(
+        default=180,
+        validation_alias="NATHAVARAM_IMPORT_RETENTION_DAYS",
+    )
+    # Max import POSTs per user in a rolling minute (API + web upload paths).
+    import_upload_rate_limit: int = Field(
+        default=30,
+        validation_alias="NATHAVARAM_IMPORT_UPLOAD_RATE_LIMIT",
+    )
+    # Max live voters a confirmed missing-scope expansion may cover.
+    import_scope_max_voters: int = Field(
+        default=20_000,
+        validation_alias="NATHAVARAM_IMPORT_SCOPE_MAX_VOTERS",
+    )
+    # Rolling 24h cumulative mark-missing-inactive cap per Manager (Super Admin exempt).
+    import_missing_inactive_daily_cap: int = Field(
+        default=1000,
+        validation_alias="NATHAVARAM_IMPORT_MISSING_INACTIVE_DAILY_CAP",
+    )
 
 
 def normalize_database_url(url: str) -> str:
@@ -213,6 +254,26 @@ def _validate(settings: Settings) -> None:
         raise RuntimeError("CAMPAIGN_CREATE_RATE_LIMIT must be between 1 and 1000")
     if settings.request_retention_days < 1 or settings.request_retention_days > 3650:
         raise RuntimeError("NATHAVARAM_REQUEST_RETENTION_DAYS must be between 1 and 3650")
+    if settings.import_retention_days < 1 or settings.import_retention_days > 3650:
+        raise RuntimeError("NATHAVARAM_IMPORT_RETENTION_DAYS must be between 1 and 3650")
+    if settings.import_pending_max_days < 1 or settings.import_pending_max_days > 3650:
+        raise RuntimeError("NATHAVARAM_IMPORT_PENDING_MAX_DAYS must be between 1 and 3650")
+    if settings.import_upload_rate_limit < 1 or settings.import_upload_rate_limit > 1000:
+        raise RuntimeError("NATHAVARAM_IMPORT_UPLOAD_RATE_LIMIT must be between 1 and 1000")
+    if settings.import_scope_max_voters < 1 or settings.import_scope_max_voters > 1_000_000:
+        raise RuntimeError("NATHAVARAM_IMPORT_SCOPE_MAX_VOTERS must be between 1 and 1000000")
+    if settings.import_missing_inactive_cap < 1 or settings.import_missing_inactive_cap > 1_000_000:
+        raise RuntimeError(
+            "NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP must be between 1 and 1000000"
+        )
+    # Daily mark-missing cap: minimum 1 (0 is rejected — use Super Admin exemption via role).
+    if (
+        settings.import_missing_inactive_daily_cap < 1
+        or settings.import_missing_inactive_daily_cap > 1_000_000
+    ):
+        raise RuntimeError(
+            "NATHAVARAM_IMPORT_MISSING_INACTIVE_DAILY_CAP must be between 1 and 1000000"
+        )
     sms_url = (settings.sms_api_url or "").strip()
     if sms_url and not sms_url.lower().startswith("https://"):
         raise RuntimeError("SMS_API_URL must use HTTPS when set")

@@ -139,7 +139,7 @@ def test_user_on_deleted_voters_page_gets_managers_and_administrators_wording(ct
     assert ADMIN_ONLY_TEXT not in page.text
 
 
-@pytest.mark.parametrize("path", ["/users", "/import", "/master-data"])
+@pytest.mark.parametrize("path", ["/users", "/import/legacy", "/master-data"])
 @pytest.mark.parametrize("username", [USER, MANAGER])
 def test_user_and_manager_on_admin_only_pages_still_see_administrators_wording(ctx, path, username):
     _accounts(ctx)
@@ -476,7 +476,8 @@ def test_import_of_a_tombstone_voter_id_is_a_conflict_and_changes_nothing(ctx):
 
     report = response.json()
     assert report["imported"] == 0, report
-    assert "permanently delete it first" in report["errors"][0]["message"]
+    # Staged path stores the reason code (no raw EPIC in the message).
+    assert report["errors"][0]["message"] == "unrestorable"
     assert _row("ZZZ2000017") == before
 
 

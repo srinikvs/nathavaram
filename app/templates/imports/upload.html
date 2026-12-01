@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}New import · Nathavaram{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>New voter import</h1>
+    <p class="lede">Upload a UTF-8 CSV or Excel (.xlsx). Rows are staged for Manager / Super Admin approval — voters are not changed until commit.</p>
+  </div>
+  <div class="actions">
+    <a class="button ghost" href="/imports">All imports</a>
+    <a class="button ghost" href="/sample.csv">Sample CSV</a>
+  </div>
+</div>
+{% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="/imports/new" enctype="multipart/form-data" class="stack" id="import-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <label for="import_type">Import type</label>
+  <select id="import_type" name="import_type" required>
+    <option value="full">Full — add new + update matched (never delete automatically)</option>
+    <option value="partial">Partial — update matched voters by EPIC ID</option>
+  </select>
+  <label for="file">CSV or Excel file (.csv, .xlsx)</label>
+  <input id="file" name="file" type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required>
+  <label><input type="checkbox" name="clear_blanks" id="clear_blanks"> Clear blanks — blank cells overwrite existing values</label>
+  <p class="lede">Blank cells and missing columns never overwrite existing values unless Clear blanks is checked (Full and Partial). This flag is shown on the approval screen.</p>
+  <fieldset id="partial-options">
+    <legend>Partial options</legend>
+    <label><input type="radio" name="partial_mode" value="all" checked> Update all supplied columns</label>
+    <label><input type="radio" name="partial_mode" value="selected"> Update only selected fields</label>
+    <div id="field-picks" class="stack" hidden>
+      {% for name, label in fields %}
+      <label><input type="checkbox" name="selected_fields" value="{{ name }}"> {{ label }}</label>
+      {% endfor %}
+    </div>
+    <p class="lede">Selected-fields mode requires at least one field.</p>
+  </fieldset>
+  {% if can_set_scope %}
+  <fieldset id="scope-options">
+    <legend>Full import scope (optional)</legend>
+    <p class="lede">To flag missing voters and optionally mark them inactive on approval, set an explicit scope and confirm it. Blank cells in the file do not invent a scope. Manager / Super Admin only.</p>
+    {% for name, label in scope_fields %}
+    <label for="scope_{{ name }}">{{ label }}</label>
+    <input id="scope_{{ name }}" name="scope_{{ name }}" type="text" autocomplete="off">
+    {% endfor %}
+    <label><input type="checkbox" name="scope_confirmed"> Confirm this scope for missing-voter review</label>
+  </fieldset>
+  {% endif %}
+  <button type="submit">Upload for approval</button>
+</form>
+<script>
+(function () {
+  var type = document.getElementById("import_type");
+  var partial = document.getElementById("partial-options");
+  var picks = document.getElementById("field-picks");
+  var scope = document.getElementById("scope-options");
+  function sync() {
+    partial.hidden = type.value !== "partial";
+    if (scope) scope.hidden = type.value !== "full";
+    var selected = document.querySelector('input[name="partial_mode"][value="selected"]');
+    picks.hidden = !(type.value === "partial" && selected && selected.checked);
+  }
+  type.addEventListener("change", sync);
+  document.querySelectorAll('input[name="partial_mode"]').forEach(function (el) {
+    el.addEventListener("change", sync);
+  });
+  sync();
+})();
+</script>
+{% endblock %}

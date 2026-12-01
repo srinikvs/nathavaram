@@ -206,10 +206,10 @@ def test_web_pages_say_booth_and_ward_not_the_year_labels(ctx):
         "search": ctx.client.post("/voters/search", data={"csrf_token": token, "booth": "12"}).text,
         "new": ctx.client.get("/voters/new").text,
         "reports": ctx.client.get("/reports").text,
-        "import": ctx.client.get("/import").text,
+        "import": ctx.client.get("/import/legacy").text,
     }
 
-    # The import page deliberately documents the legacy headers it still accepts.
+    # The legacy import page deliberately documents the headers it still accepts.
     legacy_note = re.search(r'<p class="lede">Only VoterId.*?</p>', pages["import"], re.S)
     assert legacy_note is not None and '"2024 Booth"' in legacy_note.group(0)
     pages["import"] = pages["import"].replace(legacy_note.group(0), "")
@@ -330,11 +330,17 @@ def test_csv_import_still_rejects_unknown_and_missing_columns(ctx):
 def test_csv_import_duplicate_voter_id_is_reported_per_row(ctx):
     _create(ctx, voter_id="ZZZ0000506", mobile="9000000026")
 
+    # Gate-off stage apply rules: existing EPICs update (matched_changed), not insert-only skip.
     imported = _import(ctx, "\n".join([NEW_HEADER, ROW.format(vid="ZZZ0000506")]))
 
     report = imported.json()
-    assert report["imported"] == 0
-    assert report["errors"][0]["message"] == "VoterId ZZZ0000506 already exists"
+    assert imported.status_code == 200, imported.text
+    assert report["imported"] == 1
+    assert report["errors"] == []
+    stored = ctx.client.post(
+        "/api/voters/search", headers=ctx.auth, json={"voter_id": "ZZZ0000506"}
+    ).json()["items"][0]
+    assert stored["first_name"] == "Csvperson"
 
 
 # --- Migration -------------------------------------------------------------

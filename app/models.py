@@ -55,6 +55,8 @@ class SyncState(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     current_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Monotonic high-water for sync pull cursors (never moves backwards).
+    pull_high_water: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
 class Voter(Base):
@@ -374,7 +376,8 @@ class VoterChangeRequest(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     # Proposed or existing VoterId. Null only if a create somehow lacks one (not used in practice).
-    voter_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    # 64: retention may replace EPIC with "h:" + 32-hex HMAC digest.
+    voter_id: Mapped[str | None] = mapped_column(String(64), index=True)
     action: Mapped[str] = mapped_column(String(16), nullable=False)
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     snapshot_json: Mapped[str] = mapped_column(Text, nullable=False)
@@ -384,3 +387,151 @@ class VoterChangeRequest(Base):
     reviewed_by: Mapped[str | None] = mapped_column(String(36))
     reviewed_at: Mapped[str | None] = mapped_column(String(32))
     review_note: Mapped[str | None] = mapped_column(Text)
+
+
+_IMPORT_TYPE_SQL = "'full', 'partial'"
+_IMPORT_STATUS_SQL = (
+    "'pending', 'approved', 'rejected', 'committed', 'rolled_back', "
+    "'partially_rolled_back', 'expired', 'failed'"
+)
+_IMPORT_CLASS_SQL = (
+    "'new', 'matched_changed', 'matched_unchanged', 'duplicate', 'invalid', "
+    "'missing', 'deleted_existing'"
+)
+
+
+class VoterImportBatch(Base):
+    """Staged Full/Partial voter import awaiting Manager/Admin review.
+
+    Production ``voters`` rows change only on commit (one transaction). Rollback restores
+    only fields this batch changed and is Super Admin (admin) only. Staging JSON may hold
+    PII until hard-delete / retention scrub.
+    """
+
+    __tablename__ = "voter_import_batches"
+    __table_args__ = (
+        CheckConstraint(
+            f"import_type IN ({_IMPORT_TYPE_SQL})", name="ck_voter_import_batches_type"
+        ),
+        CheckConstraint(
+            f"status IN ({_IMPORT_STATUS_SQL})", name="ck_voter_import_batches_status"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    import_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    # 32: fits partially_rolled_back (21) and future status labels.
+    status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    submitted_by: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    submitted_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    reviewed_by: Mapped[str | None] = mapped_column(String(36))
+    reviewed_at: Mapped[str | None] = mapped_column(String(32))
+    review_note: Mapped[str | None] = mapped_column(Text)
+    committed_at: Mapped[str | None] = mapped_column(String(32))
+    committed_by: Mapped[str | None] = mapped_column(String(36))
+    rolled_back_at: Mapped[str | None] = mapped_column(String(32))
+    rolled_back_by: Mapped[str | None] = mapped_column(String(36))
+    clear_blanks: Mapped[bool] = mapped_column(nullable=False, default=False, server_default=false())
+    selected_fields_json: Mapped[str | None] = mapped_column(Text)
+    mark_missing_inactive: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=false()
+    )
+    restore_deleted: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=false()
+    )
+    scope_json: Mapped[str | None] = mapped_column(Text)
+    scope_confirmed: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=false()
+    )
+    total_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_new: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_matched_changed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_matched_unchanged: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_duplicate: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_invalid: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_missing: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_conflict: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_deleted_existing: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rollback_skipped_json: Mapped[str | None] = mapped_column(Text)
+    source_id: Mapped[str | None] = mapped_column(String(64))
+    # SHA-256 of upload bytes — auto-commit failure idempotency / duplicate detection.
+    payload_sha256: Mapped[str | None] = mapped_column(String(64), index=True)
+    # True only after a batch-level retention scrub (not per-row hard-delete scrubbing).
+    retention_scrubbed: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=false()
+    )
+
+
+class VoterImportRow(Base):
+    """One classified row inside a staged import batch.
+
+    ``payload_json`` holds only fields this row will apply (never a full stale snapshot for
+    updates). ``before_revision`` / ``applied_revision`` support optimistic concurrency.
+    """
+
+    __tablename__ = "voter_import_rows"
+    __table_args__ = (
+        CheckConstraint(
+            f"classification IN ({_IMPORT_CLASS_SQL})",
+            name="ck_voter_import_rows_classification",
+        ),
+        CheckConstraint(
+            "row_decision IS NULL OR row_decision IN "
+            "('approved', 'rejected', 'conflict', 'skipped')",
+            name="ck_voter_import_rows_decision",
+        ),
+        Index("ix_voter_import_rows_batch_class", "batch_id", "classification"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("voter_import_batches.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    row_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    classification: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 64: retention may replace EPIC with "h:" + 32-hex HMAC digest.
+    voter_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    invalid_reason: Mapped[str | None] = mapped_column(Text)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    before_json: Mapped[str | None] = mapped_column(Text)
+    diff_json: Mapped[str | None] = mapped_column(Text)
+    row_decision: Mapped[str | None] = mapped_column(String(16))
+    before_revision: Mapped[int | None] = mapped_column(Integer)
+    applied_revision: Mapped[int | None] = mapped_column(Integer)
+
+
+class ImportMissingInactiveLedger(Base):
+    """Authoritative count of missing voters soft-deactivated at commit (Manager daily cap).
+
+    Charged to the approver (``user_id``); unique on ``batch_id`` so retries never
+    double-charge. Rollback does not refund.
+    """
+
+    __tablename__ = "import_missing_inactive_ledger"
+    __table_args__ = (
+        UniqueConstraint("batch_id", name="uq_import_missing_ledger_batch"),
+        CheckConstraint("count >= 0", name="ck_import_missing_ledger_count"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    batch_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("voter_import_batches.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    count: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+
+
+class ImportUploadAttempt(Base):
+    """Per-user import POST attempt for rolling-minute rate limits (includes rejects)."""
+
+    __tablename__ = "import_upload_attempts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False, index=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -12,6 +13,9 @@ from jwt import InvalidTokenError
 
 from app.config import Settings
 from app.models import User
+
+# Defense-in-depth: any EPIC-like token (2–5 letters + 5+ digits), not only XXX#######.
+_EPIC_IN_FLASH = re.compile(r"\b[A-Z]{2,5}\d{5,}\b", re.IGNORECASE)
 
 
 def hash_password(password: str, rounds: int) -> str:
@@ -70,6 +74,36 @@ def csrf_matches(session_token: str, supplied: str | None, settings: Settings) -
     return hmac.compare_digest(expected, supplied.encode("utf-8"))
 
 
+def _scrub_flash_voter_ids(message: str) -> str:
+    """Defense-in-depth: strip EPIC-like tokens. Flash is signed, not encrypted."""
+    return _EPIC_IN_FLASH.sub("[voter]", message)
+
+
+def sign_flash_message(message: str, settings: Settings) -> str:
+    """HMAC-signed flash payload (signed, not encrypted; no VoterIds)."""
+    body = _scrub_flash_voter_ids(message)[:500]
+    digest = hmac.new(
+        settings.secret_key.encode("utf-8"),
+        b"flash:" + body.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return f"{digest}.{body}"
+
+
+def unsign_flash_message(raw: str | None, settings: Settings) -> str | None:
+    if not raw or "." not in raw:
+        return None
+    digest, _, body = raw.partition(".")
+    expected = hmac.new(
+        settings.secret_key.encode("utf-8"),
+        b"flash:" + body.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    if not hmac.compare_digest(digest, expected):
+        return None
+    return body
+
+
 __all__ = [
     "csrf_matches",
     "csrf_token_for",
@@ -78,5 +112,7 @@ __all__ = [
     "decode_access_token",
     "dummy_verify",
     "hash_password",
+    "sign_flash_message",
+    "unsign_flash_message",
     "verify_password",
 ]

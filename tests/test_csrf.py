@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from tests.conftest import csrf_from_page, make_user, voter_payload
-
 ADMIN = {"username": "admin", "password": "admin-pass-123"}
 
 
@@ -73,11 +72,22 @@ def test_search_by_post_with_cookie_needs_the_token(ctx):
 
 
 def test_bearer_requests_do_not_need_the_token(ctx):
-    # The jar still holds a session cookie here, as a browser would.
-    _cookie_login(ctx)
-    with_cookie_present = ctx.client.post("/api/voters", headers=ctx.auth, json=voter_payload())
-    assert with_cookie_present.status_code == 201, with_cookie_present.text
+    # Bearer + session cookie still requires CSRF (browser form with a forged Bearer header).
+    csrf = _cookie_login(ctx)
+    ctx.client.keep_session_with_bearer = True
+    try:
+        with_cookie_no_csrf = ctx.client.post("/api/voters", headers=ctx.auth, json=voter_payload())
+        assert with_cookie_no_csrf.status_code == 403
+        with_cookie_and_csrf = ctx.client.post(
+            "/api/voters",
+            headers={**ctx.auth, "X-CSRF-Token": csrf},
+            json=voter_payload(voter_id="ZZZ1000003", mobile="9000000023"),
+        )
+        assert with_cookie_and_csrf.status_code == 201, with_cookie_and_csrf.text
+    finally:
+        ctx.client.keep_session_with_bearer = False
 
+    # Valid bearer with no session cookie is CSRF-exempt (API clients).
     ctx.client.cookies.clear()
     bearer_only = ctx.client.post(
         "/api/voters", headers=ctx.auth, json=voter_payload(voter_id="ZZZ1000002", mobile="9000000022")
@@ -87,6 +97,21 @@ def test_bearer_requests_do_not_need_the_token(ctx):
         "/api/sync/push", headers=ctx.auth, json={"device_id": "lab-phone-1", "changes": []}
     )
     assert synced.status_code == 200
+
+
+def test_invalid_bearer_with_session_still_needs_csrf(ctx):
+    _cookie_login(ctx)
+    ctx.client.keep_session_with_bearer = True
+    try:
+        bad = ctx.client.post(
+            "/api/voters",
+            headers={"Authorization": "Bearer not-a-real-token"},
+            json=voter_payload(voter_id="ZZZ1000004"),
+        )
+        assert bad.status_code == 403
+        assert "CSRF" in bad.json()["detail"]
+    finally:
+        ctx.client.keep_session_with_bearer = False
 
 
 def test_token_is_bound_to_the_session(ctx):
@@ -137,7 +162,7 @@ def test_html_forms_include_the_token_and_enforce_it(ctx):
 
     # Every other state-changing form carries the token too.
     assert 'name="csrf_token"' in ctx.client.get("/users").text
-    assert 'name="csrf_token"' in ctx.client.get("/import").text
+    assert 'name="csrf_token"' in ctx.client.get("/import/legacy").text
     assert 'name="csrf_token"' in ctx.client.get("/voters").text
     assert ctx.client.post("/logout", follow_redirects=False).status_code == 403
     out = ctx.client.post("/logout", data={"csrf_token": token}, follow_redirects=False)
@@ -147,12 +172,18 @@ def test_html_forms_include_the_token_and_enforce_it(ctx):
 def test_multipart_import_form_is_checked(ctx):
     ctx.client.cookies.clear()
     ctx.client.post("/login", data=ADMIN, follow_redirects=False)
-    token = csrf_from_page(ctx.client.get("/import").text)
+    token = csrf_from_page(ctx.client.get("/import/legacy").text)
     header = "Booth,2024 B.S.No,Ward,Ward S No,VoterId,FirstName,SurName,RelativeName,HouseNo,Gender,Age,Caste,Mobile,C_City,Profession,Party"
     row = "1,10,1,1,ZZZ0000400,Fake,Row,Rel,H-1,Male,40,SampleGroupA,9000000092,Nathavaram,Farmer,"
     files = {"file": ("fake.csv", f"{header}\n{row}\n".encode("utf-8"), "text/csv")}
 
-    assert ctx.client.post("/import", files=files).status_code == 403
-    ok = ctx.client.post("/import", data={"csrf_token": token}, files=files)
-    assert ok.status_code == 200
-    assert "1 imported" in ok.text
+    assert ctx.client.post("/import/legacy", files=files).status_code == 403
+    ok = ctx.client.post(
+        "/import/legacy",
+        data={"csrf_token": token},
+        files=files,
+        follow_redirects=False,
+    )
+    assert ok.status_code == 303
+    assert ok.headers["location"].startswith("/imports/")
+    assert ctx.client.get("/api/voters/ZZZ0000400", headers=ctx.auth).status_code == 200

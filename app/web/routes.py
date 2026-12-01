@@ -13,7 +13,6 @@ from app.config import ROOT
 from app.constants import (
     BULK_EDIT_FIELDS,
     DATA_FIELDS,
-    IMPORT_BYTE_LIMIT,
     LABEL_BY_FIELD,
     PARTIES,
     SEARCH_FILTER_FIELDS,
@@ -26,9 +25,6 @@ from app.errors import ServiceError
 from app.schemas import PasswordChange, ResetPassword, UserCreate, VoterSearch, VoterWrite
 from app.security import create_access_token
 from app.services.impex import (
-    ImportRejected,
-    import_upload,
-    oversize_message,
     sample_xlsx_bytes,
     voters_to_csv,
     voters_to_xlsx,
@@ -62,6 +58,7 @@ from app.services.master_data import ENTITIES, build_master_table, tab_list
 from app.services.reports import build_report
 from app.services.users import create_user, delete_user, list_users, reset_user_password
 from app.services.voters import (
+    VOTER_ID_LOCKED_MESSAGE,
     check_hard_deletable,
     create_voter,
     export_voters,
@@ -76,7 +73,6 @@ from app.services.voters import (
     soft_delete,
 )
 from app.validation import local_label
-from app.services.voters import VOTER_ID_LOCKED_MESSAGE
 from app.web.nav import COMING_SOON_PAGES, MANAGER, can_see
 from app.web.templates import render
 
@@ -938,50 +934,19 @@ async def master_bulk_delete(request: Request, db: Session = Depends(get_db), us
     return RedirectResponse(f"/master-data?tab={tab}&done=unused", status_code=303)
 
 
-@router.get("/import")
+@router.get("/import/legacy")
 def import_form(request: Request, user=Depends(web_user)):
+    """Admin-only import entry that still uses the staged Full flow (approval config applies)."""
     if not is_admin(user):
         return _forbidden(request, user)
     return render(request, "import.html", {"user": user, "report": None, "error": None})
 
 
-@router.post("/import")
-async def import_submit(request: Request, db: Session = Depends(get_db), user=Depends(web_user)):
-    if not is_admin(user):
-        return _forbidden(request, user)
-    form = await request.form()
-    upload = form.get("file")
-    if upload is None or not hasattr(upload, "read"):
-        return render(
-            request,
-            "import.html",
-            {"user": user, "report": None, "error": "Choose a CSV or Excel (.xlsx) file"},
-            status_code=400,
-        )
-    filename = getattr(upload, "filename", "") or ""
-    content = await upload.read()
-    if len(content) > IMPORT_BYTE_LIMIT:
-        return render(
-            request,
-            "import.html",
-            {"user": user, "report": None, "error": oversize_message(filename)},
-            status_code=413,
-        )
-    try:
-        report = import_upload(db, filename, content, source_for(user))
-    except ImportRejected as exc:
-        return render(
-            request,
-            "import.html",
-            {"user": user, "report": None, "error": exc.message},
-            status_code=400,
-        )
-    return render(request, "import.html", {"user": user, "report": report, "error": None})
-
-
 @router.get("/sample.csv")
 def sample_csv(request: Request, user=Depends(web_user)):
-    if not is_admin(user):
+    from app.permissions import can_upload_staged_import
+
+    if not (is_admin(user) or can_upload_staged_import(user)):
         return _forbidden(request, user)
     path = ROOT / "sample" / "voters_sample.csv"
     return FileResponse(path, media_type="text/csv; charset=utf-8", filename="voters_sample.csv")
@@ -989,7 +954,9 @@ def sample_csv(request: Request, user=Depends(web_user)):
 
 @router.get("/sample.xlsx")
 def sample_xlsx(request: Request, user=Depends(web_user)):
-    if not is_admin(user):
+    from app.permissions import can_upload_staged_import
+
+    if not (is_admin(user) or can_upload_staged_import(user)):
         return _forbidden(request, user)
     return Response(
         content=sample_xlsx_bytes(ROOT / "sample" / "voters_sample.csv"),

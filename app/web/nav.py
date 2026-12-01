@@ -8,12 +8,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.permissions import can_review_deleted, is_admin, needs_voter_approval
+from app.permissions import (
+    can_review_deleted,
+    can_upload_staged_import,
+    is_admin,
+    needs_voter_approval,
+)
 
 ALL = "all"
 MANAGER = "manager"  # manager or admin
 ADMIN = "admin"
 USER = "user"  # regular user only (not manager/admin)
+STAGED_IMPORT = "staged_import"  # any role that may upload staged imports
 
 
 @dataclass(frozen=True)
@@ -70,10 +76,11 @@ NAV_SECTIONS: tuple[NavSection, ...] = (
             # Approvals stays under Admin; sub-heading groups review vs tools.
             _heading("Review", MANAGER),
             NavItem("Approvals", "/approvals", MANAGER, badge_key="pending_approvals"),
+            NavItem("Imports", "/imports", STAGED_IMPORT),
             _heading("Tools", ADMIN),
             NavItem("Master Data", "/master-data", ADMIN),
             _soon("Survey Report", "/survey-report", ADMIN),
-            NavItem("Import CSV / Excel", "/import", ADMIN),
+            NavItem("Import CSV / Excel", "/imports/new", STAGED_IMPORT),
             NavItem("Users", "/users", ADMIN),
             NavItem("Change password", "/change-password"),
             NavItem("Log out", "/logout", is_logout=True),
@@ -93,6 +100,8 @@ def can_see(user, item: NavItem) -> bool:
         return needs_voter_approval(user)
     if item.audience == MANAGER:
         return can_review_deleted(user)
+    if item.audience == STAGED_IMPORT:
+        return can_upload_staged_import(user)
     return is_admin(user)
 
 

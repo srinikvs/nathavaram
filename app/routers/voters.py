@@ -29,6 +29,7 @@ from app.schemas import (
     BulkVoterHardDelete,
     ChangeRequestPublic,
     DeletedVoterPage,
+    ImportReport,
     VoterPage,
     VoterPatch,
     VoterPublic,
@@ -42,7 +43,8 @@ from app.services.bulk import (
     bulk_hard_delete_voters,
     normalize_ids,
 )
-from app.services.impex import ImportRejected, import_csv, import_upload, voters_to_csv, voters_to_xlsx
+from app.services.impex import ImportRejected, detect_upload_kind, voters_to_csv, voters_to_xlsx
+from app.services import voter_imports as import_svc
 from app.services.voters import (
     create_voter,
     export_voters,
@@ -240,34 +242,159 @@ def export_xlsx(
     )
 
 
+def _imported_count(batch) -> int:
+    """Count applied/applicable rows; omit deleted_existing unless restore_deleted is set."""
+    imported = (batch.count_new or 0) + (batch.count_matched_changed or 0)
+    if batch.restore_deleted:
+        imported += batch.count_deleted_existing or 0
+    return imported
+
+
+def _stage_api_import(
+    db: Session, user: User, *, filename: str, content: bytes
+) -> ImportReport | JSONResponse:
+    """Stage (and maybe auto-commit) a Full import for API upload paths.
+
+    API import endpoints are **Manager / Super Admin only** (``require_manager``).
+    Always ``stage_import`` — never a direct impex write:
+    * Gate on → 202 pending (``imported`` omits deleted_existing unless restore).
+    * Gate off → auto-commit → 200 ImportReport (self-approval bypass is intentional;
+      there is no approval step when the gate is off).
+    """
+    from sqlalchemy import select
+
+    from app.models import VoterImportRow
+    from app.permissions import is_admin
+    from app.schemas import ImportErrorItem
+    from app.services.voter_imports.constants import (
+        GENERIC_USER_REASON_CODES,
+        VOTER_ID_NOT_AVAILABLE,
+    )
+
+    batch = import_svc.stage_import(
+        db,
+        user,
+        import_type=import_svc.TYPE_FULL,
+        filename=filename,
+        payload=content,
+        source_id=source_for(user),
+        clear_blanks=False,
+    )
+    summary = import_svc.batch_summary(batch)
+    imported = _imported_count(batch)
+    skipped = (
+        (batch.count_invalid or 0)
+        + (batch.count_duplicate or 0)
+        + (batch.count_conflict or 0)
+        + (batch.count_matched_unchanged or 0)
+    )
+    errors: list[dict] = []
+    for row in db.scalars(
+        select(VoterImportRow).where(
+            VoterImportRow.batch_id == batch.id,
+            VoterImportRow.classification.in_(
+                [import_svc.CLASS_INVALID, import_svc.CLASS_DUPLICATE]
+            ),
+        )
+    ).all():
+        reason = row.invalid_reason or row.classification
+        field = None
+        message = reason
+        # Non-Super-Admin: collapse existence-oracle codes to one generic message.
+        code = reason.split(":", 1)[0] if isinstance(reason, str) else reason
+        if not is_admin(user) and code in GENERIC_USER_REASON_CODES:
+            field = "VoterId"
+            message = VOTER_ID_NOT_AVAILABLE
+        elif isinstance(reason, str) and reason.startswith("invalid_field:"):
+            field = reason.split(":", 1)[1] or None
+            message = reason
+        elif row.voter_id:
+            field = "VoterId"
+        errors.append(
+            ImportErrorItem(
+                row=row.row_number,
+                field=field,
+                message=message,
+            ).model_dump()
+        )
+    if batch.status == import_svc.STATUS_COMMITTED:
+        return ImportReport(
+            rows_read=batch.total_rows or 0,
+            imported=imported,
+            skipped=skipped,
+            errors=[ImportErrorItem(**e) for e in errors],
+        )
+    return JSONResponse(
+        {
+            "status": batch.status,
+            "batch_id": batch.id,
+            "detail": "Import staged pending approval",
+            "rows_read": batch.total_rows,
+            "imported": imported,
+            "skipped": skipped,
+            "errors": errors,
+            **summary,
+        },
+        status_code=202,
+    )
+
+
 @router.post("/import.csv")
 def post_import(
+    request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    user: User = Depends(require_admin),
+    user: User = Depends(require_manager),
 ):
+    from app.deps import import_body_too_large
+
+    if import_body_too_large(request):
+        raise HTTPException(status_code=413, detail="CSV larger than 5 MB")
     content = file.file.read(IMPORT_BYTE_LIMIT + 1)
     if len(content) > IMPORT_BYTE_LIMIT:
         raise HTTPException(status_code=413, detail="CSV larger than 5 MB")
     try:
-        return import_csv(db, content, source_for(user))
+        kind = detect_upload_kind(file.filename or "upload.csv", content)
+        if kind != "csv":
+            raise HTTPException(
+                status_code=415,
+                detail="This endpoint accepts CSV only; use /api/voters/import.xlsx for Excel",
+            )
+        return _stage_api_import(db, user, filename=file.filename or "upload.csv", content=content)
     except ImportRejected as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 @router.post("/import.xlsx")
 def post_import_xlsx(
+    request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    user: User = Depends(require_admin),
+    user: User = Depends(require_manager),
 ):
+    from app.deps import import_body_too_large
+
+    if import_body_too_large(request):
+        raise HTTPException(status_code=413, detail="Excel file larger than 5 MB")
     content = file.file.read(IMPORT_BYTE_LIMIT + 1)
     if len(content) > IMPORT_BYTE_LIMIT:
         raise HTTPException(status_code=413, detail="Excel file larger than 5 MB")
     try:
-        return import_upload(db, file.filename or "", content, source_for(user), only="xlsx")
+        kind = detect_upload_kind(file.filename or "upload.xlsx", content)
+        if kind != "xlsx":
+            raise HTTPException(
+                status_code=415,
+                detail="This endpoint accepts Excel (.xlsx) only; use /api/voters/import.csv for CSV",
+            )
+        return _stage_api_import(
+            db, user, filename=file.filename or "upload.xlsx", content=content
+        )
     except ImportRejected as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
+    except ServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 @router.get("/{voter_id}", response_model=VoterPublic)

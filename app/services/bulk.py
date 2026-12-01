@@ -146,19 +146,21 @@ def bulk_hard_delete_voters(db: Session, voter_ids: list[str], source_id: str, *
     for voter in voters:
         hard_delete_voter(db, voter, source_id, now)
     from app.config import load_settings
-    from app.services.approvals import retention_hmac_key, scrub_change_requests_for_voters
+    from app.services.approvals import (
+        retention_hmac_key,
+        scrub_change_requests_for_voters,
+    )
     from app.services.campaigns import scrub_recipient_mobiles_for_voters
+    from app.services.retention import scrub_import_rows_for_voters
 
     ids = [voter.voter_id for voter in voters]
     scrub_recipient_mobiles_for_voters(db, ids)
     settings = load_settings()
-    scrub_change_requests_for_voters(
-        db,
-        ids,
-        hash_salt=retention_hmac_key(
-            secret_key=settings.secret_key,
-            retention_hash_key=settings.retention_hash_key,
-        ),
+    salt = retention_hmac_key(
+        secret_key=settings.secret_key,
+        retention_hash_key=settings.retention_hash_key,
     )
+    scrub_change_requests_for_voters(db, ids, hash_salt=salt)
+    scrub_import_rows_for_voters(db, ids, hash_salt=salt)
     db.commit()
     return len(voters)

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 
 import pytest
 
+from tests.csrf_helpers import BearerIsolatingClient
 
-@pytest.fixture
-def ctx(tmp_path, monkeypatch):
+_CSRF_TOKEN_RE = re.compile(r'name="csrf_token" value="([0-9a-f]+)"')
+
+
+def _make_ctx(tmp_path, monkeypatch, *, approval_on: bool):
     db_path = tmp_path / "app.db"
     monkeypatch.setenv("DATABASE_URL", "sqlite:///" + db_path.as_posix())
     monkeypatch.setenv("SECRET_KEY", "test-secret-key-0123456789")
@@ -16,12 +20,19 @@ def ctx(tmp_path, monkeypatch):
     monkeypatch.setenv("ADMIN_PASSWORD", "admin-pass-123")
     monkeypatch.setenv("BCRYPT_ROUNDS", "4")
     monkeypatch.setenv("APP_ENV", "test")
-    from fastapi.testclient import TestClient
+    # Default fixture turns gates off so legacy/API import tests keep writing voters.
+    # ``ctx_approval_on`` keeps product defaults (approval required).
+    monkeypatch.setenv(
+        "NATHAVARAM_IMPORT_APPROVAL_FULL", "true" if approval_on else "false"
+    )
+    monkeypatch.setenv(
+        "NATHAVARAM_IMPORT_APPROVAL_PARTIAL", "true" if approval_on else "false"
+    )
 
     from app.main import create_app
 
     app = create_app()
-    with TestClient(app) as client:
+    with BearerIsolatingClient(app) as client:
         set_must_change("admin", False)  # normal session; force-change tests opt back in
         login = client.post(
             "/api/auth/login",
@@ -29,11 +40,24 @@ def ctx(tmp_path, monkeypatch):
         )
         assert login.status_code == 200, login.text
         token = login.json()["access_token"]
+        # Dual-auth CSRF cases set ``client.keep_session_with_bearer = True`` — see test_csrf.py.
         yield SimpleNamespace(
             client=client,
             auth={"Authorization": f"Bearer {token}"},
             db_path=db_path,
+            approval_on=approval_on,
         )
+
+
+@pytest.fixture
+def ctx(tmp_path, monkeypatch):
+    yield from _make_ctx(tmp_path, monkeypatch, approval_on=False)
+
+
+@pytest.fixture
+def ctx_approval_on(tmp_path, monkeypatch):
+    """Product-default gates: Full/Partial approval required."""
+    yield from _make_ctx(tmp_path, monkeypatch, approval_on=True)
 
 
 def search(ctx, **filters):
@@ -80,9 +104,7 @@ def make_user(
 
 
 def csrf_from_page(html: str) -> str:
-    import re
-
-    match = re.search(r'name="csrf_token" value="([0-9a-f]+)"', html)
+    match = _CSRF_TOKEN_RE.search(html)
     assert match, "page has no csrf_token field"
     return match.group(1)
 

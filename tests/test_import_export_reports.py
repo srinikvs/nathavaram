@@ -111,6 +111,12 @@ def test_import_accepts_old_headers_and_ignores_dropped_columns(ctx):
 
 
 def test_import_revives_a_soft_deleted_voter_id_in_place(ctx):
+    """Gate-off auto-commit uses stage rules: soft-deleted rows need restore_deleted opt-in."""
+    from app import database
+    from app.models import User
+    from app.services import voter_imports as import_svc
+    from tests.conftest import make_user
+
     created = ctx.client.post("/api/voters", headers=ctx.auth, json=voter_payload(voter_id="ZZZ1000700")).json()
     assert ctx.client.delete("/api/voters/ZZZ1000700", headers=ctx.auth).status_code == 200
 
@@ -119,8 +125,34 @@ def test_import_revives_a_soft_deleted_voter_id_in_place(ctx):
         headers=ctx.auth,
         files={"file": ("again.csv", b"VoterId,FirstName\nZZZ1000700,Back\n", "text/csv")},
     )
+    # Without restore_deleted, deleted_existing is not applied / not counted as imported.
+    assert imported.status_code == 200
+    assert imported.json()["imported"] == 0
 
-    assert imported.json()["imported"] == 1
+    make_user(ctx, "imp.reviver", "imp-reviver-pass-123", role="user")
+    db = database.SessionLocal()
+    try:
+        user = db.query(User).filter(User.username == "imp.reviver").one()
+        admin = db.query(User).filter(User.username == "admin").one()
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="restore.csv",
+            payload=b"VoterId,FirstName\nZZZ1000700,Back\n",
+            source_id="test",
+            settings=__import__("types").SimpleNamespace(
+                import_approval_full=True,
+                import_approval_partial=True,
+                import_missing_inactive_cap=500,
+                import_missing_inactive_daily_cap=1000,
+                import_scope_max_voters=20_000,
+            ),
+        )
+        import_svc.approve_batch(db, batch.id, admin, restore_deleted=True)
+        import_svc.commit_batch(db, batch.id, admin)
+    finally:
+        db.close()
     voter = search(ctx, voter_id="ZZZ1000700").json()["items"][0]
     assert voter["first_name"] == "Back"
     assert voter["deleted_at"] is None
@@ -182,15 +214,17 @@ def test_export_neutralises_formulas_and_keeps_plus91_mobile_round_trip(ctx):
     assert not any(cell.startswith(("=", "+", "-", "@", "\t", "\r")) for cell in rows[1] if cell)
 
     assert ctx.client.delete(f"/api/voters/{voter['voter_id']}", headers=ctx.auth).status_code == 200
+    # Soft-deleted revive requires restore_deleted; import the row as a new ID instead.
+    text = exported.content.decode("utf-8-sig").replace("ZZZ1000201", "ZZZ1000299")
     again = ctx.client.post(
         "/api/voters/import.csv",
         headers=ctx.auth,
-        files={"file": ("round-trip.csv", exported.content, "text/csv")},
+        files={"file": ("round-trip.csv", text.encode("utf-8"), "text/csv")},
     )
     assert again.status_code == 200, again.text
     assert again.json()["imported"] == 1
     assert again.json()["errors"] == []
-    restored = search(ctx, voter_id="ZZZ1000201").json()["items"][0]
+    restored = search(ctx, voter_id="ZZZ1000299").json()["items"][0]
     assert restored["mobile"] == "+91 90000 00022"
     assert restored["first_name"] == "=SUM(1+1)"
 
@@ -301,11 +335,12 @@ def test_web_bulk_pages_are_admin_only(ctx):
     page = ctx.client.get("/voters")
     assert page.status_code == 200
     assert "Export CSV" not in page.text
-    assert 'href="/import"' not in page.text
+    assert 'href="/import/legacy"' not in page.text
     token = csrf_value(page.text)
-    assert ctx.client.get("/import").status_code == 403
-    assert ctx.client.get("/sample.csv").status_code == 403
-    assert ctx.client.post("/import", data={"csrf_token": token}).status_code == 403
+    # Field users may open staged import; legacy direct import stays admin-only.
+    assert ctx.client.get("/import/legacy").status_code == 403
+    assert ctx.client.get("/sample.csv").status_code == 200
+    assert ctx.client.post("/import/legacy", data={"csrf_token": token}).status_code == 403
     assert ctx.client.post("/voters/export.csv", data={"csrf_token": token}).status_code == 403
     assert ctx.client.post("/voters/export.xlsx", data={"csrf_token": token}).status_code == 403
     assert ctx.client.get("/users").status_code == 403
@@ -323,12 +358,20 @@ def test_web_admin_can_export_and_import(ctx):
     sheet = ctx.client.post("/voters/export.xlsx", data={"csrf_token": token})
     assert sheet.status_code == 200
     imported = ctx.client.post(
-        "/import",
+        "/import/legacy",
         data={"csrf_token": token},
         files={"file": ("voters_sample.csv", SAMPLE.read_bytes(), "text/csv")},
+        follow_redirects=False,
     )
-    assert imported.status_code == 200
-    assert "9 imported" in imported.text
+    assert imported.status_code == 303
+    assert imported.headers["location"].startswith("/imports/")
+    sample_ids = [
+        line.split(",")[4]
+        for line in SAMPLE.read_text(encoding="utf-8-sig").splitlines()[1:]
+        if line.strip()
+    ]
+    assert len(sample_ids) == 9
+    assert ctx.client.get(f"/api/voters/{sample_ids[0]}", headers=ctx.auth).status_code == 200
 
 
 def test_reports_cover_the_required_breakdowns(ctx):

@@ -13,11 +13,17 @@ these helpers on the server.
 | See Deleted voters, restore             |  no  |   yes   |  yes  |
 | Hard delete (permanent, PII removed)    |  no  |   yes   |  yes  |
 | Approve / reject change requests        |  no  |   yes   |  yes  |
-| Import, export, Master Data            |  no  |   no    |  yes  |
-| Manage user accounts                    |  no  |   no    |  yes  |
+| Staged import upload + own history      |  yes  |   yes   |  yes  |
+| Approve / reject / commit imports       |  no   |   yes*  |  yes  |
+| Rollback committed import               |  no   |   no    |  yes  |
+| Legacy direct import, export, Master    |  no   |   no    |  yes  |
+| Manage user accounts                    |  no   |   no    |  yes  |
 
 *A regular `user` may submit create / edit / soft-delete as a pending change request; the
-voters table is updated only when a manager or admin approves it.
+voters table is updated only when a manager or admin approves it. Staged import submitters
+cannot approve or commit their own batch when approval is required. When a per-type gate is
+off there is no approval step, so Manager/Admin auto-commit (including self-upload) is
+intentional. API import endpoints stay Manager/Admin-only. Rollback remains admin-only.
 """
 
 from __future__ import annotations
@@ -72,7 +78,27 @@ def can_hard_delete(user) -> bool:
 
 
 def can_import(user) -> bool:
+    """Legacy direct (non-staged) import remains admin-only."""
     return is_admin(user)
+
+
+def can_upload_staged_import(user) -> bool:
+    """Any signed-in role may upload a staged Full/Partial import for approval."""
+    return _role(user) in {ROLE_USER, ROLE_MANAGER, ROLE_ADMIN}
+
+
+def can_review_imports(user) -> bool:
+    """Manager or admin may approve, reject, and commit staged imports."""
+    return _role(user) in REVIEW_ROLES
+
+
+def can_rollback_import(user) -> bool:
+    """Super Admin (admin role) may roll back a committed import."""
+    return is_admin(user)
+
+
+def can_view_all_import_history(user) -> bool:
+    return can_review_imports(user)
 
 
 def can_use_master_data(user) -> bool:
@@ -113,6 +139,9 @@ def permission_flags(user) -> dict[str, bool]:
         "restore": can_restore(user),
         "hard_delete": can_hard_delete(user),
         "import": can_import(user),
+        "staged_import": can_upload_staged_import(user),
+        "review_imports": can_review_imports(user),
+        "rollback_import": can_rollback_import(user),
         "master_data": can_use_master_data(user),
         "accounts": can_manage_accounts(user),
         "campaigns_manage": can_manage_campaigns(user),

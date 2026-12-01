@@ -480,7 +480,11 @@ def test_import_export_master_data_and_users_are_403_for_user_and_manager(ctx, r
         "/api/voters/import.csv", headers=headers, files={"file": ("v.csv", csv_text.encode(), "text/csv")}
     )
 
-    assert imported.status_code == 403
+    # API import is Manager / Super Admin only (Users always 403).
+    if role == "user":
+        assert imported.status_code == 403
+    else:
+        assert imported.status_code in (200, 202), imported.text
     assert ctx.client.post("/api/voters/export.csv", headers=headers, json={}).status_code == 403
     assert ctx.client.get("/api/master-data/tabs", headers=headers).status_code == 403
     assert ctx.client.get("/api/users", headers=headers).status_code == 403
@@ -494,7 +498,9 @@ def test_manager_web_pages_for_admin_only_areas_are_403(ctx):
     _roles(ctx)
     _web_login(ctx, MANAGER, PASSWORD)
 
-    for path in ("/import", "/master-data", "/users"):
+    # Legacy direct import stays admin-only; staged /import redirects for managers.
+    assert ctx.client.get("/import", follow_redirects=False).status_code == 303
+    for path in ("/import/legacy", "/master-data", "/users"):
         assert ctx.client.get(path, follow_redirects=False).status_code == 403, path
 
 
