@@ -177,8 +177,8 @@ def hash_voter_id_for_import(voter_id: str | None) -> str | None:
     return hash_voter_id_for_retention(text, require_import_hash_salt())
 
 
-# Back-compat alias — name historically implied truncation; value is a full HMAC.
-truncate_voter_id = hash_voter_id_for_import
+# Stable reason code stored on failed auto-commit batches (never exception args / PII).
+AUTO_COMMIT_FAILED = "AUTO_COMMIT_FAILED"
 
 
 def reason_label(code: str | None, *, detail: str | None = None) -> str:

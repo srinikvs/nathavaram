@@ -1924,7 +1924,10 @@ def test_auto_commit_failure_marks_batch_failed(ctx):
         assert batch is not None
         assert batch.status == "failed"
         assert batch.payload_sha256
-        assert "Auto-commit failed" in (batch.review_note or "")
+        note = batch.review_note or ""
+        assert note.startswith("AUTO_COMMIT_FAILED:")
+        assert "boom" not in note
+        assert "ZZZ2000330" not in note
         # Same bytes refused on retry (idempotency).
         with pytest.raises(ServiceError) as dup:
             import_svc.stage_import(
@@ -3047,3 +3050,320 @@ def test_partially_rolled_back_can_retry_rollback(ctx):
         assert again.status in {"rolled_back", "partially_rolled_back"}
     finally:
         db.close()
+
+
+def test_failed_batch_is_age_scrubbed(ctx):
+    """H1: failed auto-commit batches are included in IMPORT_DECIDED_STATUSES scrub."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.services.retention import scrub_expired_import_batches
+    from app.validation import dump_dt
+
+    settings = SimpleNamespace(
+        import_approval_full=False,
+        import_approval_partial=False,
+        import_missing_inactive_cap=500,
+        import_missing_inactive_daily_cap=1000,
+        import_scope_max_voters=20_000,
+        import_upload_rate_limit=100,
+    )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        with patch(
+            "app.services.voter_imports.commit.apply_commit_rows",
+            side_effect=RuntimeError("boom"),
+        ):
+            with pytest.raises(ServiceError):
+                import_svc.stage_import(
+                    db,
+                    manager,
+                    import_type="full",
+                    filename="scrub-me.csv",
+                    payload=_csv([_row("ZZZ2000950", FirstName="ScrubMe", Mobile="9000000950")]),
+                    source_id="test",
+                    settings=settings,
+                )
+        batch = db.scalars(
+            select(VoterImportBatch).order_by(VoterImportBatch.id.desc())
+        ).first()
+        assert batch is not None and batch.status == "failed"
+        batch.submitted_at = dump_dt(datetime.now(timezone.utc) - timedelta(days=200))
+        if batch.reviewed_at:
+            batch.reviewed_at = batch.submitted_at
+        db.commit()
+        n = scrub_expired_import_batches(db, 180, hash_salt="test-salt")
+        assert n >= 1
+        db.refresh(batch)
+        assert batch.retention_scrubbed is True
+        row = db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+        ).first()
+        assert row is not None
+        assert "9000000950" not in (row.payload_json or "")
+        assert "ZZZ2000950" not in (row.voter_id or "")
+    finally:
+        db.close()
+
+
+def test_auto_commit_failure_review_note_has_no_pii(ctx):
+    """H2: failed auto-commit stores only AUTO_COMMIT_FAILED:ExcClass — never str(exc)."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    epic = "ZZZ2000951"
+    mobile = "9000000951"
+    settings = SimpleNamespace(
+        import_approval_full=False,
+        import_approval_partial=False,
+        import_missing_inactive_cap=500,
+        import_missing_inactive_daily_cap=1000,
+        import_scope_max_voters=20_000,
+        import_upload_rate_limit=100,
+    )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        with patch(
+            "app.services.voter_imports.commit.apply_commit_rows",
+            side_effect=RuntimeError(f"IntegrityError: UNIQUE {epic} mobile={mobile}"),
+        ):
+            with pytest.raises(ServiceError):
+                import_svc.stage_import(
+                    db,
+                    manager,
+                    import_type="full",
+                    filename="pii.csv",
+                    payload=_csv([_row(epic, FirstName="Secret", Mobile=mobile)]),
+                    source_id="test",
+                    settings=settings,
+                )
+        batch = db.scalars(
+            select(VoterImportBatch).order_by(VoterImportBatch.id.desc())
+        ).first()
+        assert batch is not None
+        note = batch.review_note or ""
+        assert note == "AUTO_COMMIT_FAILED:RuntimeError"
+        assert epic not in note
+        assert mobile not in note
+        assert "Secret" not in note
+        assert "IntegrityError" not in note
+    finally:
+        db.close()
+
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": MANAGER, "password": MANAGER_PW},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    detail = ctx.client.get(f"/imports/{batch.id}")
+    assert detail.status_code == 200
+    # Exception text must not surface; staged EPIC rows remain until retention scrub.
+    assert "IntegrityError" not in detail.text
+    assert f"UNIQUE {epic}" not in detail.text
+    assert f"mobile={mobile}" not in detail.text
+    assert "AUTO_COMMIT_FAILED:RuntimeError" in detail.text or "failed" in detail.text.lower()
+
+
+def test_daily_cap_reservation_reversed_when_apply_fails(ctx, monkeypatch):
+    """M1: SQLite early ledger insert is reversed when apply fails after reserve."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.models import ImportMissingInactiveLedger
+
+    monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_DAILY_CAP", "1000")
+    from app.config import load_settings
+
+    if hasattr(load_settings, "cache_clear"):
+        load_settings.cache_clear()
+
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    for vid in ("ZZZ2000960", "ZZZ2000961"):
+        assert (
+            ctx.client.post(
+                "/api/voters",
+                headers=ctx.auth,
+                json=voter_payload(voter_id=vid, first_name="C", village="RevCap"),
+            ).status_code
+            in (200, 201)
+        )
+    db = database.SessionLocal()
+    try:
+        admin = _user(db, "admin")
+        manager = _user(db, MANAGER)
+        batch = import_svc.stage_import(
+            db,
+            admin,
+            import_type="full",
+            filename="rev.csv",
+            payload=_csv([_row("ZZZ2000961", FirstName="Keep", Village="RevCap")]),
+            source_id="test",
+            explicit_scope={"village": "RevCap"},
+            scope_confirmed=True,
+            settings=APPROVAL_ON,
+        )
+        assert batch.count_missing == 1
+        import_svc.approve_batch(
+            db,
+            batch.id,
+            manager,
+            mark_missing_inactive=True,
+            missing_confirm_count=1,
+        )
+        with patch(
+            "app.services.voter_imports.apply.apply_commit_rows",
+            side_effect=RuntimeError("apply boom"),
+        ):
+            with pytest.raises(RuntimeError):
+                import_svc.commit_batch(db, batch.id, manager)
+        assert (
+            db.scalar(
+                select(ImportMissingInactiveLedger).where(
+                    ImportMissingInactiveLedger.batch_id == batch.id
+                )
+            )
+            is None
+        )
+        db.refresh(batch)
+        assert batch.status == "approved"
+    finally:
+        db.close()
+        if hasattr(load_settings, "cache_clear"):
+            load_settings.cache_clear()
+
+
+def test_commit_expired_batch_does_not_leave_ledger_charge(ctx):
+    """M1: committing a scrubbed/expired batch fails without leaving a ledger row."""
+    from app.models import ImportMissingInactiveLedger
+
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    for vid in ("ZZZ2000970", "ZZZ2000971"):
+        assert (
+            ctx.client.post(
+                "/api/voters",
+                headers=ctx.auth,
+                json=voter_payload(voter_id=vid, first_name="E", village="ExpCap"),
+            ).status_code
+            in (200, 201)
+        )
+    db = database.SessionLocal()
+    try:
+        admin = _user(db, "admin")
+        manager = _user(db, MANAGER)
+        batch = import_svc.stage_import(
+            db,
+            admin,
+            import_type="full",
+            filename="exp.csv",
+            payload=_csv([_row("ZZZ2000971", FirstName="Keep", Village="ExpCap")]),
+            source_id="test",
+            explicit_scope={"village": "ExpCap"},
+            scope_confirmed=True,
+            settings=APPROVAL_ON,
+        )
+        import_svc.approve_batch(
+            db,
+            batch.id,
+            manager,
+            mark_missing_inactive=True,
+            missing_confirm_count=1,
+        )
+        batch.retention_scrubbed = True
+        db.commit()
+        with pytest.raises(ServiceError) as exc:
+            import_svc.commit_batch(db, batch.id, manager)
+        assert exc.value.status_code == 409
+        assert (
+            db.scalar(
+                select(ImportMissingInactiveLedger).where(
+                    ImportMissingInactiveLedger.batch_id == batch.id
+                )
+            )
+            is None
+        )
+    finally:
+        db.close()
+
+
+def test_import_rate_limit_counts_rejected_attempts(ctx, monkeypatch):
+    """M2: rate limit checked before parse; rejected uploads still count."""
+    monkeypatch.setenv("NATHAVARAM_IMPORT_UPLOAD_RATE_LIMIT", "2")
+    from app.config import load_settings
+
+    if hasattr(load_settings, "cache_clear"):
+        load_settings.cache_clear()
+
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        settings = load_settings()
+        # Two rejected parses (not CSV) still consume the budget.
+        for _ in range(2):
+            with pytest.raises(Exception):
+                import_svc.stage_import(
+                    db,
+                    manager,
+                    import_type="full",
+                    filename="bad.bin",
+                    payload=b"\x00\x01not-a-csv",
+                    source_id="test",
+                    settings=settings,
+                )
+        with pytest.raises(ServiceError) as exc:
+            import_svc.stage_import(
+                db,
+                manager,
+                import_type="full",
+                filename="ok.csv",
+                payload=_csv([_row("ZZZ2000980", FirstName="Rate")]),
+                source_id="test",
+                settings=settings,
+            )
+        assert exc.value.status_code == 429
+    finally:
+        db.close()
+        if hasattr(load_settings, "cache_clear"):
+            load_settings.cache_clear()
+
+
+def test_pending_filename_redacted_for_non_reviewer(ctx):
+    """L11: pending/approved filenames are redacted for non-reviewers."""
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="secret-roster.csv",
+            payload=_csv([_row("ZZZ2000990", FirstName="Hide")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        bid = batch.id
+    finally:
+        db.close()
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": USER, "password": USER_PW},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    detail = ctx.client.get(f"/imports/{bid}")
+    assert detail.status_code == 200
+    assert "secret-roster.csv" not in detail.text
+    assert "upload-" in detail.text

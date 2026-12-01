@@ -260,6 +260,16 @@ def _validate(settings: Settings) -> None:
         raise RuntimeError("NATHAVARAM_IMPORT_PENDING_MAX_DAYS must be between 1 and 3650")
     if settings.import_upload_rate_limit < 1 or settings.import_upload_rate_limit > 1000:
         raise RuntimeError("NATHAVARAM_IMPORT_UPLOAD_RATE_LIMIT must be between 1 and 1000")
+    if settings.import_scope_max_voters < 1 or settings.import_scope_max_voters > 1_000_000:
+        raise RuntimeError("NATHAVARAM_IMPORT_SCOPE_MAX_VOTERS must be between 1 and 1000000")
+    # Daily mark-missing cap: minimum 1 (0 is rejected — use Super Admin exemption via role).
+    if (
+        settings.import_missing_inactive_daily_cap < 1
+        or settings.import_missing_inactive_daily_cap > 1_000_000
+    ):
+        raise RuntimeError(
+            "NATHAVARAM_IMPORT_MISSING_INACTIVE_DAILY_CAP must be between 1 and 1000000"
+        )
     sms_url = (settings.sms_api_url or "").strip()
     if sms_url and not sms_url.lower().startswith("https://"):
         raise RuntimeError("SMS_API_URL must use HTTPS when set")

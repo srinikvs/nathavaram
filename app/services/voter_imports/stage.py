@@ -696,8 +696,12 @@ def _set_batch_counts(batch: VoterImportBatch, counts: dict[str, int]) -> None:
     batch.count_deleted_existing = counts.get(CLASS_DELETED_EXISTING, 0)
 
 
-def _check_import_upload_rate_limit(db: Session, user: User, settings: Settings) -> None:
-    """Simple per-user rolling-minute cap on staged import POSTs."""
+def _check_and_record_import_upload_attempt(
+    db: Session, user: User, settings: Settings
+) -> None:
+    """Per-user rolling-minute cap; records this attempt before parse (rejects count too)."""
+    from app.models import ImportUploadAttempt
+
     limit = int(getattr(settings, "import_upload_rate_limit", 30) or 30)
     if limit < 1:
         return
@@ -705,10 +709,10 @@ def _check_import_upload_rate_limit(db: Session, user: User, settings: Settings)
     count = int(
         db.scalar(
             select(func.count())
-            .select_from(VoterImportBatch)
+            .select_from(ImportUploadAttempt)
             .where(
-                VoterImportBatch.submitted_by == user.id,
-                VoterImportBatch.submitted_at >= cutoff,
+                ImportUploadAttempt.user_id == user.id,
+                ImportUploadAttempt.created_at >= cutoff,
             )
         )
         or 0
@@ -719,6 +723,8 @@ def _check_import_upload_rate_limit(db: Session, user: User, settings: Settings)
             429,
             "rate_limit",
         )
+    db.add(ImportUploadAttempt(user_id=user.id, created_at=now()))
+    db.commit()
 
 
 def _payload_sha256(payload: bytes) -> str:
@@ -765,13 +771,15 @@ def stage_import(
     ensure_can_upload(user)
     _validate_stage_args(import_type, selected_fields)
 
+    cfg = settings or load_settings()
+    # Rate-limit before parse; every attempt (including rejected uploads) is counted.
+    _check_and_record_import_upload_attempt(db, user, cfg)
+
     headers, raw_rows, label = read_upload(filename, payload)
     mapped, rows_read = parse_table(headers, raw_rows, label)
     if rows_read == 0:
         raise ImportRejected(f"{label} has no data rows")
 
-    cfg = settings or load_settings()
-    _check_import_upload_rate_limit(db, user, cfg)
     digest = _payload_sha256(payload)
     _reject_duplicate_failed_payload(db, user, digest)
     # clear_blanks always requires approval (even when the type gate is off).
@@ -850,9 +858,18 @@ def _recover_failed_auto_commit(db: Session, batch_id: int, exc: Exception) -> N
 
     ``payload_sha256`` on the failed row blocks re-upload of the same bytes (see
     ``_reject_duplicate_failed_payload``). Clear apply side-effects so the batch is inert.
+    ``review_note`` stores only a stable code + exception class — never ``str(exc)`` (PII).
     """
-    from app.services.voter_imports.commit import transition_batch
+    import logging
 
+    from app.services.voter_imports.commit import transition_batch
+    from app.services.voter_imports.constants import AUTO_COMMIT_FAILED
+
+    logging.getLogger("nathavaram.voter_imports").exception(
+        "import auto-commit failed batch_id=%s exc_type=%s",
+        batch_id,
+        type(exc).__name__,
+    )
     from_status = STATUS_COMMITTED
     batch_now = db.get(VoterImportBatch, batch_id)
     if batch_now is not None and batch_now.status == STATUS_APPROVED:
@@ -863,7 +880,7 @@ def _recover_failed_auto_commit(db: Session, batch_id: int, exc: Exception) -> N
         from_status=from_status,
         values={
             "status": STATUS_FAILED,
-            "review_note": f"Auto-commit failed: {type(exc).__name__}: {exc}",
+            "review_note": f"{AUTO_COMMIT_FAILED}:{type(exc).__name__}",
             "reviewed_by": None,
             "reviewed_at": None,
             "committed_at": None,
@@ -887,8 +904,10 @@ def _recover_failed_auto_commit(db: Session, batch_id: int, exc: Exception) -> N
 
 
 def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
+    from app.services.revision import advance_pull_high_water
     from app.services.voter_imports.apply import (
         _planned_missing_inactive,
+        release_missing_daily_cap_reservation,
         reserve_missing_daily_cap,
     )
     from app.services.voter_imports.commit import (
@@ -904,9 +923,10 @@ def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
     rows_for_rev = list(
         db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
     )
-    # Cap reserve before transition writes (SQLite IMMEDIATE side session).
+    # Cap reserve before transition (SQLite early-commits; reverse on CAS/apply failure).
     planned = _planned_missing_inactive(rows_for_rev, batch)
     ledger = reserve_missing_daily_cap(db, batch, user, planned)
+    reserved = ledger is not None
     stamp = now()
     try:
         # CAS APPROVED → COMMITTED before apply; allocate in the same txn as writes.
@@ -936,9 +956,15 @@ def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
             ledger=ledger,
             skip_cap_reserve=True,
         )
+        advance_pull_high_water(db)
         audit("auto_commit", user, batch)
     except Exception as exc:
         db.rollback()
+        if reserved:
+            try:
+                release_missing_daily_cap_reservation(db, batch.id)
+            except Exception:
+                db.rollback()
         try:
             _recover_failed_auto_commit(db, batch.id, exc)
         except Exception:

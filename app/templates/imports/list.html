@@ -49,7 +49,7 @@
     <tr>
       <td><a href="/imports/{{ b.id }}">#{{ b.id }}</a></td>
       <td>{{ b.import_type }}</td>
-      <td translate="no">{{ b.filename }}</td>
+      <td translate="no">{{ filename_by_id.get(b.id, b.filename) }}</td>
       <td>{{ b.status }}</td>
       <td>{% if expiry_by_id.get(b.id) %}{{ expiry_by_id[b.id] }}{% else %}—{% endif %}</td>
       <td>{{ b.total_rows }}</td>

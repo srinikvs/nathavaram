@@ -265,7 +265,7 @@ def _stage_api_import(
 
     from app.models import VoterImportRow
     from app.permissions import is_admin
-    from app.schemas import ImportErrorItem, ImportReport
+    from app.schemas import ImportErrorItem
     from app.services.voter_imports.constants import (
         GENERIC_USER_REASON_CODES,
         VOTER_ID_NOT_AVAILABLE,

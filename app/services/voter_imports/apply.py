@@ -6,7 +6,9 @@ as the voter writes. ``pull_changes`` also caps ``server_revision`` at
 
 Mark-missing daily ledger is charged to the approver who enabled mark-missing
 (``reviewed_by``), falling back to the committer on auto-commit. Unique on
-``batch_id`` — retries do not double-charge. Rollback does **not** refund.
+``batch_id`` — retries do not double-charge. Voter rollback does **not** refund.
+If commit CAS/apply fails after a SQLite early ledger insert, the reservation is
+reversed so SQLite matches PostgreSQL (same-txn) behaviour.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -24,6 +26,7 @@ from app.constants import DATA_FIELDS
 from app.errors import ServiceError
 from app.models import ImportMissingInactiveLedger, User, Voter, VoterImportBatch, VoterImportRow
 from app.permissions import is_admin
+from app.services.revision import advance_pull_high_water
 from app.services.voters import is_unrecoverable_soft_delete, normalize_voter_id
 from app.services.voter_imports.constants import (
     APPLY_CLASSES,
@@ -75,6 +78,31 @@ def _planned_missing_inactive(rows: list[VoterImportRow], batch: VoterImportBatc
         for row in rows
         if row.row_decision == ROW_APPROVED and row.classification == CLASS_MISSING and row.voter_id
     )
+
+
+def _next_revision(rev_iter: Iterator[int]) -> int:
+    try:
+        return next(rev_iter)
+    except StopIteration as exc:
+        raise ServiceError(
+            "Import revision pool exhausted; re-stage or retry the commit",
+            500,
+            "revision",
+        ) from exc
+
+
+def release_missing_daily_cap_reservation(db: Session, batch_id: int) -> None:
+    """Undo a ledger reservation when commit CAS/apply fails (SQLite early-commit path).
+
+    PostgreSQL reserves in the caller's transaction, so ``db.rollback()`` already
+    clears it; this delete is then a no-op. Safe to call after a session rollback.
+    """
+    db.execute(
+        delete(ImportMissingInactiveLedger).where(
+            ImportMissingInactiveLedger.batch_id == batch_id
+        )
+    )
+    db.commit()
 
 
 def _reserve_ledger_in_session(
@@ -281,7 +309,7 @@ def _apply_missing_row(
         return 1, 0
     expected = voter.revision
     stamp = now()
-    new_rev = next(rev_iter)
+    new_rev = _next_revision(rev_iter)
     result = db.execute(
         update(Voter)
         .where(Voter.voter_id == voter.voter_id, Voter.revision == expected)
@@ -327,7 +355,7 @@ def _apply_new_row(
         voter_id=voter_id,
         payload=payload,
         source_id=batch.source_id,
-        revision=next(rev_iter),
+        revision=_next_revision(rev_iter),
     )
     row.applied_revision = voter.revision
     by_id[voter_id] = voter
@@ -377,7 +405,7 @@ def _apply_restore_row(
         payload=clean,
         source_id=batch.source_id,
         clear_deleted=True,
-        new_revision=next(rev_iter),
+        new_revision=_next_revision(rev_iter),
     )
     if new_rev is None:
         row.row_decision = ROW_CONFLICT
@@ -413,7 +441,7 @@ def _apply_matched_row(
         expected_revision=row.before_revision,
         payload=payload,
         source_id=batch.source_id,
-        new_revision=next(rev_iter),
+        new_revision=_next_revision(rev_iter),
     )
     if new_rev is None:
         row.row_decision = ROW_CONFLICT
@@ -480,7 +508,7 @@ def _commit_batch_once(db: Session, batch_id: int, user: User) -> VoterImportBat
         db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
     )
     needed = count_commit_revisions(rows, batch)
-    # Cap reserve first (SQLite IMMEDIATE on a side session) before any write locks.
+    # Cap reserve: Postgres same txn as CAS; SQLite early-commits then reverses on failure.
     planned_missing = _planned_missing_inactive(rows, batch)
     ledger = reserve_missing_daily_cap(db, batch, user, planned_missing)
     stamp = now()
@@ -490,19 +518,20 @@ def _commit_batch_once(db: Session, batch_id: int, user: User) -> VoterImportBat
 
     hashed = hash_voter_id_for_import(batch.filename or "upload") or "h:unknown"
     redacted_name = f"committed-{hashed[2:10] if hashed.startswith('h:') else 'file'}"
-    batch = transition_batch(
-        db,
-        batch_id,
-        from_status=STATUS_APPROVED,
-        values={
-            "status": STATUS_COMMITTED,
-            "committed_at": stamp,
-            "committed_by": user.id,
-            "filename": redacted_name[:255],
-        },
-        conflict_message=NOT_APPROVED,
-    )
+    reserved = ledger is not None
     try:
+        batch = transition_batch(
+            db,
+            batch_id,
+            from_status=STATUS_APPROVED,
+            values={
+                "status": STATUS_COMMITTED,
+                "committed_at": stamp,
+                "committed_by": user.id,
+                "filename": redacted_name[:255],
+            },
+            conflict_message=NOT_APPROVED,
+        )
         rev_pool = allocate_revisions_for_apply(db, needed)
         apply_commit_rows(
             db,
@@ -512,9 +541,12 @@ def _commit_batch_once(db: Session, batch_id: int, user: User) -> VoterImportBat
             ledger=ledger,
             skip_cap_reserve=True,
         )
+        advance_pull_high_water(db)
         db.commit()
     except Exception:
         db.rollback()
+        if reserved:
+            release_missing_daily_cap_reservation(db, batch_id)
         raise
     db.refresh(batch)
     audit("commit", user, batch, conflicts=batch.count_conflict)

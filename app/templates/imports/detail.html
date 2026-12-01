@@ -4,7 +4,7 @@
 <div class="page-head">
   <div>
     <h1>Import #{{ batch.id }}</h1>
-    <p class="lede">{{ batch.import_type|capitalize }} · <span translate="no">{{ batch.filename }}</span> · {{ batch.status }}{% if expires_on %} · Expires on {{ expires_on }}{% endif %}</p>
+    <p class="lede">{{ batch.import_type|capitalize }} · <span translate="no">{{ display_filename or batch.filename }}</span> · {{ batch.status }}{% if expires_on %} · Expires on {{ expires_on }}{% endif %}</p>
   </div>
   <div class="actions">
     <a class="button ghost" href="/imports">All imports</a>

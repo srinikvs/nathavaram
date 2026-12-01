@@ -525,3 +525,13 @@ class ImportMissingInactiveLedger(Base):
     )
     count: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+
+
+class ImportUploadAttempt(Base):
+    """Per-user import POST attempt for rolling-minute rate limits (includes rejects)."""
+
+    __tablename__ = "import_upload_attempts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False, index=True)

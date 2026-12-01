@@ -13,10 +13,24 @@ from app.models import User, VoterImportBatch
 from app.permissions import can_review_imports, can_upload_staged_import
 from app.services.voter_imports.constants import (
     SELF_APPROVE_MESSAGE,
+    STATUS_APPROVED,
+    STATUS_PENDING,
     TYPE_FULL,
     TYPE_PARTIAL,
+    hash_voter_id_for_import,
 )
 from app.services.voter_imports.util import decode_json, loads_json
+
+
+def filename_for_viewer(batch: VoterImportBatch, *, is_reviewer: bool) -> str:
+    """Redact original filename for non-reviewers on pending/approved batches."""
+    name = batch.filename or "upload"
+    if is_reviewer:
+        return name
+    if batch.status in {STATUS_PENDING, STATUS_APPROVED}:
+        hashed = hash_voter_id_for_import(name) or "h:unknown"
+        return f"upload-{hashed[2:10] if hashed.startswith('h:') else 'file'}"
+    return name
 
 
 def approval_required(import_type: str, settings: Settings | None = None) -> bool:
@@ -98,11 +112,11 @@ def list_batches(
     return rows, total
 
 
-def batch_summary(batch: VoterImportBatch) -> dict[str, Any]:
+def batch_summary(batch: VoterImportBatch, *, is_reviewer: bool = True) -> dict[str, Any]:
     return {
         "id": batch.id,
         "import_type": batch.import_type,
-        "filename": batch.filename,
+        "filename": filename_for_viewer(batch, is_reviewer=is_reviewer),
         "status": batch.status,
         "submitted_by": batch.submitted_by,
         "submitted_at": batch.submitted_at,

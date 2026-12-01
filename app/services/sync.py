@@ -49,7 +49,12 @@ from app.schemas import (
     VoterWrite,
 )
 from app.services import approvals as approval_svc
-from app.services.revision import allocate_revision, current_revision, pull_high_water_revision
+from app.services.revision import (
+    advance_pull_high_water,
+    allocate_revision,
+    current_revision,
+    pull_high_water_revision,
+)
 from app.services.voters import (
     UNRECOVERABLE_RESTORE_MESSAGE,
     disallowed_changes,
@@ -124,6 +129,7 @@ def push_changes(db: Session, body: SyncPushRequest, user: User) -> SyncPushResp
     results: list[SyncResult] = []
     for change in body.changes:
         results.append(_apply_guarded(db, change, body.device_id, user))
+    advance_pull_high_water(db)
     db.commit()
     return SyncPushResponse(
         server_time=_server_time(),

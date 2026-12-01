@@ -48,7 +48,7 @@ from app.services.retention import (
     retention_hash_salt,
     retention_hmac_key,
     scrub_change_requests_for_voters,
-    scrub_expired_decided_requests,  # re-exported for main/tests lifespan scrub
+    scrub_expired_decided_requests,
 )
 from app.services.revision import allocate_revision
 from app.services.voters import (

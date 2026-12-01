@@ -54,7 +54,14 @@ REVIEW_CODE_HARD_DELETE_CANCEL = "hard_delete_cancel"
 # Terminal / decided only — never scrub pending or approved-but-uncommitted batches
 # (those are expired separately, then scrubbed with the batch flag).
 IMPORT_DECIDED_STATUSES = frozenset(
-    {"rejected", "committed", "rolled_back", "partially_rolled_back", "expired"}
+    {
+        "rejected",
+        "committed",
+        "rolled_back",
+        "partially_rolled_back",
+        "expired",
+        "failed",
+    }
 )
 
 
@@ -197,7 +204,7 @@ def scrub_import_rows_for_voters(
         ROW_SKIPPED,
         STATUS_COMMITTED,
         STATUS_PARTIALLY_ROLLED_BACK,
-        truncate_voter_id,
+        hash_voter_id_for_import,
     )
 
     ids = [normalize_voter_id(v) for v in voter_ids if v]
@@ -219,7 +226,7 @@ def scrub_import_rows_for_voters(
             display_id = (
                 hash_voter_id_for_retention(raw_id, hash_salt)
                 if hash_salt and raw_id and not str(raw_id).startswith(HASHED_VOTER_ID_PREFIX)
-                else truncate_voter_id(raw_id)
+                else hash_voter_id_for_import(raw_id)
             )
             row.payload_json = scrubbed
             row.before_json = scrubbed
@@ -229,7 +236,7 @@ def scrub_import_rows_for_voters(
             if hash_salt and row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX):
                 row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
             else:
-                row.voter_id = truncate_voter_id(row.voter_id)
+                row.voter_id = hash_voter_id_for_import(row.voter_id)
             batch = touched_batches.get(row.batch_id)
             if batch is None:
                 batch = db.get(VoterImportBatch, row.batch_id)

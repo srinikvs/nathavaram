@@ -227,6 +227,12 @@ def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(w
     pages = max(1, (total + page_size - 1) // page_size)
     settings = request.app.state.settings
     expiry_by_id = {b.id: _expires_on(b, settings) for b in batches}
+    is_reviewer = can_review_imports(user)
+    from app.services.voter_imports.queries import filename_for_viewer
+
+    filename_by_id = {
+        b.id: filename_for_viewer(b, is_reviewer=is_reviewer) for b in batches
+    }
     return render(
         request,
         "imports/list.html",
@@ -235,12 +241,13 @@ def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(w
             "batches": batches,
             "usernames": names,
             "expiry_by_id": expiry_by_id,
+            "filename_by_id": filename_by_id,
             "status_filter": status or "",
             "page": page,
             "pages": pages,
             "total": total,
             "can_upload": can_upload_staged_import(user),
-            "can_review": can_review_imports(user),
+            "can_review": is_reviewer,
         },
     )
 
@@ -402,7 +409,7 @@ def import_detail(
             }
             for item in skipped
         ]
-    summary = import_svc.batch_summary(batch)
+    summary = import_svc.batch_summary(batch, is_reviewer=is_reviewer)
     # Non-managers must not learn soft-delete classification — fold into invalid.
     # Missing counts/IDs are Manager-only.
     if not is_reviewer:
@@ -415,12 +422,14 @@ def import_detail(
         summary["count_missing"] = 0
         summary["scope"] = {}
         summary["scope_confirmed"] = False
+    display_filename = summary.get("filename") or batch.filename
     response = render(
         request,
         "imports/detail.html",
         {
             "user": user,
             "batch": batch,
+            "display_filename": display_filename,
             "summary": summary,
             "rows": display_rows,
             "row_total": row_total,
