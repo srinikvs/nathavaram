@@ -204,6 +204,232 @@ def _classify_update(
     )
 
 
+def _classify_partial(
+    *,
+    batch_id: int,
+    offset: int,
+    voter_id: str,
+    payload_row: dict[str, Any],
+    existing: Voter | None,
+    selected_fields: list[str] | None,
+    clear_blanks: bool,
+) -> tuple[VoterImportRow, str]:
+    # Match get_active(): soft-/hard-deleted look like not found to non-reviewers.
+    if existing is None or existing.deleted_at is not None:
+        if existing is None:
+            code = REASON_NOT_FOUND
+        elif existing.hard_deleted_at is not None or is_unrecoverable_soft_delete(existing):
+            code = REASON_HARD_DELETED
+        else:
+            code = REASON_SOFT_DELETED
+        return (
+            _minimal_error_row(
+                batch_id=batch_id,
+                offset=offset,
+                classification=CLASS_INVALID,
+                voter_id=voter_id,
+                reason_code=code,
+            ),
+            CLASS_INVALID,
+        )
+    return _classify_update(
+        batch_id=batch_id,
+        offset=offset,
+        voter_id=voter_id,
+        payload_row=payload_row,
+        before=snapshot_voter(existing),
+        before_revision=existing.revision,
+        selected_fields=selected_fields,
+        clear_blanks=clear_blanks,
+    )
+
+
+def _classify_soft_deleted_restore(
+    *,
+    batch_id: int,
+    offset: int,
+    voter_id: str,
+    payload_row: dict[str, Any],
+    existing: Voter,
+    clear_blanks: bool,
+) -> tuple[VoterImportRow, str]:
+    """Soft-deleted Full row: merge in memory; store minimal before_json only."""
+    supplied = set(payload_row.keys()) - {"voter_id"}
+    before = snapshot_voter(existing)
+    merged = apply_merge_values(
+        before,
+        payload_row,
+        selected=None,
+        clear_blanks=clear_blanks,
+        supplied_keys=supplied,
+    )
+    parsed, err = validate_write(merged)
+    if err:
+        return (
+            _minimal_error_row(
+                batch_id=batch_id,
+                offset=offset,
+                classification=CLASS_INVALID,
+                voter_id=voter_id,
+                reason_code=_invalid_field_reason(err),
+            ),
+            CLASS_INVALID,
+        )
+    if parsed is None:
+        return (
+            _minimal_error_row(
+                batch_id=batch_id,
+                offset=offset,
+                classification=CLASS_INVALID,
+                voter_id=voter_id,
+                reason_code=REASON_VALIDATION,
+            ),
+            CLASS_INVALID,
+        )
+    after = {f: getattr(parsed, f) for f in DATA_FIELDS}
+    diffs = field_diff(
+        before,
+        after,
+        fields=None,
+        clear_blanks=clear_blanks,
+        supplied_keys=supplied,
+    )
+    if diffs is None:
+        return (
+            _minimal_error_row(
+                batch_id=batch_id,
+                offset=offset,
+                classification=CLASS_INVALID,
+                voter_id=voter_id,
+                reason_code=REASON_VALIDATION,
+            ),
+            CLASS_INVALID,
+        )
+    apply_payload = changed_payload(diffs)
+    apply_payload["voter_id"] = voter_id
+    apply_payload["_restore"] = True
+    return (
+        VoterImportRow(
+            batch_id=batch_id,
+            row_number=offset,
+            classification=CLASS_DELETED_EXISTING,
+            voter_id=voter_id,
+            payload_json=encode(apply_payload),
+            before_json=encode({"voter_id": voter_id, "revision": existing.revision}),
+            diff_json=None,
+            before_revision=existing.revision,
+            invalid_reason=REASON_SOFT_DELETED,
+        ),
+        CLASS_DELETED_EXISTING,
+    )
+
+
+def _classify_new(
+    *,
+    batch_id: int,
+    offset: int,
+    voter_id: str,
+    payload_row: dict[str, Any],
+) -> tuple[VoterImportRow, str]:
+    parsed, err = validate_write(payload_row)
+    if err:
+        return (
+            _minimal_error_row(
+                batch_id=batch_id,
+                offset=offset,
+                classification=CLASS_INVALID,
+                voter_id=voter_id,
+                reason_code=_invalid_field_reason(err),
+            ),
+            CLASS_INVALID,
+        )
+    if parsed is None:
+        return (
+            _minimal_error_row(
+                batch_id=batch_id,
+                offset=offset,
+                classification=CLASS_INVALID,
+                voter_id=voter_id,
+                reason_code=REASON_VALIDATION,
+            ),
+            CLASS_INVALID,
+        )
+    after = {f: getattr(parsed, f) for f in DATA_FIELDS}
+    return (
+        VoterImportRow(
+            batch_id=batch_id,
+            row_number=offset,
+            classification=CLASS_NEW,
+            voter_id=voter_id,
+            payload_json=encode(after),
+            before_json=None,
+            before_revision=None,
+        ),
+        CLASS_NEW,
+    )
+
+
+def _classify_full(
+    *,
+    batch: VoterImportBatch,
+    offset: int,
+    payload_row: dict[str, Any],
+    voter_id: str,
+    existing: Voter | None,
+    clear_blanks: bool,
+    payloads_for_scope: list[dict[str, Any]],
+) -> tuple[VoterImportRow, str]:
+    payloads_for_scope.append(payload_row)
+    if existing is not None and existing.deleted_at is None:
+        return _classify_update(
+            batch_id=batch.id,
+            offset=offset,
+            voter_id=voter_id,
+            payload_row=payload_row,
+            before=snapshot_voter(existing),
+            before_revision=existing.revision,
+            selected_fields=None,
+            clear_blanks=clear_blanks,
+        )
+    if existing is not None and existing.hard_deleted_at is not None:
+        return (
+            _minimal_error_row(
+                batch_id=batch.id,
+                offset=offset,
+                classification=CLASS_INVALID,
+                voter_id=voter_id,
+                reason_code=REASON_HARD_DELETED,
+            ),
+            CLASS_INVALID,
+        )
+    if existing is not None and is_unrecoverable_soft_delete(existing):
+        return (
+            _minimal_error_row(
+                batch_id=batch.id,
+                offset=offset,
+                classification=CLASS_INVALID,
+                voter_id=voter_id,
+                reason_code=REASON_UNRESTORABLE,
+            ),
+            CLASS_INVALID,
+        )
+    if existing is not None and existing.deleted_at is not None:
+        return _classify_soft_deleted_restore(
+            batch_id=batch.id,
+            offset=offset,
+            voter_id=voter_id,
+            payload_row=payload_row,
+            existing=existing,
+            clear_blanks=clear_blanks,
+        )
+    return _classify_new(
+        batch_id=batch.id,
+        offset=offset,
+        voter_id=voter_id,
+        payload_row=payload_row,
+    )
+
+
 def _classify_row(
     *,
     batch: VoterImportBatch,
@@ -250,183 +476,24 @@ def _classify_row(
             ),
             CLASS_INVALID,
         )
-
     if import_type == TYPE_PARTIAL:
-        # Match get_active(): soft-/hard-deleted look like not found to non-reviewers.
-        if existing is None or existing.deleted_at is not None:
-            if existing is None:
-                code = REASON_NOT_FOUND
-            elif existing.hard_deleted_at is not None or is_unrecoverable_soft_delete(existing):
-                code = REASON_HARD_DELETED
-            else:
-                code = REASON_SOFT_DELETED
-            return (
-                _minimal_error_row(
-                    batch_id=batch.id,
-                    offset=offset,
-                    classification=CLASS_INVALID,
-                    voter_id=voter_id,
-                    reason_code=code,
-                ),
-                CLASS_INVALID,
-            )
-        return _classify_update(
+        return _classify_partial(
             batch_id=batch.id,
             offset=offset,
             voter_id=voter_id,
             payload_row=payload_row,
-            before=snapshot_voter(existing),
-            before_revision=existing.revision,
+            existing=existing,
             selected_fields=selected_fields,
             clear_blanks=clear_blanks,
         )
-
-    # FULL
-    payloads_for_scope.append(payload_row)
-    if existing is not None and existing.deleted_at is None:
-        return _classify_update(
-            batch_id=batch.id,
-            offset=offset,
-            voter_id=voter_id,
-            payload_row=payload_row,
-            before=snapshot_voter(existing),
-            before_revision=existing.revision,
-            selected_fields=None,
-            clear_blanks=clear_blanks,
-        )
-
-    if existing is not None and existing.hard_deleted_at is not None:
-        return (
-            _minimal_error_row(
-                batch_id=batch.id,
-                offset=offset,
-                classification=CLASS_INVALID,
-                voter_id=voter_id,
-                reason_code=REASON_HARD_DELETED,
-            ),
-            CLASS_INVALID,
-        )
-
-    if existing is not None and is_unrecoverable_soft_delete(existing):
-        return (
-            _minimal_error_row(
-                batch_id=batch.id,
-                offset=offset,
-                classification=CLASS_INVALID,
-                voter_id=voter_id,
-                reason_code=REASON_UNRESTORABLE,
-            ),
-            CLASS_INVALID,
-        )
-
-    if existing is not None and existing.deleted_at is not None:
-        # Soft-deleted: never *store* existing field values in before_json (minimal CAS
-        # keys only). Merge in memory with the same clear_blanks rules as normal updates
-        # so blanks do not overwrite live fields (e.g. blank is_local → Local).
-        supplied = set(payload_row.keys()) - {"voter_id"}
-        before = snapshot_voter(existing)
-        merged = apply_merge_values(
-            before,
-            payload_row,
-            selected=None,
-            clear_blanks=clear_blanks,
-            supplied_keys=supplied,
-        )
-        parsed, err = validate_write(merged)
-        if err:
-            return (
-                _minimal_error_row(
-                    batch_id=batch.id,
-                    offset=offset,
-                    classification=CLASS_INVALID,
-                    voter_id=voter_id,
-                    reason_code=_invalid_field_reason(err),
-                ),
-                CLASS_INVALID,
-            )
-        if parsed is None:
-            return (
-                _minimal_error_row(
-                    batch_id=batch.id,
-                    offset=offset,
-                    classification=CLASS_INVALID,
-                    voter_id=voter_id,
-                    reason_code=REASON_VALIDATION,
-                ),
-                CLASS_INVALID,
-            )
-        after = {f: getattr(parsed, f) for f in DATA_FIELDS}
-        diffs = field_diff(
-            before,
-            after,
-            fields=None,
-            clear_blanks=clear_blanks,
-            supplied_keys=supplied,
-        )
-        if diffs is None:
-            return (
-                _minimal_error_row(
-                    batch_id=batch.id,
-                    offset=offset,
-                    classification=CLASS_INVALID,
-                    voter_id=voter_id,
-                    reason_code=REASON_VALIDATION,
-                ),
-                CLASS_INVALID,
-            )
-        apply_payload = changed_payload(diffs)
-        apply_payload["voter_id"] = voter_id
-        apply_payload["_restore"] = True
-        return (
-            VoterImportRow(
-                batch_id=batch.id,
-                row_number=offset,
-                classification=CLASS_DELETED_EXISTING,
-                voter_id=voter_id,
-                payload_json=encode(apply_payload),
-                before_json=encode({"voter_id": voter_id, "revision": existing.revision}),
-                diff_json=None,
-                before_revision=existing.revision,
-                invalid_reason=REASON_SOFT_DELETED,
-            ),
-            CLASS_DELETED_EXISTING,
-        )
-
-    parsed, err = validate_write(payload_row)
-    if err:
-        return (
-            _minimal_error_row(
-                batch_id=batch.id,
-                offset=offset,
-                classification=CLASS_INVALID,
-                voter_id=voter_id,
-                reason_code=_invalid_field_reason(err),
-            ),
-            CLASS_INVALID,
-        )
-    if parsed is None:
-        return (
-            _minimal_error_row(
-                batch_id=batch.id,
-                offset=offset,
-                classification=CLASS_INVALID,
-                voter_id=voter_id,
-                reason_code=REASON_VALIDATION,
-            ),
-            CLASS_INVALID,
-        )
-    after = {f: getattr(parsed, f) for f in DATA_FIELDS}
-    return (
-        VoterImportRow(
-            batch_id=batch.id,
-            row_number=offset,
-            classification=CLASS_NEW,
-            voter_id=voter_id,
-            payload_json=encode(after),
-            before_json=None,
-            before_revision=None,
-        ),
-        CLASS_NEW,
+    return _classify_full(
+        batch=batch,
+        offset=offset,
+        payload_row=payload_row,
+        voter_id=voter_id,
+        existing=existing,
+        clear_blanks=clear_blanks,
+        payloads_for_scope=payloads_for_scope,
     )
 
 
@@ -489,86 +556,67 @@ def _add_missing_rows(
             break
 
 
-def stage_import(
-    db: Session,
-    user: User,
-    *,
-    import_type: str,
-    filename: str,
-    payload: bytes,
-    source_id: str,
-    clear_blanks: bool = False,
-    selected_fields: list[str] | None = None,
-    explicit_scope: dict[str, str] | None = None,
-    scope_confirmed: bool = False,
-    settings: Settings | None = None,
-) -> VoterImportBatch:
-    ensure_can_upload(user)
+def _validate_stage_args(
+    import_type: str, selected_fields: list[str] | None
+) -> None:
     if import_type not in TYPES:
         raise ServiceError("import_type must be full or partial", 400, "import_type")
     if import_type == TYPE_FULL and selected_fields is not None:
         raise ServiceError("selected_fields is only valid for partial imports", 400, "selected_fields")
-    if selected_fields is not None:
-        if not selected_fields:
+    if selected_fields is None:
+        return
+    if not selected_fields:
+        raise ServiceError(
+            "Select at least one field when using selected-fields mode",
+            400,
+            "selected_fields",
+        )
+    bad = [f for f in selected_fields if f not in DATA_FIELDS or f == "voter_id"]
+    if bad:
+        raise ServiceError(f"Unknown selected fields: {', '.join(bad)}", 400, "selected_fields")
+
+
+def _clean_explicit_scope(
+    *,
+    import_type: str,
+    explicit_scope: dict[str, str] | None,
+    scope_confirmed: bool,
+    may_scope: bool,
+) -> tuple[dict[str, str], bool]:
+    """Only Manager / Super Admin may set Full-import scope for missing flagging."""
+    cleaned: dict[str, str] = {}
+    if import_type != TYPE_FULL:
+        return cleaned, False
+    if not may_scope:
+        return cleaned, False
+    if not explicit_scope:
+        return cleaned, bool(scope_confirmed)
+    for field, value in explicit_scope.items():
+        if field not in SCOPE_FIELDS:
+            raise ServiceError(f"Unknown scope field: {field}", 400, "scope")
+        text = str(value or "").strip()
+        if not text:
+            continue
+        max_len = SCOPE_FIELD_MAX_LEN.get(field, 128)
+        if len(text) > max_len:
             raise ServiceError(
-                "Select at least one field when using selected-fields mode",
+                f"scope_{field} exceeds {max_len} characters",
                 400,
-                "selected_fields",
+                f"scope_{field}",
             )
-        bad = [f for f in selected_fields if f not in DATA_FIELDS or f == "voter_id"]
-        if bad:
-            raise ServiceError(f"Unknown selected fields: {', '.join(bad)}", 400, "selected_fields")
+        cleaned[field] = text
+    return cleaned, bool(scope_confirmed)
 
-    headers, raw_rows, label = read_upload(filename, payload)
-    mapped, rows_read = parse_table(headers, raw_rows, label)
-    if rows_read == 0:
-        raise ImportRejected(f"{label} has no data rows")
 
-    cfg = settings or load_settings()
-    # clear_blanks always requires approval (even when the type gate is off).
-    # Approval-off auto-commit is Manager / Super Admin only. A User always stages.
-    gate_off = not approval_required(import_type, cfg)
-    auto_commit = gate_off and can_review_imports(user) and not bool(clear_blanks)
-
-    cleaned_explicit: dict[str, str] = {}
-    # Partial imports never persist scope_json (missing expansion is Full-only).
-    if import_type == TYPE_FULL and explicit_scope:
-        for field, value in explicit_scope.items():
-            if field not in SCOPE_FIELDS:
-                raise ServiceError(f"Unknown scope field: {field}", 400, "scope")
-            text = str(value or "").strip()
-            if not text:
-                continue
-            max_len = SCOPE_FIELD_MAX_LEN.get(field, 128)
-            if len(text) > max_len:
-                raise ServiceError(
-                    f"scope_{field} exceeds {max_len} characters",
-                    400,
-                    f"scope_{field}",
-                )
-            cleaned_explicit[field] = text
-
-    batch = VoterImportBatch(
-        import_type=import_type,
-        filename=(filename or "upload")[:255],
-        status=STATUS_APPROVED if auto_commit else STATUS_PENDING,
-        submitted_by=user.id,
-        submitted_at=now(),
-        clear_blanks=bool(clear_blanks),
-        selected_fields_json=encode(selected_fields) if selected_fields is not None else None,
-        scope_confirmed=bool(
-            import_type == TYPE_FULL and scope_confirmed and cleaned_explicit
-        ),
-        source_id=source_id,
-        total_rows=rows_read,
-    )
-    if import_type == TYPE_FULL and cleaned_explicit and scope_confirmed:
-        batch.scope_json = encode(cleaned_explicit)
-    db.add(batch)
-    db.flush()
-
-    prepared, file_ids, seen_in_file = _prepare_ids(mapped)
-    by_id = load_voters_by_ids(db, file_ids)
+def _classify_prepared_rows(
+    *,
+    batch: VoterImportBatch,
+    import_type: str,
+    prepared: list,
+    by_id: dict[str, Voter],
+    selected_fields: list[str] | None,
+    clear_blanks: bool,
+) -> tuple[list[VoterImportRow], dict[str, int], list[dict[str, Any]]]:
     staging_rows: list[VoterImportRow] = []
     payloads_for_scope: list[dict[str, Any]] = []
     counts = {
@@ -580,7 +628,6 @@ def stage_import(
         CLASS_MISSING: 0,
         CLASS_DELETED_EXISTING: 0,
     }
-
     for offset, payload_row, voter_id, early_error in prepared:
         row, klass = _classify_row(
             batch=batch,
@@ -596,26 +643,46 @@ def stage_import(
         )
         staging_rows.append(row)
         counts[klass] = counts.get(klass, 0) + 1
+    return staging_rows, counts, payloads_for_scope
 
-    if import_type == TYPE_FULL:
-        inferred = infer_scope(payloads_for_scope)
-        if cleaned_explicit and scope_confirmed:
-            batch.scope_json = encode(cleaned_explicit)
-            batch.scope_confirmed = True
-            scope_max = int(getattr(cfg, "import_scope_max_voters", 20_000) or 20_000)
-            _add_missing_rows(
-                db,
-                batch,
-                scope=cleaned_explicit,
-                seen_in_file=seen_in_file,
-                staging_rows=staging_rows,
-                counts=counts,
-                scope_max_voters=max(1, scope_max),
-            )
-        elif inferred and not batch.scope_json:
-            batch.scope_json = encode(inferred)
-            batch.scope_confirmed = False
 
+def _attach_scope_and_missing(
+    db: Session,
+    batch: VoterImportBatch,
+    *,
+    cfg: Settings,
+    cleaned_explicit: dict[str, str],
+    scope_confirmed: bool,
+    seen_in_file: dict[str, int],
+    staging_rows: list[VoterImportRow],
+    counts: dict[str, int],
+    payloads_for_scope: list[dict[str, Any]],
+) -> None:
+    from app.services.voter_imports.constants import DEFAULT_SCOPE_MAX_VOTERS
+
+    inferred = infer_scope(payloads_for_scope)
+    if cleaned_explicit and scope_confirmed:
+        batch.scope_json = encode(cleaned_explicit)
+        batch.scope_confirmed = True
+        scope_max = int(
+            getattr(cfg, "import_scope_max_voters", DEFAULT_SCOPE_MAX_VOTERS)
+            or DEFAULT_SCOPE_MAX_VOTERS
+        )
+        _add_missing_rows(
+            db,
+            batch,
+            scope=cleaned_explicit,
+            seen_in_file=seen_in_file,
+            staging_rows=staging_rows,
+            counts=counts,
+            scope_max_voters=max(1, scope_max),
+        )
+    elif inferred and not batch.scope_json:
+        batch.scope_json = encode(inferred)
+        batch.scope_confirmed = False
+
+
+def _set_batch_counts(batch: VoterImportBatch, counts: dict[str, int]) -> None:
     batch.count_new = counts[CLASS_NEW]
     batch.count_matched_changed = counts[CLASS_MATCHED_CHANGED]
     batch.count_matched_unchanged = counts[CLASS_MATCHED_UNCHANGED]
@@ -624,74 +691,173 @@ def stage_import(
     batch.count_missing = counts[CLASS_MISSING]
     batch.count_deleted_existing = counts.get(CLASS_DELETED_EXISTING, 0)
 
-    db.add_all(staging_rows)
+
+def stage_import(
+    db: Session,
+    user: User,
+    *,
+    import_type: str,
+    filename: str,
+    payload: bytes,
+    source_id: str,
+    clear_blanks: bool = False,
+    selected_fields: list[str] | None = None,
+    explicit_scope: dict[str, str] | None = None,
+    scope_confirmed: bool = False,
+    settings: Settings | None = None,
+) -> VoterImportBatch:
+    ensure_can_upload(user)
+    _validate_stage_args(import_type, selected_fields)
+
+    headers, raw_rows, label = read_upload(filename, payload)
+    mapped, rows_read = parse_table(headers, raw_rows, label)
+    if rows_read == 0:
+        raise ImportRejected(f"{label} has no data rows")
+
+    cfg = settings or load_settings()
+    # clear_blanks always requires approval (even when the type gate is off).
+    # Approval-off auto-commit is Manager / Super Admin only. A User always stages.
+    gate_off = not approval_required(import_type, cfg)
+    auto_commit = gate_off and can_review_imports(user) and not bool(clear_blanks)
+    may_scope = can_review_imports(user)
+    cleaned_explicit, scope_confirmed = _clean_explicit_scope(
+        import_type=import_type,
+        explicit_scope=explicit_scope,
+        scope_confirmed=scope_confirmed,
+        may_scope=may_scope,
+    )
+
+    batch = VoterImportBatch(
+        import_type=import_type,
+        filename=(filename or "upload")[:255],
+        status=STATUS_APPROVED if auto_commit else STATUS_PENDING,
+        submitted_by=user.id,
+        submitted_at=now(),
+        clear_blanks=bool(clear_blanks),
+        selected_fields_json=encode(selected_fields) if selected_fields is not None else None,
+        scope_confirmed=bool(
+            import_type == TYPE_FULL and may_scope and scope_confirmed and cleaned_explicit
+        ),
+        source_id=source_id,
+        total_rows=rows_read,
+    )
+    if import_type == TYPE_FULL and may_scope and cleaned_explicit and scope_confirmed:
+        batch.scope_json = encode(cleaned_explicit)
+    db.add(batch)
     db.flush()
 
-    if auto_commit:
-        from app.services.voter_imports.commit import (
-            _auto_approve_rows,
-            _count_commit_revisions,
-            apply_commit_rows,
-            transition_batch,
+    prepared, file_ids, seen_in_file = _prepare_ids(mapped)
+    by_id = load_voters_by_ids(db, file_ids)
+    staging_rows, counts, payloads_for_scope = _classify_prepared_rows(
+        batch=batch,
+        import_type=import_type,
+        prepared=prepared,
+        by_id=by_id,
+        selected_fields=selected_fields,
+        clear_blanks=clear_blanks,
+    )
+    if import_type == TYPE_FULL:
+        _attach_scope_and_missing(
+            db,
+            batch,
+            cfg=cfg,
+            cleaned_explicit=cleaned_explicit,
+            scope_confirmed=scope_confirmed,
+            seen_in_file=seen_in_file,
+            staging_rows=staging_rows,
+            counts=counts,
+            payloads_for_scope=payloads_for_scope,
         )
-        from app.services.voter_imports.util import allocate_revisions_short
-
-        _auto_approve_rows(db, batch)
-        db.flush()
-        # Reserve revisions in a short txn so sync_state is not locked across apply.
-        rows_for_rev = list(
-            db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
-        )
-        rev_pool = allocate_revisions_short(db, _count_commit_revisions(rows_for_rev, batch))
-        # allocate_revisions_short commits; re-attach batch for the apply transaction.
-        db.refresh(batch)
-        stamp = now()
-        try:
-            # CAS APPROVED → COMMITTED before apply (same as commit_batch).
-            transition_batch(
-                db,
-                batch.id,
-                from_status=STATUS_APPROVED,
-                values={
-                    "status": STATUS_COMMITTED,
-                    "committed_at": stamp,
-                    "committed_by": user.id,
-                    "reviewed_by": user.id,
-                    "reviewed_at": stamp,
-                },
-                conflict_message="Auto-commit race",
-            )
-            db.refresh(batch)
-            apply_commit_rows(db, batch, actor=user, revisions=rev_pool)
-            audit("auto_commit", user, batch)
-        except Exception as exc:
-            db.rollback()
-            # Do not leave an orphan approved/committed batch after a failed apply.
-            try:
-                from_status = STATUS_COMMITTED
-                batch_now = db.get(VoterImportBatch, batch.id)
-                if batch_now is not None and batch_now.status == STATUS_APPROVED:
-                    from_status = STATUS_APPROVED
-                transition_batch(
-                    db,
-                    batch.id,
-                    from_status=from_status,
-                    values={
-                        "status": STATUS_PENDING,
-                        "review_note": f"Auto-commit failed: {type(exc).__name__}",
-                        "reviewed_by": None,
-                        "reviewed_at": None,
-                        "committed_at": None,
-                        "committed_by": None,
-                    },
-                    conflict_message="Auto-commit recovery race",
-                )
-                db.commit()
-            except Exception:
-                db.rollback()
-            raise
-
+    _set_batch_counts(batch, counts)
+    db.add_all(staging_rows)
+    db.flush()
+    # Persist staging first so a failed auto-commit apply can recover to pending
+    # (apply must not share an uncommitted txn with the initial insert).
     db.commit()
     db.refresh(batch)
+    if auto_commit:
+        _run_auto_commit(db, batch, user)
+        db.commit()
+        db.refresh(batch)
     audit("stage", user, batch, rows=rows_read)
     return batch
+
+def _recover_failed_auto_commit(db: Session, batch_id: int, exc: Exception) -> None:
+    from app.services.voter_imports.commit import transition_batch
+
+    from_status = STATUS_COMMITTED
+    batch_now = db.get(VoterImportBatch, batch_id)
+    if batch_now is not None and batch_now.status == STATUS_APPROVED:
+        from_status = STATUS_APPROVED
+    transition_batch(
+        db,
+        batch_id,
+        from_status=from_status,
+        values={
+            "status": STATUS_PENDING,
+            "review_note": f"Auto-commit failed: {type(exc).__name__}",
+            "reviewed_by": None,
+            "reviewed_at": None,
+            "committed_at": None,
+            "committed_by": None,
+        },
+        conflict_message="Auto-commit recovery race",
+    )
+    # Reset row decisions so a later approve starts clean.
+    for row in db.scalars(
+        select(VoterImportRow).where(VoterImportRow.batch_id == batch_id)
+    ).all():
+        row.row_decision = None
+        row.applied_revision = None
+        row.invalid_reason = (
+            None
+            if row.classification
+            not in {CLASS_INVALID, CLASS_DUPLICATE, CLASS_DELETED_EXISTING}
+            else row.invalid_reason
+        )
+    db.commit()
+
+
+def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
+    from app.services.voter_imports.commit import (
+        _auto_approve_rows,
+        _count_commit_revisions,
+        apply_commit_rows,
+        transition_batch,
+    )
+    from app.services.voter_imports.util import allocate_revisions_short
+
+    _auto_approve_rows(db, batch)
+    db.flush()
+    rows_for_rev = list(
+        db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
+    )
+    stamp = now()
+    try:
+        # CAS APPROVED → COMMITTED before apply; allocate in the same txn as writes.
+        transition_batch(
+            db,
+            batch.id,
+            from_status=STATUS_APPROVED,
+            values={
+                "status": STATUS_COMMITTED,
+                "committed_at": stamp,
+                "committed_by": user.id,
+                "reviewed_by": user.id,
+                "reviewed_at": stamp,
+            },
+            conflict_message="Auto-commit race",
+        )
+        db.refresh(batch)
+        rev_pool = allocate_revisions_short(
+            db, _count_commit_revisions(rows_for_rev, batch)
+        )
+        apply_commit_rows(db, batch, actor=user, revisions=rev_pool)
+        audit("auto_commit", user, batch)
+    except Exception as exc:
+        db.rollback()
+        try:
+            _recover_failed_auto_commit(db, batch.id, exc)
+        except Exception:
+            db.rollback()
+        raise

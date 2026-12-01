@@ -476,9 +476,8 @@ def test_import_of_a_tombstone_voter_id_is_a_conflict_and_changes_nothing(ctx):
 
     report = response.json()
     assert report["imported"] == 0, report
-    # Staged path stores reason codes (label mentions permanent delete / unrestorable).
-    msg = report["errors"][0]["message"]
-    assert "unrestorable" in msg or "permanently delete" in msg
+    # Staged path stores the reason code (no raw EPIC in the message).
+    assert report["errors"][0]["message"] == "unrestorable"
     assert _row("ZZZ2000017") == before
 
 

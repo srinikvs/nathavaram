@@ -1,7 +1,8 @@
 """Ledger for rolling mark-missing-inactive daily caps.
 
-Additive: ``import_missing_inactive_ledger`` records how many missing voters a Manager
-actually soft-deactivated at commit time (authoritative for the 24h cap).
+Additive: ``import_missing_inactive_ledger`` records how many missing voters were
+soft-deactivated at commit time, charged to the approver (or auto-committer).
+Unique on ``batch_id`` so retries never double-charge. Rollback does not refund.
 
 Revision ID: 0018_import_missing_cap_ledger
 Revises: 0017_import_scrub_expired
@@ -26,12 +27,32 @@ def upgrade() -> None:
         "import_missing_inactive_ledger",
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
         sa.Column("user_id", sa.String(length=36), nullable=False, index=True),
-        sa.Column("batch_id", sa.Integer(), nullable=False, index=True),
+        sa.Column("batch_id", sa.Integer(), nullable=False),
         sa.Column("count", sa.Integer(), nullable=False),
         sa.Column("created_at", sa.String(length=32), nullable=False, index=True),
+        sa.CheckConstraint("count >= 0", name="ck_import_missing_ledger_count"),
+        sa.ForeignKeyConstraint(
+            ["user_id"],
+            ["users.id"],
+            name="fk_import_missing_ledger_user",
+            ondelete="CASCADE",
+        ),
+        sa.ForeignKeyConstraint(
+            ["batch_id"],
+            ["voter_import_batches.id"],
+            name="fk_import_missing_ledger_batch",
+            ondelete="CASCADE",
+        ),
         sa.UniqueConstraint("batch_id", name="uq_import_missing_ledger_batch"),
     )
 
 
 def downgrade() -> None:
+    conn = op.get_bind()
+    count = conn.execute(sa.text("SELECT COUNT(*) FROM import_missing_inactive_ledger")).scalar()
+    if count and int(count) > 0:
+        raise RuntimeError(
+            "Refusing to drop import_missing_inactive_ledger while rows exist "
+            f"({count}). Delete or archive ledger rows first — downgrade is destructive."
+        )
     op.drop_table("import_missing_inactive_ledger")

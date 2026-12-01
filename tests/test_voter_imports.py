@@ -109,12 +109,29 @@ def test_full_classifies_new_changed_unchanged_duplicate_invalid_missing(ctx):
         )
 
     make_user(ctx, USER, USER_PW, role="user")
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
     db = database.SessionLocal()
     try:
         user = _user(db, USER)
-        batch = import_svc.stage_import(
+        manager = _user(db, MANAGER)
+        # role=user Full upload ignores scope — no missing expansion.
+        user_batch = import_svc.stage_import(
             db,
             user,
+            import_type="full",
+            filename="user-full.csv",
+            payload=_csv([_row("ZZZ2000001", FirstName="Keep", Party="TDP")]),
+            source_id="test",
+            explicit_scope=_scope(village="ScopeVillage", booth="1", ward="1", constituency="Const"),
+            scope_confirmed=True,
+            settings=APPROVAL_ON,
+        )
+        assert user_batch.count_missing == 0
+        assert user_batch.scope_confirmed is False
+
+        batch = import_svc.stage_import(
+            db,
+            manager,
             import_type="full",
             filename="full.csv",
             payload=_csv(
@@ -919,9 +936,9 @@ def test_soft_deleted_classified_deleted_existing_and_hard_deleted_invalid(ctx):
         by_class = {r.classification: r for r in rows}
         assert by_class["deleted_existing"].voter_id == "ZZZ2000110"
         assert by_class["invalid"].classification == "invalid"
-        # Hard-deleted IDs are truncated on INVALID rows (PII minimization).
+        # Hard-deleted IDs are HMAC-hashed on INVALID rows (PII minimization).
         assert "ZZZ2000111" not in {r.voter_id for r in rows}
-        assert by_class["invalid"].voter_id.startswith("ZZZ")
+        assert by_class["invalid"].voter_id.startswith("h:")
         assert batch.count_deleted_existing == 1
 
         # Without restore opt-in, commit must not revive and must not 500.
@@ -1537,7 +1554,7 @@ def test_csrf_size_check_before_bearer_exemption(ctx):
 
 
 def test_expire_stale_pending_and_approved_batches(ctx):
-    from app.services.retention import SCRUBBED_MARKER, expire_stale_import_batches
+    from app.services.retention import SCRUBBED_MARKER_EXPIRY, expire_stale_import_batches
     import json
 
     make_user(ctx, USER, USER_PW, role="user")
@@ -1579,7 +1596,7 @@ def test_expire_stale_pending_and_approved_batches(ctx):
         row = db.scalars(
             select(VoterImportRow).where(VoterImportRow.batch_id == pending.id)
         ).first()
-        assert json.loads(row.payload_json) == SCRUBBED_MARKER
+        assert json.loads(row.payload_json) == SCRUBBED_MARKER_EXPIRY
     finally:
         db.close()
 
@@ -1609,11 +1626,12 @@ def test_set_row_decision_rejects_missing_and_deleted_without_flags(ctx):
     make_user(ctx, USER, USER_PW, role="user")
     db = database.SessionLocal()
     try:
-        user = _user(db, USER)
+        admin = _user(db, "admin")
         manager = _user(db, MANAGER)
+        # Admin stages with confirmed scope (Manager/Admin only) so missing rows exist.
         batch = import_svc.stage_import(
             db,
-            user,
+            admin,
             import_type="full",
             filename="dec.csv",
             payload=_csv([_row("ZZZ2000241", FirstName="Restored"), _row("ZZZ2000242", FirstName="New")]),
@@ -1651,14 +1669,14 @@ def test_set_row_decision_rejects_missing_and_deleted_without_flags(ctx):
 
 
 def test_scope_field_length_limits(ctx):
-    make_user(ctx, USER, USER_PW, role="user")
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
     db = database.SessionLocal()
     try:
-        user = _user(db, USER)
+        manager = _user(db, MANAGER)
         with pytest.raises(ServiceError) as exc:
             import_svc.stage_import(
                 db,
-                user,
+                manager,
                 import_type="full",
                 filename="long.csv",
                 payload=_csv([_row("ZZZ2000250", FirstName="X")]),
@@ -2225,8 +2243,9 @@ def test_missing_inactive_daily_cap_blocks_manager_at_commit(ctx, monkeypatch):
     load_settings.cache_clear() if hasattr(load_settings, "cache_clear") else None
 
     make_user(ctx, MANAGER, MANAGER_PW, role="manager")
-    make_user(ctx, USER, USER_PW, role="user")
-    for i in range(3):
+    make_user(ctx, "imp.admin2", "imp-admin2-pass-123", role="admin")
+    # 20 live voters → 10% approve cap allows missing=2; daily cap=1 blocks Manager at commit.
+    for i in range(20):
         assert (
             ctx.client.post(
                 "/api/voters",
@@ -2242,27 +2261,31 @@ def test_missing_inactive_daily_cap_blocks_manager_at_commit(ctx, monkeypatch):
         )
     db = database.SessionLocal()
     try:
-        user = _user(db, USER)
         manager = _user(db, MANAGER)
         admin = _user(db, "admin")
+        admin2 = _user(db, "imp.admin2")
+        # Admin stages confirmed scope (User cannot); Manager enables mark-missing on approve
+        # so the daily ledger charges the Manager (reviewed_by).
+        file_rows = [
+            _row(f"ZZZ20006{i:02d}", FirstName=f"S{i}", Village="CapVillage")
+            for i in range(18)
+        ]
         batch = import_svc.stage_import(
             db,
-            user,
+            admin,
             import_type="full",
             filename="cap.csv",
-            payload=_csv([_row("ZZZ2000600", FirstName="S0", Village="CapVillage")]),
+            payload=_csv(file_rows),
             source_id="test",
             explicit_scope={"village": "CapVillage"},
             scope_confirmed=True,
             settings=APPROVAL_ON,
         )
         assert batch.count_missing == 2
-        # Per-approve 10% safety cap still blocks Manager for 2-of-3; Admin approves,
-        # then Manager hits the rolling daily ledger cap at commit.
         import_svc.approve_batch(
             db,
             batch.id,
-            admin,
+            manager,
             mark_missing_inactive=True,
             missing_confirm_count=2,
         )
@@ -2271,8 +2294,8 @@ def test_missing_inactive_daily_cap_blocks_manager_at_commit(ctx, monkeypatch):
         assert exc.value.status_code == 403
         assert "24-hour" in exc.value.message or "cap" in exc.value.message.lower()
         assert db.get(VoterImportBatch, batch.id).status == "approved"
-        # Super Admin may still commit.
-        import_svc.commit_batch(db, batch.id, admin)
+        # Another Super Admin (not the submitter) may still commit above the cap.
+        import_svc.commit_batch(db, batch.id, admin2)
         assert db.get(VoterImportBatch, batch.id).status == "committed"
     finally:
         db.close()
@@ -2393,7 +2416,6 @@ def test_concurrent_missing_daily_cap_at_commit(ctx, monkeypatch):
         load_settings.cache_clear()
 
     make_user(ctx, MANAGER, MANAGER_PW, role="manager")
-    make_user(ctx, USER, USER_PW, role="user")
     # Two disjoint scopes, one missing each → planned=1 per batch; cap=1 total.
     for vid, village in (("ZZZ2000810", "CapA"), ("ZZZ2000811", "CapB")):
         assert (
@@ -2420,13 +2442,13 @@ def test_concurrent_missing_daily_cap_at_commit(ctx, monkeypatch):
 
     db = database.SessionLocal()
     try:
-        user = _user(db, USER)
+        admin = _user(db, "admin")
         manager = _user(db, MANAGER)
         batch_ids = []
         for keep_id, village in (("ZZZ2000820", "CapA"), ("ZZZ2000821", "CapB")):
             batch = import_svc.stage_import(
                 db,
-                user,
+                admin,
                 import_type="full",
                 filename=f"{village}.csv",
                 payload=_csv([_row(keep_id, FirstName="Keep", Village=village)]),
@@ -2730,3 +2752,102 @@ def test_imports_list_status_filter_includes_expired(ctx):
     page = ctx.client.get("/imports")
     assert page.status_code == 200
     assert 'value="expired"' in page.text
+
+
+def test_pull_high_water_never_skips_uncommitted_revisions(ctx):
+    """HIGH#1: pull between allocate and apply must not advance past committed voters."""
+    from app.models import User
+    from app.services.revision import allocate_revisions, current_revision, pull_high_water_revision
+    from app.services.sync import pull_changes
+
+    db = database.SessionLocal()
+    try:
+        admin = db.query(User).filter_by(username="admin").one()
+        before = current_revision(db)
+        # Mid-flow allocation without matching voter writes (historical bug shape).
+        allocate_revisions(db, 3)
+        db.commit()
+        mid = current_revision(db)
+        assert mid == before + 3
+        hw = pull_high_water_revision(db)
+        assert hw <= before, (hw, before, mid)
+    finally:
+        db.close()
+
+    created = ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000901", first_name="SyncHW"),
+    )
+    assert created.status_code == 201, created.text
+
+    db = database.SessionLocal()
+    try:
+        admin = db.query(User).filter_by(username="admin").one()
+        max_voter = db.query(Voter).order_by(Voter.revision.desc()).first().revision
+        hw2 = pull_high_water_revision(db)
+        assert hw2 == min(current_revision(db), max_voter)
+        pull = pull_changes(db, since=before, limit=50, user=admin)
+        assert pull.server_revision == hw2
+        assert any(c.voter_id == "ZZZ2000901" for c in pull.changes)
+        # Cursor must not jump over the uncommitted allocated gap as if applied.
+        assert pull.server_revision < mid or hw2 == max_voter
+    finally:
+        db.close()
+
+
+def test_hard_deleted_restore_rejected_and_clear_deleted_keeps_hard_flag(ctx):
+    """MEDIUM#1: reject hard_deleted restores; clear_deleted never clears hard_deleted_at."""
+    from app.models import User
+    from app.services.voter_imports.constants import CLASS_INVALID, REASON_HARD_DELETED
+    from app.services.voter_imports.writes import cas_update_voter
+
+    created = ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000902", first_name="HardMe"),
+    )
+    assert created.status_code == 201, created.text
+    assert ctx.client.delete("/api/voters/ZZZ2000902", headers=ctx.auth).status_code == 200
+    assert (
+        ctx.client.post("/api/voters/ZZZ2000902/hard-delete", headers=ctx.auth).status_code
+        == 200
+    )
+
+    db = database.SessionLocal()
+    try:
+        admin = db.query(User).filter_by(username="admin").one()
+        batch = import_svc.stage_import(
+            db,
+            admin,
+            import_type="full",
+            filename="hard.csv",
+            payload=_csv([_row("ZZZ2000902", FirstName="Revive")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        rows = list(
+            db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
+        )
+        assert any(
+            r.classification == CLASS_INVALID and r.invalid_reason == REASON_HARD_DELETED
+            for r in rows
+        ), [(r.classification, r.invalid_reason) for r in rows]
+
+        voter = db.get(Voter, "ZZZ2000902")
+        assert voter is not None and voter.hard_deleted_at is not None
+        stamp = voter.hard_deleted_at
+        cas_update_voter(
+            db,
+            voter,
+            expected_revision=voter.revision,
+            payload={"first_name": "Nope"},
+            source_id="test",
+            clear_deleted=True,
+        )
+        db.flush()
+        assert voter.hard_deleted_at == stamp
+        assert voter.deleted_at is None
+        db.rollback()
+    finally:
+        db.close()

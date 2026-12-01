@@ -27,7 +27,23 @@ STATUS_APPROVED = "approved"
 STATUS_REJECTED = "rejected"
 STATUS_CANCELLED = "cancelled"
 
-SCRUBBED_MARKER = {"_scrubbed": True, "note": "voter hard-deleted"}
+SCRUBBED_MARKER_HARD_DELETE = {
+    "_scrubbed": True,
+    "note": "voter hard-deleted",
+    "kind": "hard_delete",
+}
+SCRUBBED_MARKER_EXPIRY = {
+    "_scrubbed": True,
+    "note": "import batch expired",
+    "kind": "expiry",
+}
+SCRUBBED_MARKER_RETENTION = {
+    "_scrubbed": True,
+    "note": "retention age scrub",
+    "kind": "retention",
+}
+# Back-compat alias (hard-delete path).
+SCRUBBED_MARKER = SCRUBBED_MARKER_HARD_DELETE
 SCRUBBED_MESSAGE = "This change request was scrubbed after the voter was permanently deleted"
 HARD_DELETE_CANCEL_NOTE = "Cancelled: voter permanently deleted"
 SYSTEM_REVIEWER_ID = "system"
@@ -108,7 +124,7 @@ def scrub_change_requests_for_voters(
     rows = list(
         db.scalars(select(VoterChangeRequest).where(VoterChangeRequest.voter_id.in_(ids))).all()
     )
-    scrubbed = _encode(SCRUBBED_MARKER)
+    scrubbed = _encode(SCRUBBED_MARKER_HARD_DELETE)
     now = _now()
     for row in rows:
         row.payload_json = scrubbed
@@ -165,22 +181,6 @@ def _scrub_rollback_skipped_json(
     return json.dumps(cleaned, ensure_ascii=False, sort_keys=True) if cleaned else None
 
 
-def _scrub_import_row_fields(
-    row: VoterImportRow, *, scrubbed: str, hash_salt: str | None, clear_reason: bool = True
-) -> None:
-    row.payload_json = scrubbed
-    row.before_json = scrubbed
-    row.diff_json = scrubbed
-    if clear_reason:
-        row.invalid_reason = None
-    if (
-        hash_salt
-        and row.voter_id
-        and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
-    ):
-        row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
-
-
 def scrub_import_rows_for_voters(
     db: Session, voter_ids: list[str], *, hash_salt: str | None = None
 ) -> int:
@@ -203,12 +203,14 @@ def scrub_import_rows_for_voters(
     ids = [normalize_voter_id(v) for v in voter_ids if v]
     if not ids:
         return 0
-    scrubbed = _encode(SCRUBBED_MARKER)
+    scrubbed = _encode(SCRUBBED_MARKER_HARD_DELETE)
     count = 0
     touched_batches: dict[int, VoterImportBatch] = {}
+    from app.services.voter_imports.constants import RETENTION_ID_IN_CHUNK
+
     # Chunk for SQLite bind limits.
-    for i in range(0, len(ids), 900):
-        chunk = ids[i : i + 900]
+    for i in range(0, len(ids), RETENTION_ID_IN_CHUNK):
+        chunk = ids[i : i + RETENTION_ID_IN_CHUNK]
         rows = list(
             db.scalars(select(VoterImportRow).where(VoterImportRow.voter_id.in_(chunk))).all()
         )
@@ -276,9 +278,11 @@ def _deleted_voter_ids(db: Session, voter_ids: list[str]) -> set[str]:
     ]
     if not keys:
         return set()
+    from app.services.voter_imports.constants import RETENTION_ID_IN_CHUNK
+
     found: set[str] = set()
-    for i in range(0, len(keys), 900):
-        chunk = keys[i : i + 900]
+    for i in range(0, len(keys), RETENTION_ID_IN_CHUNK):
+        chunk = keys[i : i + RETENTION_ID_IN_CHUNK]
         rows = db.scalars(
             select(Voter.voter_id).where(
                 Voter.voter_id.in_(chunk),
@@ -314,7 +318,7 @@ def scrub_expired_decided_requests(
             retention_hash_key=getattr(settings, "retention_hash_key", None),
         )
     cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(days=retention_days))
-    scrubbed = _encode(SCRUBBED_MARKER)
+    scrubbed = _encode(SCRUBBED_MARKER_RETENTION)
     count = 0
     after_id = 0
     while True:
@@ -404,7 +408,7 @@ def scrub_expired_import_batches(
             retention_hash_key=getattr(settings, "retention_hash_key", None),
         )
     cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(days=retention_days))
-    scrubbed = _encode(SCRUBBED_MARKER)
+    scrubbed = _encode(SCRUBBED_MARKER_RETENTION)
     count = 0
     after_id = 0
     while True:
@@ -432,7 +436,6 @@ def scrub_expired_import_batches(
         if not batches:
             break
         batch_scrubbed = 0
-        page_touched = False
         for batch in batches:
             after_id = batch.id
             rows = list(
@@ -440,7 +443,6 @@ def scrub_expired_import_batches(
                     select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
                 ).all()
             )
-            touched = False
             for row in rows:
                 try:
                     payload = _decode(row.payload_json)
@@ -450,20 +452,17 @@ def scrub_expired_import_batches(
                 # Always clear/hash invalid_reason and EPIC — including already-scrubbed rows.
                 if row.invalid_reason is not None:
                     row.invalid_reason = None
-                    touched = True
                 if (
                     hash_salt
                     and row.voter_id
                     and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
                 ):
                     row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
-                    touched = True
                 if already:
                     continue
                 row.payload_json = scrubbed
                 row.before_json = scrubbed
                 row.diff_json = scrubbed
-                touched = True
                 batch_scrubbed += 1
             # Always scrub batch-level fields that may hold EPICs / filenames.
             cleaned_skipped = _scrub_rollback_skipped_json(
@@ -471,19 +470,14 @@ def scrub_expired_import_batches(
             )
             if cleaned_skipped != batch.rollback_skipped_json:
                 batch.rollback_skipped_json = cleaned_skipped
-                touched = True
             new_name = _hash_or_clear_filename(batch.filename, hash_salt)
             if batch.filename != new_name:
                 batch.filename = new_name
-                touched = True
-            if touched:
-                batch.review_note = None
-                batch.retention_scrubbed = True
-                page_touched = True
-        # Always persist row-level changes (including hash-only / reason clears).
-        if page_touched:
-            db.commit()
-            count += batch_scrubbed
+            batch.review_note = None
+            # Every batch we process is flagged, even if payloads were already scrubbed.
+            batch.retention_scrubbed = True
+        db.commit()
+        count += batch_scrubbed
         if len(batches) < RETENTION_SCRUB_BATCH:
             break
     if count:
@@ -520,7 +514,7 @@ def expire_stale_import_batches(
             retention_hash_key=getattr(settings, "retention_hash_key", None),
         )
     cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(days=pending_max_days))
-    scrubbed = _encode(SCRUBBED_MARKER)
+    scrubbed = _encode(SCRUBBED_MARKER_EXPIRY)
     count = 0
     after_id = 0
     audit = logging.getLogger("nathavaram.audit")

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.csrf_helpers import install_csrf_bearer_isolation
+from tests.csrf_helpers import BearerIsolatingClient
 
 _CSRF_TOKEN_RE = re.compile(r'name="csrf_token" value="([0-9a-f]+)"')
 
@@ -25,12 +25,11 @@ def ctx(tmp_path, monkeypatch):
     # behaviour is covered explicitly in test_voter_imports (settings override / env on).
     monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_FULL", "false")
     monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_PARTIAL", "false")
-    from fastapi.testclient import TestClient
 
     from app.main import create_app
 
     app = create_app()
-    with TestClient(app) as client:
+    with BearerIsolatingClient(app) as client:
         set_must_change("admin", False)  # normal session; force-change tests opt back in
         login = client.post(
             "/api/auth/login",
@@ -38,9 +37,7 @@ def ctx(tmp_path, monkeypatch):
         )
         assert login.status_code == 200, login.text
         token = login.json()["access_token"]
-        # Only on the shared API ``ctx`` client (not a session-wide autouse). Dual-auth
-        # CSRF cases set ``client.keep_session_with_bearer = True`` — see test_csrf.py.
-        install_csrf_bearer_isolation(client)
+        # Dual-auth CSRF cases set ``client.keep_session_with_bearer = True`` — see test_csrf.py.
         yield SimpleNamespace(
             client=client,
             auth={"Authorization": f"Bearer {token}"},

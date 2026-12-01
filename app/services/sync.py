@@ -49,7 +49,7 @@ from app.schemas import (
     VoterWrite,
 )
 from app.services import approvals as approval_svc
-from app.services.revision import allocate_revision, current_revision
+from app.services.revision import allocate_revision, current_revision, pull_high_water_revision
 from app.services.voters import (
     UNRECOVERABLE_RESTORE_MESSAGE,
     disallowed_changes,
@@ -109,7 +109,8 @@ def pull_changes(db: Session, since: int, limit: int, user: User) -> SyncPullRes
     page = rows[:limit]
     return SyncPullResponse(
         server_time=_server_time(),
-        server_revision=current_revision(db),
+        # Never advertise a cursor past committed voter revisions (import allocate/apply).
+        server_revision=pull_high_water_revision(db),
         since=since,
         has_more=has_more,
         changes=[_visible_record(row, user) for row in page],
@@ -126,7 +127,7 @@ def push_changes(db: Session, body: SyncPushRequest, user: User) -> SyncPushResp
     db.commit()
     return SyncPushResponse(
         server_time=_server_time(),
-        server_revision=current_revision(db),
+        server_revision=pull_high_water_revision(db),
         results=results,
     )
 

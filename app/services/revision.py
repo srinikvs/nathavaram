@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import SyncState
+from app.models import SyncState, Voter
 
 
 def allocate_revision(db: Session) -> int:
@@ -13,7 +13,11 @@ def allocate_revision(db: Session) -> int:
 
 
 def allocate_revisions(db: Session, count: int) -> list[int]:
-    """Reserve ``count`` monotonic revisions in one lock/update (SQLite + Postgres)."""
+    """Reserve ``count`` monotonic revisions in one lock/update (SQLite + Postgres).
+
+    Callers that write voters must keep this bump in the **same transaction** as those
+    writes so pull never observes a cursor past uncommitted revisions.
+    """
     if count <= 0:
         return []
     dialect = db.get_bind().dialect.name
@@ -34,3 +38,14 @@ def current_revision(db: Session) -> int:
     if state is None:
         raise RuntimeError("sync_state row is missing; run migrations")
     return state.current_revision
+
+
+def pull_high_water_revision(db: Session) -> int:
+    """Revision safe for sync clients to store as a cursor.
+
+    Never ahead of committed ``Voter.revision`` values — guards against a bumped
+    ``sync_state.current_revision`` that is not yet visible on voter rows.
+    """
+    sync_rev = current_revision(db)
+    max_voter = int(db.scalar(select(func.max(Voter.revision))) or 0)
+    return min(sync_rev, max_voter)

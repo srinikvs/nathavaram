@@ -1,36 +1,23 @@
-"""CSV and Excel import with a validation report, plus CSV and Excel export."""
+"""CSV/Excel read helpers for staged imports, plus CSV and Excel export.
+
+Direct voter writes (legacy ``import_csv`` / ``import_upload``) were removed — every
+import path must go through ``stage_import``.
+"""
 
 from __future__ import annotations
 
 import csv
 import io
 import zipfile
-from collections.abc import Iterable
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path, PurePath
 
 from openpyxl import Workbook, load_workbook
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
-from app.constants import (
-    CSV_HEADERS,
-    DATA_FIELDS,
-    NORMALIZED_DROPPED_HEADERS,
-    NORMALIZED_HEADER_FIELDS,
-    normalize_header,
-    IMPORT_ROW_LIMIT,
-    LABEL_BY_FIELD,
-    OPTIONAL_IMPORT_FIELDS,
-    VOTER_COLUMNS,
-)
+from app.constants import CSV_HEADERS, IMPORT_ROW_LIMIT, VOTER_COLUMNS
 from app.models import Voter
-from app.schemas import ImportErrorItem, ImportReport, VoterWrite
-from app.services.revision import allocate_revision
-from app.services.voters import is_unrecoverable_soft_delete
-from app.validation import csv_safe, csv_unsafe, dump_dt, local_label
-from pydantic import ValidationError
+from app.validation import csv_safe, local_label
 
 
 XLSX_LABEL = "Excel file"
@@ -68,50 +55,6 @@ def _decode(payload: bytes) -> str:
         raise ImportRejected("CSV must be UTF-8 so Telugu text is preserved.") from exc
 
 
-def import_csv(db: Session, payload: bytes, source_id: str) -> ImportReport:
-    text = _decode(payload)
-    if not text.strip():
-        raise ImportRejected("CSV is empty")
-    reader = csv.DictReader(io.StringIO(text))
-    if reader.fieldnames is None:
-        raise ImportRejected("CSV has no header row")
-    headers = [name.strip() if name is not None else "" for name in reader.fieldnames]
-    rows = (
-        (
-            offset,
-            {
-                key.strip(): (value or "")
-                for key, value in raw.items()
-                if key is not None and isinstance(value, (str, type(None)))
-            },
-        )
-        for offset, raw in enumerate(reader, start=2)
-    )
-    return _import_table(db, headers, rows, source_id, "CSV")
-
-
-def import_xlsx(db: Session, payload: bytes, source_id: str) -> ImportReport:
-    """Import the first sheet of an .xlsx workbook through the same path as import_csv."""
-    headers, rows = _read_xlsx(payload)
-    return _import_table(db, headers, iter(rows), source_id, XLSX_LABEL)
-
-
-def import_upload(
-    db: Session, filename: str, payload: bytes, source_id: str, only: str | None = None
-) -> ImportReport:
-    """Import an uploaded CSV or .xlsx, chosen by file name and, for xlsx, the ZIP signature."""
-    kind = detect_upload_kind(filename, payload)
-    if only is not None and kind != only:
-        raise ImportRejected(
-            "This endpoint takes an Excel (.xlsx) file; use /api/voters/import.csv for CSV"
-            if only == "xlsx"
-            else "This endpoint takes a CSV file; use /api/voters/import.xlsx for Excel"
-        )
-    if kind == "xlsx":
-        return import_xlsx(db, payload, source_id)
-    return import_csv(db, payload, source_id)
-
-
 def detect_upload_kind(filename: str, payload: bytes) -> str:
     """Return "csv" or "xlsx", or raise ImportRejected for any other file type."""
     suffix = PurePath(filename or "").suffix.lower()
@@ -128,11 +71,10 @@ def detect_upload_kind(filename: str, payload: bytes) -> str:
 def oversize_message(filename: str) -> str:
     if PurePath(filename or "").suffix.lower() == ".csv":
         return "CSV larger than 5 MB"
-    return "File larger than 5 MB (CSV and Excel uploads are limited to 5 MB)"
+    return "CSV and Excel uploads larger than 5 MB are not accepted"
 
 
-def _cell_text(value: object) -> str:
-    """Render one worksheet cell as the text a CSV cell would have held."""
+def _cell_text(value) -> str:
     if value is None:
         return ""
     if isinstance(value, bool):
@@ -215,140 +157,6 @@ def _read_xlsx(payload: bytes) -> tuple[list[str], list[tuple[int, dict[str, str
         (number, dict(zip(headers, (cells + [""] * width)[:width]))) for number, cells in table[1:]
     ]
     return headers, rows
-
-
-def _import_table(
-    db: Session,
-    headers: list[str],
-    rows: Iterable[tuple[int, dict[str, str]]],
-    source_id: str,
-    label: str,
-) -> ImportReport:
-    """Validate and store rows. Shared by CSV and Excel so both give the same report."""
-    if any(not name for name in headers):
-        raise ImportRejected(f"{label} header contains an empty column name")
-    if len(set(headers)) != len(headers):
-        raise ImportRejected(f"{label} header contains duplicate column names")
-    # Old headers ("SurName", "Address", "C_City", "2024 Booth", ...) are accepted alongside the
-    # new ones. Permanent address and Profession were removed: their columns are ignored.
-    # Gender is a real optional column: a file without it imports with gender left blank.
-    # Lookup ignores case, extra whitespace and trailing dots (see normalize_header).
-    keys = [normalize_header(name) for name in headers]
-    extra = [
-        name
-        for name, key in zip(headers, keys)
-        if key not in NORMALIZED_HEADER_FIELDS and key not in NORMALIZED_DROPPED_HEADERS
-    ]
-    fields = [NORMALIZED_HEADER_FIELDS[key] for key in keys if key in NORMALIZED_HEADER_FIELDS]
-    if len(set(fields)) != len(fields):
-        raise ImportRejected(f"{label} header contains the same column twice (old and new names mixed)")
-    missing = [
-        column_label
-        for field, column_label in VOTER_COLUMNS
-        if field not in fields and field not in OPTIONAL_IMPORT_FIELDS
-    ]
-    if missing or extra:
-        parts = []
-        if missing:
-            parts.append("missing " + ", ".join(missing))
-        if extra:
-            parts.append("unexpected " + ", ".join(extra))
-        raise ImportRejected(f"{label} columns must match the voter list exactly: " + "; ".join(parts))
-
-    errors: list[ImportErrorItem] = []
-    accepted: list[tuple[int, VoterWrite]] = []
-    rows_read = 0
-    seen_ids: set[str] = set()
-    for offset, raw in rows:
-        rows_read += 1
-        if rows_read > IMPORT_ROW_LIMIT:
-            raise ImportRejected(f"{label} exceeds {IMPORT_ROW_LIMIT} data rows")
-        payload_row = {
-            NORMALIZED_HEADER_FIELDS[normalize_header(key)]: csv_unsafe(value)
-            for key, value in raw.items()
-            if normalize_header(key) in NORMALIZED_HEADER_FIELDS
-        }
-        try:
-            parsed = VoterWrite.model_validate(payload_row)
-        except ValidationError as exc:
-            first = exc.errors()[0]
-            loc = first.get("loc") or ()
-            field = str(loc[-1]) if loc else None
-            display = LABEL_BY_FIELD.get(field, field) if field else None
-            errors.append(
-                ImportErrorItem(row=offset, field=display, message=_clean_message(first["msg"]))
-            )
-            continue
-        if parsed.voter_id in seen_ids:
-            errors.append(
-                ImportErrorItem(
-                    row=offset,
-                    field="VoterId",
-                    message=f"Duplicate VoterId {parsed.voter_id} earlier in this file",
-                )
-            )
-            continue
-        seen_ids.add(parsed.voter_id)
-        accepted.append((offset, parsed))
-
-    tombstones: dict[str, Voter] = {}
-    if accepted:
-        stored = db.scalars(
-            select(Voter).where(Voter.voter_id.in_([item.voter_id for _, item in accepted]))
-        ).all()
-        active = {row.voter_id for row in stored if row.deleted_at is None}
-        unrecoverable = {row.voter_id for row in stored if is_unrecoverable_soft_delete(row)}
-        tombstones = {row.voter_id: row for row in stored if row.deleted_at is not None}
-        fresh: list[tuple[int, VoterWrite]] = []
-        for row_number, item in accepted:
-            if item.voter_id in active:
-                errors.append(
-                    ImportErrorItem(
-                        row=row_number,
-                        field="VoterId",
-                        message=f"VoterId {item.voter_id} already exists",
-                    )
-                )
-                continue
-            if item.voter_id in unrecoverable:
-                errors.append(
-                    ImportErrorItem(
-                        row=row_number,
-                        field="VoterId",
-                        message=(
-                            f"VoterId {item.voter_id} belongs to a deleted record whose details were "
-                            "removed and cannot be restored; permanently delete it first"
-                        ),
-                    )
-                )
-                continue
-            fresh.append((row_number, item))
-        accepted = fresh
-
-    now = dump_dt(datetime.now(timezone.utc))
-    for _, item in accepted:
-        # A soft-deleted voter_id is revived in place: voter_id is the primary key.
-        voter = tombstones.get(item.voter_id)
-        if voter is None:
-            voter = Voter(voter_id=item.voter_id, revision=0)
-            db.add(voter)
-        voter.created_at = now
-        voter.updated_at = now
-        voter.source_id = source_id
-        voter.deleted_at = None
-        voter.hard_deleted_at = None  # a re-import is a new record, never a restore of old data
-        for field in DATA_FIELDS:
-            setattr(voter, field, getattr(item, field))
-        voter.revision = allocate_revision(db)
-    if accepted:
-        db.commit()
-    errors.sort(key=lambda item: item.row)
-    return ImportReport(
-        rows_read=rows_read,
-        imported=len(accepted),
-        skipped=len(errors),
-        errors=errors,
-    )
 
 
 def voters_to_csv(voters: list[Voter]) -> str:

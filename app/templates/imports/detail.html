@@ -20,7 +20,9 @@
       <tr><th>New</th><td>{{ summary.count_new }}</td></tr>
       <tr><th>Matched — changed</th><td>{{ summary.count_matched_changed }}</td></tr>
       <tr><th>Matched — unchanged</th><td>{{ summary.count_matched_unchanged }}</td></tr>
+      {% if is_reviewer %}
       <tr><th>Missing from import</th><td>{{ summary.count_missing }}</td></tr>
+      {% endif %}
       <tr><th>Duplicates</th><td>{{ summary.count_duplicate }}</td></tr>
       <tr><th>Invalid</th><td>{{ summary.count_invalid }}</td></tr>
       {% if summary.count_deleted_existing and is_reviewer %}
@@ -41,8 +43,8 @@
       {% if summary.selected_fields %}
       <tr><th>Selected fields</th><td translate="no">{{ summary.selected_fields|join(", ") }}</td></tr>
       {% endif %}
-      {% if summary.scope %}
-      <tr><th>Scope</th><td translate="no">{% for k, v in summary.scope.items() %}{{ k }}={{ v }} {% endfor %}{% if summary.scope_confirmed %} (confirmed — missing rows may be marked inactive on approve){% else %} (inferred from file only — missing rows are informational; confirm scope on upload to enable mark-missing){% endif %}</td></tr>
+      {% if is_reviewer and summary.scope %}
+      <tr><th>Scope</th><td translate="no">{% for k, v in summary.scope.items() %}{{ k }}={{ v }} {% endfor %}{% if summary.scope_confirmed %} (confirmed — missing rows may be marked inactive on approve){% else %} (inferred — confirm scope below to enable mark-missing){% endif %}</td></tr>
       {% endif %}
       {% if batch.review_note %}
       <tr><th>Notes</th><td>{{ batch.review_note }}</td></tr>
@@ -74,12 +76,15 @@
     {% if batch.count_deleted_existing %}
     <label><input type="checkbox" name="restore_deleted"> Restore soft-deleted voters matched in this file</label>
     {% endif %}
+    {% if not batch.scope_confirmed and summary.scope %}
+    <label><input type="checkbox" name="confirm_scope"> Confirm the scope above for missing-voter review (computes missing rows now)</label>
+    {% endif %}
     {% if batch.count_missing and batch.scope_confirmed %}
     <label><input type="checkbox" name="mark_missing_inactive"> On commit, mark missing-from-file voters inactive (soft-delete). Never hard-delete.</label>
-    <label for="missing_confirm_count">Type the missing count ({{ batch.count_missing }}) to confirm</label>
+    <label for="missing_confirm_count">Type the missing count to confirm</label>
     <input id="missing_confirm_count" name="missing_confirm_count" type="number" min="0" step="1">
     {% elif batch.count_missing %}
-    <p class="lede">Missing rows are listed for review only. Confirm an explicit scope at upload before marking them inactive.</p>
+    <p class="lede">Missing rows are listed for review only. Confirm scope above to enable mark-missing.</p>
     {% endif %}
     <button type="submit">Approve</button>
   </form>

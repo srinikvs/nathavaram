@@ -498,15 +498,26 @@ class VoterImportRow(Base):
 
 
 class ImportMissingInactiveLedger(Base):
-    """Authoritative count of missing voters soft-deactivated at commit (Manager daily cap)."""
+    """Authoritative count of missing voters soft-deactivated at commit (Manager daily cap).
+
+    Charged to the approver (``user_id``); unique on ``batch_id`` so retries never
+    double-charge. Rollback does not refund.
+    """
 
     __tablename__ = "import_missing_inactive_ledger"
     __table_args__ = (
         UniqueConstraint("batch_id", name="uq_import_missing_ledger_batch"),
+        CheckConstraint("count >= 0", name="ck_import_missing_ledger_count"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
-    batch_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    batch_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("voter_import_batches.id", ondelete="CASCADE"),
+        nullable=False,
+    )
     count: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[str] = mapped_column(String(32), nullable=False, index=True)

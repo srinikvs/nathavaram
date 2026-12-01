@@ -64,18 +64,6 @@ def _bearer_credentials(request: Request) -> str | None:
     return None
 
 
-def _bearer_without_session(request: Request) -> bool:
-    """True when a Bearer token is present and there is no session cookie.
-
-    With no session cookie, CSRF is not relevant — leave auth to ``resolve_user``.
-    Do not open a DB session or re-decode the token here.
-    """
-    settings = request.app.state.settings
-    if request.cookies.get(settings.cookie_name):
-        return False
-    return bool(_bearer_credentials(request))
-
-
 def import_body_too_large(request: Request) -> bool:
     """True when Content-Length already exceeds the import upload budget (+ multipart overhead)."""
     from app.constants import IMPORT_BYTE_LIMIT
@@ -84,7 +72,9 @@ def import_body_too_large(request: Request) -> bool:
     if request.method not in {"POST", "PUT", "PATCH"}:
         return False
     path = request.url.path
-    if path not in IMPORT_UPLOAD_PATHS:
+    if path not in IMPORT_UPLOAD_PATHS and not any(
+        path.startswith(p.rstrip("/") + "/") for p in IMPORT_UPLOAD_PATHS
+    ):
         return False
     raw = request.headers.get("content-length")
     if raw is None:
@@ -101,18 +91,15 @@ async def csrf_guard(request: Request) -> None:
     Order of checks:
     1. Safe methods and CSRF_EXEMPT_PATHS return immediately.
     2. Import upload paths with an oversize Content-Length raise 413 before body parse.
-    3. A **valid** Bearer token with **no** session cookie skips CSRF (API clients).
-    4. Requests with no session cookie also skip CSRF (nothing to bind a token to).
-    5. Otherwise the X-CSRF-Token header or csrf_token form field must match the session.
-
-    A Bearer header alongside a session cookie still requires CSRF (browser dual-auth).
+    3. No session cookie → skip CSRF (nothing to bind a token to; Bearer-only API clients
+       fall here). Auth is left to ``resolve_user``.
+    4. Otherwise the X-CSRF-Token header or csrf_token form field must match the session
+       (including Bearer + session cookie dual-auth).
     """
     if request.method in SAFE_METHODS or request.url.path in CSRF_EXEMPT_PATHS:
         return
     if import_body_too_large(request):
         raise HTTPException(status_code=413, detail="Upload larger than 5 MB")
-    if _bearer_without_session(request):
-        return
     settings = request.app.state.settings
     session_token = request.cookies.get(settings.cookie_name)
     if not session_token:

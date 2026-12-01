@@ -253,11 +253,11 @@ def _imported_count(batch) -> int:
 def _stage_api_import(
     db: Session, user: User, *, filename: str, content: bytes
 ) -> ImportReport | JSONResponse:
-    """Honor the Full-import approval gate on every API path.
+    """Stage (and maybe auto-commit) a Full import for every API upload path.
 
-    Always goes through ``stage_import`` (same apply rules as web/legacy):
-    * Approval on → 202 pending batch.
-    * Approval off → Manager/Admin auto-commit; User stages as pending.
+    Always ``stage_import`` — never a direct impex write:
+    * Gate on → 202 pending (``imported`` omits deleted_existing unless restore).
+    * Gate off → Manager/Admin auto-commit → 200 ImportReport; User → 202 pending.
     """
     from sqlalchemy import select
 
@@ -274,6 +274,15 @@ def _stage_api_import(
         clear_blanks=False,
     )
     summary = import_svc.batch_summary(batch)
+    from app.permissions import can_review_imports
+
+    # Missing counts/IDs are Manager-only — strip from user-facing staged responses.
+    if not can_review_imports(user):
+        summary = dict(summary)
+        summary["count_missing"] = 0
+        summary["scope"] = {}
+        summary["scope_confirmed"] = False
+        summary["count_deleted_existing"] = 0
     imported = _imported_count(batch)
     skipped = (
         (batch.count_invalid or 0)

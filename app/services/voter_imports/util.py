@@ -80,16 +80,20 @@ def is_scrubbed_batch(db: Session, batch: VoterImportBatch) -> bool:
     return bool(fresh is not None and fresh.retention_scrubbed)
 
 
-def allocate_revisions_short(db: Session, count: int) -> list[int]:
-    """Reserve ``count`` revisions and commit immediately so the sync_state lock is released.
+def allocate_revisions_for_apply(db: Session, count: int) -> list[int]:
+    """Reserve ``count`` revisions in the *current* transaction (no mid-flow commit).
 
-    Callers then apply rows in a fresh transaction with CAS. Burning unused revisions on
-    a later failure is acceptable; holding FOR UPDATE across a large apply loop is not.
+    Must run in the same transaction as the voter writes so ``sync_state.current_revision``
+    is never visible to ``pull_changes`` before the matching ``Voter.revision`` rows exist.
+    Prefer calling this immediately before ``db.commit()`` after the apply loop has
+    determined how many revisions are needed — or at the start of that same apply txn.
     """
     from app.services.revision import allocate_revisions
 
     if count <= 0:
         return []
-    revs = allocate_revisions(db, count)
-    db.commit()
-    return revs
+    return allocate_revisions(db, count)
+
+
+# Back-compat alias — does **not** commit (name kept for older call sites/tests).
+allocate_revisions_short = allocate_revisions_for_apply

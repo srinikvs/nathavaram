@@ -78,6 +78,16 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         logging.basicConfig(level=logging.INFO)
+        # Imports hash EPICs with the retention key — fail closed if unavailable.
+        from app.services.retention import retention_hmac_key
+        from app.services.voter_imports.constants import configure_import_hash_salt
+
+        configure_import_hash_salt(
+            retention_hmac_key(
+                secret_key=settings.secret_key,
+                retention_hash_key=getattr(settings, "retention_hash_key", None),
+            )
+        )
         # Migrations open the SQLite file before init_db runs, so create its directory first.
         ensure_sqlite_parent(settings.database_url)
         run_migrations(settings.database_url)

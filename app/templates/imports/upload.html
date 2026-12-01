@@ -34,15 +34,17 @@
     </div>
     <p class="lede">Selected-fields mode requires at least one field.</p>
   </fieldset>
+  {% if can_set_scope %}
   <fieldset id="scope-options">
     <legend>Full import scope (optional)</legend>
-    <p class="lede">To flag missing voters and optionally mark them inactive on approval, set an explicit scope and confirm it. Blank cells in the file do not invent a scope.</p>
+    <p class="lede">To flag missing voters and optionally mark them inactive on approval, set an explicit scope and confirm it. Blank cells in the file do not invent a scope. Manager / Super Admin only.</p>
     {% for name, label in scope_fields %}
     <label for="scope_{{ name }}">{{ label }}</label>
     <input id="scope_{{ name }}" name="scope_{{ name }}" type="text" autocomplete="off">
     {% endfor %}
     <label><input type="checkbox" name="scope_confirmed"> Confirm this scope for missing-voter review</label>
   </fieldset>
+  {% endif %}
   <button type="submit">Upload for approval</button>
 </form>
 <script>

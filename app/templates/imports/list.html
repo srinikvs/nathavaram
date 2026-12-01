@@ -56,7 +56,7 @@
       <td>{{ b.count_new }}</td>
       <td>{{ b.count_matched_changed }}</td>
       <td>{{ b.count_matched_unchanged }}</td>
-      <td>{{ b.count_missing }}</td>
+      <td>{% if can_review %}{{ b.count_missing }}{% else %}—{% endif %}</td>
       <td>{{ b.count_duplicate }}</td>
       <td>{{ b.count_invalid }}</td>
       <td>{{ usernames.get(b.submitted_by, b.submitted_by) }}</td>

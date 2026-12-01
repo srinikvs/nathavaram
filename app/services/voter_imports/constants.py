@@ -1,4 +1,4 @@
-"""Shared constants for staged voter imports."""
+"""Shared constants and reason codes for staged voter imports."""
 
 from __future__ import annotations
 
@@ -14,6 +14,21 @@ STATUS_ROLLED_BACK = "rolled_back"
 STATUS_PARTIALLY_ROLLED_BACK = "partially_rolled_back"
 STATUS_EXPIRED = "expired"
 
+ALL_BATCH_STATUSES = frozenset(
+    {
+        STATUS_PENDING,
+        STATUS_APPROVED,
+        STATUS_REJECTED,
+        STATUS_COMMITTED,
+        STATUS_ROLLED_BACK,
+        STATUS_PARTIALLY_ROLLED_BACK,
+        STATUS_EXPIRED,
+    }
+)
+
+BATCH_STATUS_MAX_LEN = 32
+IMPORT_VOTER_ID_MAX_LEN = 64
+
 CLASS_NEW = "new"
 CLASS_MATCHED_CHANGED = "matched_changed"
 CLASS_MATCHED_UNCHANGED = "matched_unchanged"
@@ -22,51 +37,39 @@ CLASS_INVALID = "invalid"
 CLASS_MISSING = "missing"
 CLASS_DELETED_EXISTING = "deleted_existing"
 
+APPLY_CLASSES = frozenset(
+    {CLASS_NEW, CLASS_MATCHED_CHANGED, CLASS_DELETED_EXISTING}
+)
+
 ROW_APPROVED = "approved"
 ROW_REJECTED = "rejected"
 ROW_CONFLICT = "conflict"
 ROW_SKIPPED = "skipped"
 
-SCOPE_FIELDS = ("village", "booth", "ward", "panchayath", "mandal", "constituency")
-# Per-field max lengths aligned with voters.* column widths.
+SCOPE_FIELDS = ("booth", "ward", "village", "panchayath", "mandal", "constituency")
 SCOPE_FIELD_MAX_LEN = {
-    "village": 128,
     "booth": 64,
     "ward": 64,
+    "village": 128,
     "panchayath": 128,
     "mandal": 128,
     "constituency": 128,
 }
-APPLY_CLASSES = frozenset({CLASS_NEW, CLASS_MATCHED_CHANGED, CLASS_DELETED_EXISTING})
+
+# Multipart overhead beyond the CSV/XLSX byte budget (boundaries, headers).
+MULTIPART_OVERHEAD = 64 * 1024
+
+# Keyset / IN() chunk size for voter lookups and missing expansion.
+IN_CHUNK = 500
+
 REVIEW_NOTE_MAX = 2000
+
 SELF_APPROVE_MESSAGE = "You cannot approve or commit your own import batch"
-NOT_PENDING = "Only a pending import can be reviewed"
-NOT_APPROVED = "Only an approved import can be committed"
-NOT_COMMITTED = "Only a committed import can be rolled back"
-SCRUBBED_ROLLBACK_MESSAGE = (
-    "This import batch was scrubbed by retention and cannot be rolled back"
-)
-SCRUBBED_COMMIT_MESSAGE = (
-    "This import batch was scrubbed by retention and cannot be committed"
-)
-IN_CHUNK = 900
-MULTIPART_OVERHEAD = 512 * 1024  # allowance for multipart boundaries + form fields
-ALL_BATCH_STATUSES = (
-    STATUS_PENDING,
-    STATUS_APPROVED,
-    STATUS_REJECTED,
-    STATUS_COMMITTED,
-    STATUS_ROLLED_BACK,
-    STATUS_PARTIALLY_ROLLED_BACK,
-    STATUS_EXPIRED,
-)
-BATCH_STATUS_MAX_LEN = 32
-IMPORT_VOTER_ID_MAX_LEN = 64
-VOTER_DELETED_REASON = "voter_deleted"
-# Shown to roles below Manager for not-found / soft-deleted / hard-deleted IDs.
-VOTER_ID_NOT_AVAILABLE = "Voter ID not available"
-# Minimal before_json keys for deleted_existing (CAS restore; live fields loaded at commit).
-DELETED_BEFORE_KEYS = ("voter_id", "revision")
+NOT_PENDING = "Import is not pending review"
+NOT_APPROVED = "Import is not approved for commit"
+NOT_COMMITTED = "Import is not committed"
+SCRUBBED_COMMIT_MESSAGE = "This import was scrubbed and can no longer be committed"
+SCRUBBED_ROLLBACK_MESSAGE = "This import was scrubbed and can no longer be rolled back"
 
 # Stored reason codes (no raw EPICs). Managers see labels; users get a generic message
 # for the sensitive subset.
@@ -130,24 +133,58 @@ GENERIC_USER_REASON_CODES = frozenset(
     }
 )
 
+# User-facing copy for GENERIC_USER_REASON_CODES — no EPIC, no counts.
+VOTER_ID_NOT_AVAILABLE = "Voter ID not available"
+
+# Defaults / safety ratios used when settings omit a value.
+DEFAULT_SCOPE_MAX_VOTERS = 20_000
+DEFAULT_MISSING_INACTIVE_CAP = 500
+DEFAULT_MISSING_INACTIVE_DAILY_CAP = 1000
+MISSING_INACTIVE_PERCENT_CAP = 0.1
+RETENTION_ID_IN_CHUNK = 900
+
+# Module-level retention HMAC key for hashing EPICs in staging (set at app startup).
+_IMPORT_HASH_SALT: str | None = None
+
+
+def configure_import_hash_salt(salt: str) -> None:
+    """Install the retention HMAC key used by ``truncate_voter_id`` (call at startup)."""
+    global _IMPORT_HASH_SALT
+    if not salt or not str(salt).strip():
+        raise RuntimeError("Import hash salt is required when imports are enabled")
+    _IMPORT_HASH_SALT = str(salt).strip()
+
+
+def require_import_hash_salt() -> str:
+    if not _IMPORT_HASH_SALT:
+        raise RuntimeError(
+            "Import hash salt is not configured; call configure_import_hash_salt at startup"
+        )
+    return _IMPORT_HASH_SALT
+
 
 def truncate_voter_id(voter_id: str | None) -> str | None:
-    """Short opaque id for storage/display (no full EPIC)."""
+    """Opaque hashed id for storage/display (HMAC with retention key; no EPIC prefix)."""
     if not voter_id:
         return None
     text = str(voter_id)
     if text.startswith("h:"):
         return text
-    if len(text) <= 8:
-        return text
-    return f"{text[:3]}…{text[-3:]}"
+    from app.services.retention import hash_voter_id_for_retention
+
+    return hash_voter_id_for_retention(text, require_import_hash_salt())
 
 
 def reason_label(code: str | None, *, detail: str | None = None) -> str:
     """Manager-facing label for a stored reason code."""
     if not code:
         return detail or ""
-    base = REASON_LABELS.get(code, code)
-    if detail and code in {REASON_DUPLICATE, REASON_INVALID_FIELD}:
+    # Strip optional field detail suffix from invalid_field:Gender.
+    base_code = code.split(":", 1)[0] if code.startswith("invalid_field:") else code
+    base = REASON_LABELS.get(base_code, base_code)
+    if detail and base_code in {REASON_DUPLICATE, REASON_INVALID_FIELD}:
         return f"{base}: {detail}"
+    if code.startswith("invalid_field:") and ":" in code:
+        return f"{base}: {code.split(':', 1)[1]}"
     return base
+

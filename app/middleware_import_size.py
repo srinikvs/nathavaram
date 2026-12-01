@@ -31,11 +31,17 @@ class ImportUploadSizeLimitMiddleware:
         self.limit = limit if limit is not None else IMPORT_BYTE_LIMIT + MULTIPART_OVERHEAD
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope.get("method") != "POST":
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        method = scope.get("method") or ""
+        if method not in {"POST", "PUT", "PATCH"}:
             await self.app(scope, receive, send)
             return
         path = scope.get("path") or ""
-        if path not in IMPORT_UPLOAD_PATHS:
+        if path not in IMPORT_UPLOAD_PATHS and not any(
+            path.startswith(p.rstrip("/") + "/") for p in IMPORT_UPLOAD_PATHS
+        ):
             await self.app(scope, receive, send)
             return
 

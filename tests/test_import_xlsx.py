@@ -202,11 +202,8 @@ def test_duplicate_voter_id_updates_matched_under_stage_apply_rules(ctx):
 def test_duplicate_voter_id_inside_one_xlsx_matches_csv_message(ctx):
     report = _api_xlsx(ctx, _xlsx([_row("ZZZ4700001"), _row("ZZZ4700001")])).json()
     assert (report["imported"], report["skipped"]) == (1, 1)
-    # Staged path stores reason codes (no raw EPIC in the message).
-    assert report["errors"][0]["message"] in {
-        "duplicate",
-        "Duplicate VoterId earlier in this file",
-    }
+    # Staged path stores the reason code (no raw EPIC in the message).
+    assert report["errors"][0]["message"] == "duplicate"
 
 
 def test_legacy_headers_and_dropped_columns_work_on_xlsx(ctx):

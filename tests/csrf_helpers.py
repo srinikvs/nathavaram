@@ -1,9 +1,9 @@
 """CSRF-aware TestClient helpers for bearer vs cookie auth.
 
-Production CSRF exempts only a valid Bearer token with no session cookie. Starlette's
-TestClient keeps both after `/api/auth/login`, so API tests would otherwise spuriously
-require CSRF. Use ``install_csrf_bearer_isolation`` once per client instead of an ad-hoc
-request monkeypatch in conftest.
+Production CSRF skips requests with no session cookie. Starlette's TestClient keeps
+both a cookie and Bearer after ``/api/auth/login``, so API tests would otherwise
+spuriously require CSRF. Use ``BearerIsolatingClient`` (or ``install_csrf_bearer_isolation``)
+instead of monkeypatching ``TestClient.request``.
 """
 
 from __future__ import annotations
@@ -11,20 +11,19 @@ from __future__ import annotations
 from urllib.parse import unquote
 
 import httpx
+from starlette.testclient import TestClient
 
 
-def install_csrf_bearer_isolation(client) -> None:
-    """Strip the session cookie on `/api/` requests that send Authorization: Bearer.
+class BearerIsolatingClient(TestClient):
+    """TestClient that strips the session cookie on Bearer ``/api/`` requests.
 
-    Set ``client.keep_session_with_bearer = True`` for dual-auth CSRF tests.
+    Set ``keep_session_with_bearer = True`` for dual-auth CSRF tests.
     """
-    if getattr(client, "_csrf_bearer_isolation", False):
-        return
-    original = client.request
-    client.keep_session_with_bearer = False
 
-    def request(method, url, **kwargs):
-        keep_both = bool(getattr(client, "keep_session_with_bearer", False))
+    keep_session_with_bearer: bool = False
+
+    def request(self, method, url, **kwargs):  # type: ignore[override]
+        keep_both = bool(getattr(self, "keep_session_with_bearer", False))
         headers = kwargs.get("headers") or {}
         auth = ""
         for key, value in headers.items():
@@ -37,16 +36,26 @@ def install_csrf_bearer_isolation(client) -> None:
             path.startswith("http") and "/api/" in path
         )
         if auth.lower().startswith("bearer ") and not keep_both and api_path:
-            saved_jar = client.cookies
-            client.cookies = httpx.Cookies()
+            saved_jar = self.cookies
+            self.cookies = httpx.Cookies()
         try:
-            return original(method, url, **kwargs)
+            return super().request(method, url, **kwargs)
         finally:
             if saved_jar is not None:
-                client.cookies = saved_jar
+                self.cookies = saved_jar
 
-    client.request = request  # type: ignore[method-assign]
-    client._csrf_bearer_isolation = True
+
+def install_csrf_bearer_isolation(client) -> None:
+    """No-op when ``client`` is already a ``BearerIsolatingClient``; else raise.
+
+    Prefer constructing ``BearerIsolatingClient(app)`` in fixtures.
+    """
+    if isinstance(client, BearerIsolatingClient):
+        return
+    raise TypeError(
+        "install_csrf_bearer_isolation expects BearerIsolatingClient; "
+        "construct BearerIsolatingClient(app) instead of monkeypatching request"
+    )
 
 
 def flash_message_from_cookie(raw: str, settings) -> str | None:

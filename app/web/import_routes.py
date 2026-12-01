@@ -28,6 +28,7 @@ from app.services.impex import ImportRejected, oversize_message
 from app.services.voter_imports.constants import (
     CLASS_DELETED_EXISTING,
     CLASS_INVALID,
+    CLASS_MISSING,
     GENERIC_USER_REASON_CODES,
     REASON_SOFT_DELETED,
     VOTER_ID_NOT_AVAILABLE,
@@ -129,11 +130,15 @@ async def read_upload_limited(upload) -> bytes:
 
 
 def _upload_form_context(user, error: str | None = None) -> dict:
+    reviewer = can_review_imports(user)
     return {
         "user": user,
         "error": error,
         "fields": [(f, LABEL_BY_FIELD[f]) for f in DATA_FIELDS if f != "voter_id"],
-        "scope_fields": [(f, LABEL_BY_FIELD.get(f, f)) for f in SCOPE_FIELDS],
+        "scope_fields": (
+            [(f, LABEL_BY_FIELD.get(f, f)) for f in SCOPE_FIELDS] if reviewer else []
+        ),
+        "can_set_scope": reviewer,
     }
 
 
@@ -232,6 +237,7 @@ def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(w
             "pages": pages,
             "total": total,
             "can_upload": can_upload_staged_import(user),
+            "can_review": can_review_imports(user),
         },
     )
 
@@ -335,6 +341,9 @@ def import_detail(
     display_rows = []
     for row in rows:
         classification = row.classification
+        # Missing rows (IDs and counts) are Manager-only.
+        if not is_reviewer and classification == CLASS_MISSING:
+            continue
         code = row.invalid_reason
         diff = _mask_row_json(row.diff_json)
         # Below Manager: soft-/hard-deleted / not-found look like get_active() 404.
@@ -393,12 +402,17 @@ def import_detail(
         ]
     summary = import_svc.batch_summary(batch)
     # Non-managers must not learn soft-delete classification — fold into invalid.
-    if not is_reviewer and summary.get("count_deleted_existing"):
+    # Missing counts/IDs are Manager-only.
+    if not is_reviewer:
         summary = dict(summary)
-        summary["count_invalid"] = (summary.get("count_invalid") or 0) + (
-            summary.get("count_deleted_existing") or 0
-        )
-        summary["count_deleted_existing"] = 0
+        if summary.get("count_deleted_existing"):
+            summary["count_invalid"] = (summary.get("count_invalid") or 0) + (
+                summary.get("count_deleted_existing") or 0
+            )
+            summary["count_deleted_existing"] = 0
+        summary["count_missing"] = 0
+        summary["scope"] = {}
+        summary["scope_confirmed"] = False
     response = render(
         request,
         "imports/detail.html",
@@ -435,6 +449,7 @@ async def import_approve(
     note = str(form.get("review_note") or "")
     mark_missing = form.get("mark_missing_inactive") == "on"
     restore_deleted = form.get("restore_deleted") == "on"
+    confirm_scope = form.get("confirm_scope") == "on"
     missing_confirm = form.get("missing_confirm_count")
     try:
         missing_count = int(missing_confirm) if missing_confirm not in (None, "") else None
@@ -449,6 +464,7 @@ async def import_approve(
             mark_missing_inactive=mark_missing,
             restore_deleted=restore_deleted,
             missing_confirm_count=missing_count,
+            confirm_scope=confirm_scope,
         )
     except ServiceError as exc:
         return _error_redirect(request, batch_id, exc.message, exc.status_code)
