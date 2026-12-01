@@ -31,7 +31,16 @@
       {% endfor %}
     </div>
     <label><input type="checkbox" name="clear_blanks" id="clear_blanks"> Clear blanks — blank cells overwrite existing values</label>
-    <p class="lede">Blank cells never overwrite existing values unless Clear blanks is checked. This flag is shown on the approval screen.</p>
+    <p class="lede">Blank cells never overwrite existing values unless Clear blanks is checked. This flag is shown on the approval screen. Selected-fields mode requires at least one field.</p>
+  </fieldset>
+  <fieldset id="scope-options">
+    <legend>Full import scope (optional)</legend>
+    <p class="lede">To flag missing voters and optionally mark them inactive on approval, set an explicit scope and confirm it. Blank cells in the file do not invent a scope.</p>
+    {% for name, label in scope_fields %}
+    <label for="scope_{{ name }}">{{ label }}</label>
+    <input id="scope_{{ name }}" name="scope_{{ name }}" type="text" autocomplete="off">
+    {% endfor %}
+    <label><input type="checkbox" name="scope_confirmed"> Confirm this scope for missing-voter review</label>
   </fieldset>
   <button type="submit">Upload for approval</button>
 </form>
@@ -40,8 +49,10 @@
   var type = document.getElementById("import_type");
   var partial = document.getElementById("partial-options");
   var picks = document.getElementById("field-picks");
+  var scope = document.getElementById("scope-options");
   function sync() {
     partial.hidden = type.value !== "partial";
+    if (scope) scope.hidden = type.value !== "full";
     var selected = document.querySelector('input[name="partial_mode"][value="selected"]');
     picks.hidden = !(type.value === "partial" && selected && selected.checked);
   }

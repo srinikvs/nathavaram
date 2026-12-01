@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import quote
+
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
@@ -18,14 +20,25 @@ from app.permissions import (
 )
 from app.services.impex import ImportRejected, oversize_message
 from app.services import voter_imports as import_svc
+from app.services.issues import mask_issue_mobile
 from app.web.routes import web_user
 from app.web.templates import render
 
 router = APIRouter(tags=["imports-web"])
 
+SCOPE_FIELDS = import_svc.SCOPE_FIELDS
+READ_CHUNK = 64 * 1024
+
 
 def _forbidden(request: Request, user):
     return render(request, "403.html", {"user": user}, status_code=403)
+
+
+def _error_redirect(batch_id: int, message: str, status: int = 400) -> RedirectResponse:
+    return RedirectResponse(
+        f"/imports/{batch_id}?error={quote(message)}&code={status}",
+        status_code=303,
+    )
 
 
 def _usernames(db: Session, batches) -> dict[str, str]:
@@ -47,13 +60,75 @@ def _usernames(db: Session, batches) -> dict[str, str]:
     return {u.id: u.username for u in rows}
 
 
+async def _read_upload_limited(upload) -> bytes:
+    """Stream the upload and refuse past IMPORT_BYTE_LIMIT without buffering more."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > IMPORT_BYTE_LIMIT:
+            raise ImportRejected(oversize_message(getattr(upload, "filename", "") or ""))
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _mask_row_json(raw: str | None) -> str | None:
+    """Mask mobile values inside staging JSON for display."""
+    if not raw:
+        return raw
+    try:
+        data = __import__("json").loads(raw)
+    except Exception:
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    if data.get("_scrubbed"):
+        return raw
+    changed = False
+    for key, value in list(data.items()):
+        if key == "mobile" and isinstance(value, str) and value:
+            data[key] = mask_issue_mobile(value)
+            changed = True
+        elif isinstance(value, dict):
+            for nested_key, nested in list(value.items()):
+                if nested_key in {"existing", "imported"} and key == "mobile":
+                    if isinstance(nested, str) and nested:
+                        value[nested_key] = mask_issue_mobile(nested)
+                        changed = True
+            if "mobile" in value:
+                for nested_key in ("existing", "imported"):
+                    nested = value.get(nested_key)
+                    if isinstance(nested, str) and nested:
+                        value[nested_key] = mask_issue_mobile(nested)
+                        changed = True
+    # Diff shape: {"mobile": {"existing": "...", "imported": "..."}}
+    if "mobile" in data and isinstance(data["mobile"], dict):
+        for nested_key in ("existing", "imported"):
+            nested = data["mobile"].get(nested_key)
+            if isinstance(nested, str) and nested:
+                data["mobile"][nested_key] = mask_issue_mobile(nested)
+                changed = True
+    if not changed:
+        return raw
+    return __import__("json").dumps(data, ensure_ascii=False, sort_keys=True)
+
+
 @router.get("/imports")
 def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(web_user)):
     if not can_upload_staged_import(user) and not can_review_imports(user):
         return _forbidden(request, user)
     status = request.query_params.get("status") or None
-    batches, total = import_svc.list_batches(db, user, status=status)
+    try:
+        page = max(1, int(request.query_params.get("page") or "1"))
+    except ValueError:
+        page = 1
+    batches, total = import_svc.list_batches(db, user, status=status, page=page)
     names = _usernames(db, batches)
+    page_size = 50
+    pages = max(1, (total + page_size - 1) // page_size)
     return render(
         request,
         "imports/list.html",
@@ -61,6 +136,8 @@ def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(w
             "user": user,
             "batches": batches,
             "total": total,
+            "page": page,
+            "pages": pages,
             "status_filter": status,
             "usernames": names,
             "can_review": can_review_imports(user),
@@ -81,6 +158,7 @@ def import_new_form(request: Request, user=Depends(web_user)):
             "user": user,
             "error": None,
             "fields": [(f, LABEL_BY_FIELD[f]) for f in DATA_FIELDS if f != "voter_id"],
+            "scope_fields": [(f, LABEL_BY_FIELD.get(f, f)) for f in SCOPE_FIELDS],
         },
     )
 
@@ -97,27 +175,30 @@ async def import_new_submit(
     clear_blanks = form.get("clear_blanks") == "on"
     selected = form.getlist("selected_fields") if hasattr(form, "getlist") else []
     if not selected:
-        # starlette FormData supports getlist
         selected = [v for k, v in form.multi_items() if k == "selected_fields"]
     mode = (form.get("partial_mode") or "all").strip()
     selected_fields = None
     if import_type == import_svc.TYPE_PARTIAL and mode == "selected":
         selected_fields = [str(s) for s in selected]
+    scope_confirmed = form.get("scope_confirmed") == "on"
+    explicit_scope = {
+        field: str(form.get(f"scope_{field}") or "").strip()
+        for field in SCOPE_FIELDS
+        if str(form.get(f"scope_{field}") or "").strip()
+    }
 
     ctx = {
         "user": user,
         "error": None,
         "fields": [(f, LABEL_BY_FIELD[f]) for f in DATA_FIELDS if f != "voter_id"],
+        "scope_fields": [(f, LABEL_BY_FIELD.get(f, f)) for f in SCOPE_FIELDS],
     }
     if upload is None or not hasattr(upload, "read"):
         ctx["error"] = "Choose a CSV or Excel (.xlsx) file"
         return render(request, "imports/upload.html", ctx, status_code=400)
     filename = getattr(upload, "filename", "") or ""
-    content = await upload.read()
-    if len(content) > IMPORT_BYTE_LIMIT:
-        ctx["error"] = oversize_message(filename)
-        return render(request, "imports/upload.html", ctx, status_code=413)
     try:
+        content = await _read_upload_limited(upload)
         batch = import_svc.stage_import(
             db,
             user,
@@ -127,10 +208,13 @@ async def import_new_submit(
             source_id=source_for(user),
             clear_blanks=clear_blanks,
             selected_fields=selected_fields,
+            explicit_scope=explicit_scope or None,
+            scope_confirmed=scope_confirmed,
         )
     except ImportRejected as exc:
+        status = 413 if "larger than" in exc.message.lower() else 400
         ctx["error"] = exc.message
-        return render(request, "imports/upload.html", ctx, status_code=400)
+        return render(request, "imports/upload.html", ctx, status_code=status)
     except ServiceError as exc:
         ctx["error"] = exc.message
         return render(request, "imports/upload.html", ctx, status_code=exc.status_code)
@@ -160,7 +244,22 @@ def import_detail(
             .limit(500)
         ).all()
     )
+    # Display-only: mask mobiles in staging JSON (do not mutate ORM).
+    display_rows = []
+    for row in rows:
+        display_rows.append(
+            {
+                "id": row.id,
+                "row_number": row.row_number,
+                "classification": row.classification,
+                "voter_id": row.voter_id,
+                "invalid_reason": row.invalid_reason,
+                "diff_json": _mask_row_json(row.diff_json),
+                "row_decision": row.row_decision,
+            }
+        )
     names = _usernames(db, [batch])
+    error = request.query_params.get("error")
     return render(
         request,
         "imports/detail.html",
@@ -168,12 +267,12 @@ def import_detail(
             "user": user,
             "batch": batch,
             "summary": import_svc.batch_summary(batch),
-            "rows": rows,
+            "rows": display_rows,
             "usernames": names,
             "can_review": can_review_imports(user) and batch.submitted_by != user.id,
             "can_rollback": can_rollback_import(user),
             "labels": LABEL_BY_FIELD,
-            "error": None,
+            "error": error,
         },
     )
 
@@ -190,9 +289,7 @@ async def import_approve(
             db, batch_id, user, review_note=note, mark_missing_inactive=mark_missing
         )
     except ServiceError as exc:
-        return RedirectResponse(
-            f"/imports/{batch_id}?error={exc.status_code}", status_code=303
-        )
+        return _error_redirect(batch_id, exc.message, exc.status_code)
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -204,8 +301,8 @@ async def import_reject(
     note = str(form.get("review_note") or "")
     try:
         import_svc.reject_batch(db, batch_id, user, review_note=note)
-    except ServiceError:
-        return RedirectResponse(f"/imports/{batch_id}", status_code=303)
+    except ServiceError as exc:
+        return _error_redirect(batch_id, exc.message, exc.status_code)
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -215,8 +312,8 @@ async def import_commit(
 ):
     try:
         import_svc.commit_batch(db, batch_id, user)
-    except ServiceError:
-        return RedirectResponse(f"/imports/{batch_id}", status_code=303)
+    except ServiceError as exc:
+        return _error_redirect(batch_id, exc.message, exc.status_code)
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -228,8 +325,8 @@ async def import_rollback(
     note = str(form.get("review_note") or "")
     try:
         import_svc.rollback_batch(db, batch_id, user, review_note=note)
-    except ServiceError:
-        return RedirectResponse(f"/imports/{batch_id}", status_code=303)
+    except ServiceError as exc:
+        return _error_redirect(batch_id, exc.message, exc.status_code)
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -245,18 +342,55 @@ async def import_row_decision(
     decision = str(form.get("row_decision") or "")
     try:
         import_svc.set_row_decision(db, batch_id, row_id, user, decision)
-    except ServiceError:
-        pass
+    except ServiceError as exc:
+        return _error_redirect(batch_id, exc.message, exc.status_code)
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
 @router.get("/import")
 def legacy_import_redirect(request: Request, user=Depends(web_user)):
-    """Keep the old Import entry point: admins can still use legacy direct import
-    via /import/legacy; everyone else (and the default) goes to staged imports.
-    """
+    """Keep the old Import entry point working: redirect to staged upload."""
     if is_admin(user) and request.query_params.get("legacy") == "1":
         return RedirectResponse("/import/legacy", status_code=303)
     if can_upload_staged_import(user):
         return RedirectResponse("/imports/new", status_code=303)
     return _forbidden(request, user)
+
+
+@router.post("/import")
+async def legacy_import_post_to_staged(
+    request: Request, db: Session = Depends(get_db), user=Depends(web_user)
+):
+    """Existing clients POSTing /import land on the staged Full import flow."""
+    if not can_upload_staged_import(user):
+        return _forbidden(request, user)
+    form = await request.form()
+    upload = form.get("file")
+    ctx = {
+        "user": user,
+        "error": None,
+        "fields": [(f, LABEL_BY_FIELD[f]) for f in DATA_FIELDS if f != "voter_id"],
+        "scope_fields": [(f, LABEL_BY_FIELD.get(f, f)) for f in SCOPE_FIELDS],
+    }
+    if upload is None or not hasattr(upload, "read"):
+        ctx["error"] = "Choose a CSV or Excel (.xlsx) file"
+        return render(request, "imports/upload.html", ctx, status_code=400)
+    filename = getattr(upload, "filename", "") or ""
+    try:
+        content = await _read_upload_limited(upload)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type=import_svc.TYPE_FULL,
+            filename=filename,
+            payload=content,
+            source_id=source_for(user),
+        )
+    except ImportRejected as exc:
+        status = 413 if "larger than" in exc.message.lower() else 400
+        ctx["error"] = exc.message
+        return render(request, "imports/upload.html", ctx, status_code=status)
+    except ServiceError as exc:
+        ctx["error"] = exc.message
+        return render(request, "imports/upload.html", ctx, status_code=exc.status_code)
+    return RedirectResponse(f"/imports/{batch.id}", status_code=303)

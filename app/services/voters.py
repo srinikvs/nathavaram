@@ -291,6 +291,7 @@ def hard_delete(db: Session, voter_id: str, source_id: str) -> Voter:
     from app.services.approvals import (
         retention_hmac_key,
         scrub_change_requests_for_voters,
+        scrub_import_rows_for_voters,
     )
     from app.services.campaigns import scrub_recipient_mobiles_for_voters
 
@@ -299,14 +300,12 @@ def hard_delete(db: Session, voter_id: str, source_id: str) -> Voter:
     hard_delete_voter(db, voter, source_id, _now())
     scrub_recipient_mobiles_for_voters(db, [voter_id])
     settings = load_settings()
-    scrub_change_requests_for_voters(
-        db,
-        [voter_id],
-        hash_salt=retention_hmac_key(
-            secret_key=settings.secret_key,
-            retention_hash_key=settings.retention_hash_key,
-        ),
+    salt = retention_hmac_key(
+        secret_key=settings.secret_key,
+        retention_hash_key=settings.retention_hash_key,
     )
+    scrub_change_requests_for_voters(db, [voter_id], hash_salt=salt)
+    scrub_import_rows_for_voters(db, [voter_id], hash_salt=salt)
     db.commit()
     db.refresh(voter)
     return voter

@@ -10,6 +10,7 @@
     <a class="button ghost" href="/imports">All imports</a>
   </div>
 </div>
+{% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
 
 <section class="report-block">
   <h2>Summary</h2>
@@ -22,6 +23,7 @@
       <tr><th>Missing from import</th><td>{{ summary.count_missing }}</td></tr>
       <tr><th>Duplicates</th><td>{{ summary.count_duplicate }}</td></tr>
       <tr><th>Invalid</th><td>{{ summary.count_invalid }}</td></tr>
+      <tr><th>Conflicts at commit</th><td>{{ summary.count_conflict }}</td></tr>
       <tr><th>Submitted by</th><td>{{ usernames.get(batch.submitted_by, batch.submitted_by) }} · {{ batch.submitted_at }}</td></tr>
       {% if batch.reviewed_by %}
       <tr><th>Reviewed by</th><td>{{ usernames.get(batch.reviewed_by, batch.reviewed_by) }} · {{ batch.reviewed_at }}</td></tr>
@@ -37,7 +39,7 @@
       <tr><th>Selected fields</th><td translate="no">{{ summary.selected_fields|join(", ") }}</td></tr>
       {% endif %}
       {% if summary.scope %}
-      <tr><th>Missing scope</th><td translate="no">{% for k, v in summary.scope.items() %}{{ k }}={{ v }} {% endfor %}</td></tr>
+      <tr><th>Scope</th><td translate="no">{% for k, v in summary.scope.items() %}{{ k }}={{ v }} {% endfor %}{% if summary.scope_confirmed %} (confirmed){% else %} (inferred — confirm on upload to mark missing inactive){% endif %}</td></tr>
       {% endif %}
       {% if batch.review_note %}
       <tr><th>Notes</th><td>{{ batch.review_note }}</td></tr>
@@ -53,8 +55,10 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label for="approve_note">Note (optional)</label>
     <textarea id="approve_note" name="review_note" rows="2" maxlength="2000"></textarea>
-    {% if batch.count_missing %}
+    {% if batch.count_missing and batch.scope_confirmed %}
     <label><input type="checkbox" name="mark_missing_inactive"> On commit, mark missing-from-file voters inactive (soft-delete). Never hard-delete.</label>
+    {% elif batch.count_missing %}
+    <p class="lede">Missing rows are listed for review only. Confirm an explicit scope at upload before marking them inactive.</p>
     {% endif %}
     <button type="submit">Approve</button>
   </form>

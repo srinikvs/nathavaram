@@ -195,7 +195,9 @@ Web: `/my-requests` (users, under Voters), `/approvals` (Manager / Super Admin, 
 
 ## Staged voter imports
 
-`voter_import_batches` + `voter_import_rows` hold Full/Partial uploads until Manager/Admin approve and commit. Production `voters` are unchanged until commit (one transaction). Commit and rollback bump `revision` so Android sync pull delivers the rows. Rollback is admin-only and restores stored before-values (new rows from the batch are soft-deleted, never hard-deleted). Per-type approval gates: `NATHAVARAM_IMPORT_APPROVAL_FULL` / `NATHAVARAM_IMPORT_APPROVAL_PARTIAL` (default true).
+`voter_import_batches` + `voter_import_rows` hold Full/Partial uploads until Manager/Admin approve and commit. Production `voters` are unchanged until commit (one transaction). Updates store and apply **only changed/supplied fields** with optimistic concurrency (`before_revision` + `before_json`); concurrent edits become `conflict` at commit. Commit and rollback bump `revision` so Android sync pull delivers the rows. Rollback is admin-only, restores only fields this batch applied, and skips rows edited after commit. Missing-voter soft-inactivation requires an **explicit confirmed scope**. Per-type approval gates: `NATHAVARAM_IMPORT_APPROVAL_FULL` / `NATHAVARAM_IMPORT_APPROVAL_PARTIAL` (default true); when off, staging auto-approves eligible rows and auto-commits.
+
+Staging `payload_json` / `before_json` / `diff_json` may hold PII (including mobiles). Hard-delete and retention scrub them the same way as `voter_change_requests` (`scrub_import_rows_for_voters`, retention window via `NATHAVARAM_REQUEST_RETENTION_DAYS`). Web detail views mask mobiles.
 
 ## Migrations
 

@@ -20,8 +20,9 @@ these helpers on the server.
 | Manage user accounts                    |  no   |   no    |  yes  |
 
 *A regular `user` may submit create / edit / soft-delete as a pending change request; the
-voters table is updated only when a manager or admin approves it. Import submitters cannot
-approve their own batch.
+voters table is updated only when a manager or admin approves it. Staged import submitters
+cannot approve or commit their own batch (except when per-type approval is configured off,
+in which case staging auto-commits). Rollback remains admin-only.
 """
 
 from __future__ import annotations

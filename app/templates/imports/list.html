@@ -20,6 +20,7 @@
     <option value="{{ s }}" {% if status_filter == s %}selected{% endif %}>{{ s }}</option>
     {% endfor %}
   </select>
+  <input type="hidden" name="page" value="1">
 </form>
 {% if not batches %}
 <p class="lede">No imports yet.</p>
@@ -62,6 +63,12 @@
     {% endfor %}
   </tbody>
 </table>
-<p class="lede">{{ total }} batch(es).</p>
+<p class="lede">{{ total }} batch(es). Page {{ page }} of {{ pages }}.</p>
+{% if pages > 1 %}
+<p class="actions">
+  {% if page > 1 %}<a class="button ghost" href="/imports?page={{ page - 1 }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}">Previous</a>{% endif %}
+  {% if page < pages %}<a class="button ghost" href="/imports?page={{ page + 1 }}{% if status_filter %}&amp;status={{ status_filter }}{% endif %}">Next</a>{% endif %}
+</p>
+{% endif %}
 {% endif %}
 {% endblock %}

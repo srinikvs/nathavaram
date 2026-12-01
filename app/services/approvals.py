@@ -49,6 +49,7 @@ from app.services.retention import (
     retention_hmac_key,
     scrub_change_requests_for_voters,
     scrub_expired_decided_requests,
+    scrub_import_rows_for_voters,
 )
 from app.services.revision import allocate_revision
 from app.services.voters import (

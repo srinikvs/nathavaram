@@ -1,6 +1,7 @@
 """Add voter import staging tables (full/partial import approval).
 
 Additive only: new tables. Existing voters and change requests are untouched.
+Staging JSON may hold PII until hard-delete / retention scrub (same as change requests).
 
 Revision ID: 0015_voter_imports
 Revises: 0014_voter_change_requests
@@ -29,7 +30,7 @@ ROW_CLASS_CHECK = (
     ")"
 )
 ROW_DECISION_CHECK = (
-    "row_decision IS NULL OR row_decision IN ('approved', 'rejected')"
+    "row_decision IS NULL OR row_decision IN ('approved', 'rejected', 'conflict', 'skipped')"
 )
 
 
@@ -53,6 +54,7 @@ def upgrade() -> None:
         sa.Column("selected_fields_json", sa.Text(), nullable=True),
         sa.Column("mark_missing_inactive", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("scope_json", sa.Text(), nullable=True),
+        sa.Column("scope_confirmed", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("total_rows", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("count_new", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("count_matched_changed", sa.Integer(), nullable=False, server_default="0"),
@@ -60,6 +62,7 @@ def upgrade() -> None:
         sa.Column("count_duplicate", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("count_invalid", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("count_missing", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("count_conflict", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("source_id", sa.String(length=64), nullable=True),
         sa.CheckConstraint(TYPE_CHECK, name="ck_voter_import_batches_type"),
         sa.CheckConstraint(STATUS_CHECK, name="ck_voter_import_batches_status"),
@@ -87,6 +90,8 @@ def upgrade() -> None:
         sa.Column("before_json", sa.Text(), nullable=True),
         sa.Column("diff_json", sa.Text(), nullable=True),
         sa.Column("row_decision", sa.String(length=16), nullable=True),
+        sa.Column("before_revision", sa.Integer(), nullable=True),
+        sa.Column("applied_revision", sa.Integer(), nullable=True),
         sa.CheckConstraint(ROW_CLASS_CHECK, name="ck_voter_import_rows_classification"),
         sa.CheckConstraint(ROW_DECISION_CHECK, name="ck_voter_import_rows_decision"),
     )

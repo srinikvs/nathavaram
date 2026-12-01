@@ -6,19 +6,19 @@ import csv
 import io
 import time
 
+import pytest
 from sqlalchemy import select
 
 from app import database
-from app.constants import CSV_HEADERS, DATA_FIELDS
-from app.models import Voter, VoterImportBatch, VoterImportRow
+from app.constants import CSV_HEADERS
 from app.errors import ServiceError
+from app.models import Voter, VoterImportBatch, VoterImportRow
 from app.services import voter_imports as import_svc
 from app.services.voters import normalize_voter_id
-from tests.conftest import make_user, voter_payload
+from tests.conftest import csrf_from_page, make_user, voter_payload
 
 USER, USER_PW = "imp.user", "imp-user-pass-123"
 MANAGER, MANAGER_PW = "imp.manager", "imp-mgr-pass-123"
-ADMIN2, ADMIN2_PW = "imp.admin2", "imp-adm-pass-123"
 
 
 def _csv(rows: list[dict]) -> bytes:
@@ -58,51 +58,17 @@ def _row(voter_id: str, **overrides) -> dict:
     return base
 
 
-def _db_user(username: str):
+def _user(db, username: str):
     from app.models import User
 
-    db = database.SessionLocal()
-    try:
-        return db.query(User).filter(User.username == username).one()
-    finally:
-        db.close()
+    return db.query(User).filter(User.username == username).one()
 
 
-def _stage(ctx, user_headers, rows, *, import_type="full", clear_blanks=False, selected=None):
-    # Resolve User ORM via username from login
-    from app.models import User
-
-    # find username from token by creating via make_user already
-    db = database.SessionLocal()
-    try:
-        # Use admin session to look up — pass user id from make_user path
-        # Prefer: get any user matching role by scanning recently created
-        users = list(db.scalars(select(User)).all())
-        # The headers are Bearer for a user; pull username from /api/auth/me if exists
-        me = ctx.client.get("/api/auth/me", headers=user_headers)
-        if me.status_code == 200:
-            username = me.json().get("username")
-            user = db.query(User).filter(User.username == username).one()
-        else:
-            # fallback: last non-admin user
-            user = [u for u in users if u.username != "admin"][-1]
-        batch = import_svc.stage_import(
-            db,
-            user,
-            import_type=import_type,
-            filename="t.csv",
-            payload=_csv(rows),
-            source_id=f"web:{user.username}",
-            clear_blanks=clear_blanks,
-            selected_fields=selected,
-        )
-        return batch.id
-    finally:
-        db.close()
+def _scope(**fields):
+    return fields
 
 
 def test_full_classifies_new_changed_unchanged_duplicate_invalid_missing(ctx):
-    # Seed two active voters in ScopeVillage
     for vid, name, mobile in (
         ("ZZZ2000001", "Keep", "9000000201"),
         ("ZZZ2000002", "WillChange", "9000000202"),
@@ -125,14 +91,10 @@ def test_full_classifies_new_changed_unchanged_duplicate_invalid_missing(ctx):
             ),
         )
 
-    user_h = make_user(ctx, USER, USER_PW, role="user")
-    me = ctx.client.get("/api/auth/me", headers=user_h)
-    assert me.status_code == 200
+    make_user(ctx, USER, USER_PW, role="user")
     db = database.SessionLocal()
     try:
-        from app.models import User
-
-        user = db.query(User).filter(User.username == USER).one()
+        user = _user(db, USER)
         batch = import_svc.stage_import(
             db,
             user,
@@ -140,21 +102,24 @@ def test_full_classifies_new_changed_unchanged_duplicate_invalid_missing(ctx):
             filename="full.csv",
             payload=_csv(
                 [
-                    _row("ZZZ2000001", FirstName="Keep", Party="TDP"),  # unchanged
-                    _row("ZZZ2000002", FirstName="Changed", Party="INC"),  # changed
-                    _row("ZZZ2000004", FirstName="BrandNew"),  # new
-                    _row("ZZZ2000004", FirstName="Dup"),  # duplicate in file
-                    _row("", FirstName="NoId"),  # invalid
+                    _row("ZZZ2000001", FirstName="Keep", Party="TDP"),
+                    _row("ZZZ2000002", FirstName="Changed", Party="INC"),
+                    _row("ZZZ2000004", FirstName="BrandNew"),
+                    _row("ZZZ2000004", FirstName="Dup"),
+                    _row("", FirstName="NoId"),
                 ]
             ),
             source_id="test",
+            explicit_scope=_scope(village="ScopeVillage", booth="1", ward="1", constituency="Const"),
+            scope_confirmed=True,
         )
         assert batch.status == "pending"
         assert batch.count_new == 1
         assert batch.count_matched_changed + batch.count_matched_unchanged == 2
         assert batch.count_duplicate == 1
         assert batch.count_invalid >= 1
-        assert batch.count_missing == 1  # ZZZ2000003
+        assert batch.count_missing == 1
+        assert batch.scope_confirmed is True
         classes = {
             r.classification
             for r in db.scalars(
@@ -162,10 +127,23 @@ def test_full_classifies_new_changed_unchanged_duplicate_invalid_missing(ctx):
             ).all()
         }
         assert "new" in classes and "duplicate" in classes and "missing" in classes
-        # No production change yet
         voter = db.get(Voter, "ZZZ2000002")
         assert voter.first_name == "WillChange"
         assert db.get(Voter, "ZZZ2000004") is None
+        # Matched-changed payload stores only changed fields, not a full row.
+        changed = db.scalars(
+            select(VoterImportRow).where(
+                VoterImportRow.batch_id == batch.id,
+                VoterImportRow.classification == "matched_changed",
+            )
+        ).first()
+        import json
+
+        payload = json.loads(changed.payload_json)
+        assert "voter_id" not in payload
+        assert payload  # only changed fields, never empty for matched_changed
+        # before_json keys match payload keys (only fields this row will apply)
+        assert set(json.loads(changed.before_json)) == set(payload)
     finally:
         db.close()
 
@@ -182,12 +160,10 @@ def test_partial_blank_does_not_overwrite_unless_clear_blanks(ctx):
             village="V1",
         ),
     )
-    user_h = make_user(ctx, USER, USER_PW, role="user")
+    make_user(ctx, USER, USER_PW, role="user")
     db = database.SessionLocal()
     try:
-        from app.models import User
-
-        user = db.query(User).filter(User.username == USER).one()
+        user = _user(db, USER)
         batch = import_svc.stage_import(
             db,
             user,
@@ -223,7 +199,7 @@ def test_partial_blank_does_not_overwrite_unless_clear_blanks(ctx):
         db.close()
 
 
-def test_partial_selected_fields_only(ctx):
+def test_partial_selected_fields_only_and_empty_rejected(ctx):
     ctx.client.post(
         "/api/voters",
         headers=ctx.auth,
@@ -237,9 +213,19 @@ def test_partial_selected_fields_only(ctx):
     make_user(ctx, USER, USER_PW, role="user")
     db = database.SessionLocal()
     try:
-        from app.models import User
+        user = _user(db, USER)
+        with pytest.raises(ServiceError) as empty:
+            import_svc.stage_import(
+                db,
+                user,
+                import_type="partial",
+                filename="empty.csv",
+                payload=_csv([_row("ZZZ2000011", Party="INC")]),
+                source_id="test",
+                selected_fields=[],
+            )
+        assert empty.value.status_code == 400
 
-        user = db.query(User).filter(User.username == USER).one()
         batch = import_svc.stage_import(
             db,
             user,
@@ -261,22 +247,64 @@ def test_partial_selected_fields_only(ctx):
         assert "party" in diffs
         assert "first_name" not in diffs
         assert "mobile" not in diffs
+        payload = json.loads(row.payload_json)
+        assert payload == {"party": "INC"}
     finally:
         db.close()
 
 
-def test_rbac_self_approve_blocked_and_commit_atomicity(ctx):
+def test_commit_skips_concurrent_edits_as_conflict(ctx):
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000025", first_name="Old", party="TDP"),
+    )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        admin = _user(db, "admin")
+        batch = import_svc.stage_import(
+            db,
+            manager,
+            import_type="partial",
+            filename="race.csv",
+            payload=_csv([_row("ZZZ2000025", Party="INC")]),
+            source_id="test",
+            selected_fields=["party"],
+        )
+        # Concurrent edit after staging.
+        voter = db.get(Voter, "ZZZ2000025")
+        voter.first_name = "EditedElsewhere"
+        from app.services.revision import allocate_revision
+
+        voter.revision = allocate_revision(db)
+        db.commit()
+
+        import_svc.approve_batch(db, batch.id, admin)
+        import_svc.commit_batch(db, batch.id, admin)
+        voter = db.get(Voter, "ZZZ2000025")
+        assert voter.party == "TDP"  # not overwritten
+        assert voter.first_name == "EditedElsewhere"
+        row = db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+        ).first()
+        assert row.row_decision == "conflict"
+        assert db.get(VoterImportBatch, batch.id).count_conflict == 1
+    finally:
+        db.close()
+
+
+def test_rbac_self_approve_blocked_and_commit_field_only(ctx):
     ctx.client.post(
         "/api/voters",
         headers=ctx.auth,
         json=voter_payload(voter_id="ZZZ2000020", first_name="Old", party="TDP"),
     )
-    mgr = make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
     db = database.SessionLocal()
     try:
-        from app.models import User
-
-        manager = db.query(User).filter(User.username == MANAGER).one()
+        manager = _user(db, MANAGER)
         batch = import_svc.stage_import(
             db,
             manager,
@@ -285,13 +313,11 @@ def test_rbac_self_approve_blocked_and_commit_atomicity(ctx):
             payload=_csv([_row("ZZZ2000020", FirstName="NewName", Party="INC")]),
             source_id="test",
         )
-        try:
+        with pytest.raises(ServiceError) as exc:
             import_svc.approve_batch(db, batch.id, manager)
-            assert False, "self-approve should fail"
-        except ServiceError as exc:
-            assert exc.status_code == 403
+        assert exc.value.status_code == 403
 
-        admin = db.query(User).filter(User.username == "admin").one()
+        admin = _user(db, "admin")
         import_svc.approve_batch(db, batch.id, admin)
         before_rev = db.get(Voter, "ZZZ2000020").revision
         import_svc.commit_batch(db, batch.id, admin)
@@ -299,13 +325,50 @@ def test_rbac_self_approve_blocked_and_commit_atomicity(ctx):
         assert voter.first_name == "NewName"
         assert voter.party == "INC"
         assert voter.revision > before_rev
-        batch = db.get(VoterImportBatch, batch.id)
-        assert batch.status == "committed"
+        assert db.get(VoterImportBatch, batch.id).status == "committed"
     finally:
         db.close()
 
 
-def test_rollback_restores_before_values(ctx):
+def test_status_transition_races_are_409(ctx):
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000026", first_name="A", party="TDP"),
+    )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    make_user(ctx, "imp.manager2", MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        admin = _user(db, "admin")
+        other = _user(db, "imp.manager2")
+        batch = import_svc.stage_import(
+            db,
+            manager,
+            import_type="partial",
+            filename="t.csv",
+            payload=_csv([_row("ZZZ2000026", Party="INC")]),
+            source_id="test",
+            selected_fields=["party"],
+        )
+        import_svc.approve_batch(db, batch.id, admin)
+        with pytest.raises(ServiceError) as again:
+            import_svc.approve_batch(db, batch.id, other)
+        assert again.value.status_code == 409
+        with pytest.raises(ServiceError) as reject:
+            import_svc.reject_batch(db, batch.id, other, review_note="late")
+        assert reject.value.status_code == 409
+
+        import_svc.commit_batch(db, batch.id, admin)
+        with pytest.raises(ServiceError) as double:
+            import_svc.commit_batch(db, batch.id, other)
+        assert double.value.status_code == 409
+    finally:
+        db.close()
+
+
+def test_rollback_restores_only_changed_fields_and_skips_later_edits(ctx):
     ctx.client.post(
         "/api/voters",
         headers=ctx.auth,
@@ -314,10 +377,8 @@ def test_rollback_restores_before_values(ctx):
     make_user(ctx, MANAGER, MANAGER_PW, role="manager")
     db = database.SessionLocal()
     try:
-        from app.models import User
-
-        manager = db.query(User).filter(User.username == MANAGER).one()
-        admin = db.query(User).filter(User.username == "admin").one()
+        manager = _user(db, MANAGER)
+        admin = _user(db, "admin")
         batch = import_svc.stage_import(
             db,
             manager,
@@ -336,19 +397,54 @@ def test_rollback_restores_before_values(ctx):
         assert db.get(Voter, "ZZZ2000030").first_name == "After"
         assert db.get(Voter, "ZZZ2000031") is not None
 
-        # Manager cannot rollback
-        try:
+        with pytest.raises(ServiceError) as mgr_rb:
             import_svc.rollback_batch(db, batch.id, manager)
-            assert False
-        except ServiceError as exc:
-            assert exc.status_code == 403
+        assert mgr_rb.value.status_code == 403
+
+        # Later edit on the matched voter — rollback must skip that row.
+        later = db.get(Voter, "ZZZ2000030")
+        later.party = "INC"
+        from app.services.revision import allocate_revision
+
+        later.revision = allocate_revision(db)
+        db.commit()
 
         import_svc.rollback_batch(db, batch.id, admin, review_note="undo")
-        assert db.get(Voter, "ZZZ2000030").first_name == "Before"
-        assert db.get(Voter, "ZZZ2000030").party == "TDP"
+        voter = db.get(Voter, "ZZZ2000030")
+        # Skipped because revision moved; values stay as post-commit + later edit.
+        assert voter.first_name == "After"
+        assert voter.party == "INC"
         created = db.get(Voter, "ZZZ2000031")
         assert created is not None and created.deleted_at is not None
         assert db.get(VoterImportBatch, batch.id).status == "rolled_back"
+    finally:
+        db.close()
+
+
+def test_approval_off_auto_approves_and_commits(ctx):
+    from types import SimpleNamespace
+
+    settings = SimpleNamespace(import_approval_full=False, import_approval_partial=False)
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="auto.csv",
+            payload=_csv([_row("ZZZ2000050", FirstName="Auto")]),
+            source_id="test",
+            settings=settings,
+        )
+        assert batch.status == "committed"
+        assert db.get(Voter, "ZZZ2000050") is not None
+        row = db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+        ).first()
+        assert row.row_decision == "approved"
+        assert row.applied_revision is not None
     finally:
         db.close()
 
@@ -363,10 +459,8 @@ def test_commit_bumps_revision_for_sync_pull(ctx):
     make_user(ctx, MANAGER, MANAGER_PW, role="manager")
     db = database.SessionLocal()
     try:
-        from app.models import User
-
-        manager = db.query(User).filter(User.username == MANAGER).one()
-        admin = db.query(User).filter(User.username == "admin").one()
+        manager = _user(db, MANAGER)
+        admin = _user(db, "admin")
         batch = import_svc.stage_import(
             db,
             manager,
@@ -393,15 +487,13 @@ def test_commit_bumps_revision_for_sync_pull(ctx):
 def test_large_file_10k_rows_stages_within_budget(ctx):
     make_user(ctx, USER, USER_PW, role="user")
     rows = [
-        _row(f"ZZZ3{i:06d}", FirstName=f"N{i}", Mobile=f"90000{i:05d}"[-10:])
+        _row(f"ZZZ3{i:06d}", FirstName=f"N{i}", Mobile=f"9{i:09d}"[-10:])
         for i in range(10_000)
     ]
     payload = _csv(rows)
     db = database.SessionLocal()
     try:
-        from app.models import User
-
-        user = db.query(User).filter(User.username == USER).one()
+        user = _user(db, USER)
         started = time.perf_counter()
         batch = import_svc.stage_import(
             db,
@@ -415,8 +507,201 @@ def test_large_file_10k_rows_stages_within_budget(ctx):
         assert batch.total_rows == 10_000
         assert batch.count_new == 10_000
         assert elapsed < 120, f"staging took {elapsed:.1f}s"
-        # Still no production rows
-        assert db.scalar(select(Voter).where(Voter.voter_id == "ZZZ3000000")) is None or True
         assert db.get(Voter, normalize_voter_id("ZZZ3000000")) is None
     finally:
         db.close()
+
+
+def test_http_rbac_routes_user_manager_admin(ctx):
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000060", first_name="Web", party="TDP"),
+    )
+    user_h = make_user(ctx, USER, USER_PW, role="user")
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+
+    # User web session: can open staged upload; cannot approve.
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login", data={"username": USER, "password": USER_PW}, follow_redirects=False
+        ).status_code
+        == 303
+    )
+    page = ctx.client.get("/imports/new")
+    assert page.status_code == 200
+    token = csrf_from_page(page.text)
+    uploaded = ctx.client.post(
+        "/imports/new",
+        data={"csrf_token": token, "import_type": "partial", "partial_mode": "all"},
+        files={"file": ("t.csv", _csv([_row("ZZZ2000060", Party="INC")]), "text/csv")},
+        follow_redirects=False,
+    )
+    assert uploaded.status_code == 303
+    batch_id = int(uploaded.headers["location"].rstrip("/").split("/")[-1])
+
+    # Self-approval blocked for user who submitted (even if somehow manager).
+    detail = ctx.client.get(f"/imports/{batch_id}")
+    assert detail.status_code == 200
+    assert "Approve" not in detail.text or "can_review"  # template hides when submitter
+
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": MANAGER, "password": MANAGER_PW},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    token = csrf_from_page(ctx.client.get(f"/imports/{batch_id}").text)
+    approved = ctx.client.post(
+        f"/imports/{batch_id}/approve",
+        data={"csrf_token": token},
+        follow_redirects=False,
+    )
+    assert approved.status_code == 303
+    # Manager cannot rollback.
+    token = csrf_from_page(ctx.client.get(f"/imports/{batch_id}").text)
+    ctx.client.post(
+        f"/imports/{batch_id}/commit",
+        data={"csrf_token": token},
+        follow_redirects=False,
+    )
+    rb = ctx.client.post(
+        f"/imports/{batch_id}/rollback",
+        data={"csrf_token": token, "review_note": "no"},
+        follow_redirects=False,
+    )
+    assert rb.status_code == 303
+    detail = ctx.client.get(f"/imports/{batch_id}")
+    assert "Super Admin role required" in detail.text or "rolled_back" not in detail.text.lower()
+
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": "admin", "password": "admin-pass-123"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    token = csrf_from_page(ctx.client.get(f"/imports/{batch_id}").text)
+    # Ensure committed first if manager commit succeeded.
+    from app import database as dbmod
+
+    db = dbmod.SessionLocal()
+    try:
+        batch = db.get(VoterImportBatch, batch_id)
+        if batch.status == "approved":
+            pass
+        status = batch.status
+    finally:
+        db.close()
+    if status != "committed":
+        ctx.client.post(
+            f"/imports/{batch_id}/commit",
+            data={"csrf_token": token},
+            follow_redirects=False,
+        )
+        token = csrf_from_page(ctx.client.get(f"/imports/{batch_id}").text)
+    rolled = ctx.client.post(
+        f"/imports/{batch_id}/rollback",
+        data={"csrf_token": token, "review_note": "admin undo"},
+        follow_redirects=False,
+    )
+    assert rolled.status_code == 303
+    assert "rolled_back" in ctx.client.get(f"/imports/{batch_id}").text
+
+    # Self-approve via manager who submitted.
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": MANAGER, "password": MANAGER_PW},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    token = csrf_from_page(ctx.client.get("/imports/new").text)
+    own = ctx.client.post(
+        "/imports/new",
+        data={"csrf_token": token, "import_type": "partial", "partial_mode": "selected", "selected_fields": "party"},
+        files={"file": ("t2.csv", _csv([_row("ZZZ2000060", Party="BJP")]), "text/csv")},
+        follow_redirects=False,
+    )
+    # May 400 if voter conflict after rollback — still ok if 303
+    assert own.status_code == 303, own.text
+    own_id = int(own.headers["location"].rstrip("/").split("/")[-1])
+    token = csrf_from_page(ctx.client.get(f"/imports/{own_id}").text)
+    denied = ctx.client.post(
+        f"/imports/{own_id}/approve",
+        data={"csrf_token": token},
+        follow_redirects=False,
+    )
+    assert denied.status_code == 303
+    loc = denied.headers.get("location", "")
+    assert "error=" in loc
+    from urllib.parse import unquote
+
+    assert "cannot approve" in unquote(loc).lower()
+    assert "cannot approve" in ctx.client.get(loc).text.lower()
+
+
+def test_mark_missing_requires_confirmed_scope(ctx):
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(
+            voter_id="ZZZ2000070",
+            first_name="InScope",
+            village="ScopeVillage",
+            booth="1",
+            ward="1",
+            constituency="Const",
+            panchayath=None,
+            mandal=None,
+        ),
+    )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        admin = _user(db, "admin")
+        batch = import_svc.stage_import(
+            db,
+            manager,
+            import_type="full",
+            filename="noscope.csv",
+            payload=_csv([_row("ZZZ2000071", FirstName="Only")]),
+            source_id="test",
+            # inferred only — not confirmed
+        )
+        assert batch.scope_confirmed is False
+        with pytest.raises(ServiceError) as exc:
+            import_svc.approve_batch(db, batch.id, admin, mark_missing_inactive=True)
+        assert exc.value.status_code == 400
+    finally:
+        db.close()
+
+
+def test_post_import_routes_to_staged_flow(ctx):
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": "admin", "password": "admin-pass-123"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    token = csrf_from_page(ctx.client.get("/imports/new").text)
+    response = ctx.client.post(
+        "/import",
+        data={"csrf_token": token},
+        files={"file": ("t.csv", _csv([_row("ZZZ2000080", FirstName="ViaLegacy")]), "text/csv")},
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("/imports/")

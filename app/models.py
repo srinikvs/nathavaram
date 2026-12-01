@@ -397,7 +397,8 @@ class VoterImportBatch(Base):
     """Staged Full/Partial voter import awaiting Manager/Admin review.
 
     Production ``voters`` rows change only on commit (one transaction). Rollback restores
-    stored before-values and is Super Admin (admin) only.
+    only fields this batch changed and is Super Admin (admin) only. Staging JSON may hold
+    PII until hard-delete / retention scrub.
     """
 
     __tablename__ = "voter_import_batches"
@@ -429,6 +430,9 @@ class VoterImportBatch(Base):
         nullable=False, default=False, server_default=false()
     )
     scope_json: Mapped[str | None] = mapped_column(Text)
+    scope_confirmed: Mapped[bool] = mapped_column(
+        nullable=False, default=False, server_default=false()
+    )
     total_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     count_new: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     count_matched_changed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -436,11 +440,16 @@ class VoterImportBatch(Base):
     count_duplicate: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     count_invalid: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     count_missing: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_conflict: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     source_id: Mapped[str | None] = mapped_column(String(64))
 
 
 class VoterImportRow(Base):
-    """One classified row inside a staged import batch."""
+    """One classified row inside a staged import batch.
+
+    ``payload_json`` holds only fields this row will apply (never a full stale snapshot for
+    updates). ``before_revision`` / ``applied_revision`` support optimistic concurrency.
+    """
 
     __tablename__ = "voter_import_rows"
     __table_args__ = (
@@ -449,7 +458,8 @@ class VoterImportRow(Base):
             name="ck_voter_import_rows_classification",
         ),
         CheckConstraint(
-            "row_decision IS NULL OR row_decision IN ('approved', 'rejected')",
+            "row_decision IS NULL OR row_decision IN "
+            "('approved', 'rejected', 'conflict', 'skipped')",
             name="ck_voter_import_rows_decision",
         ),
         Index("ix_voter_import_rows_batch_class", "batch_id", "classification"),
@@ -467,3 +477,5 @@ class VoterImportRow(Base):
     before_json: Mapped[str | None] = mapped_column(Text)
     diff_json: Mapped[str | None] = mapped_column(Text)
     row_decision: Mapped[str | None] = mapped_column(String(16))
+    before_revision: Mapped[int | None] = mapped_column(Integer)
+    applied_revision: Mapped[int | None] = mapped_column(Integer)

@@ -16,7 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.errors import ServiceError
-from app.models import Voter, VoterChangeRequest
+from app.models import Voter, VoterChangeRequest, VoterImportBatch, VoterImportRow
 from app.services.voters import normalize_voter_id
 from app.validation import dump_dt
 
@@ -34,6 +34,10 @@ SYSTEM_REVIEWER_ID = "system"
 HASHED_VOTER_ID_PREFIX = "h:"
 RETENTION_SCRUB_BATCH = 200
 REVIEW_CODE_HARD_DELETE_CANCEL = "hard_delete_cancel"
+
+IMPORT_DECIDED_STATUSES = frozenset(
+    {"approved", "rejected", "committed", "rolled_back"}
+)
 
 
 def retention_hash_salt(secret_key: str) -> str:
@@ -117,6 +121,36 @@ def scrub_change_requests_for_voters(
         else:
             row.review_note = None
     return len(rows)
+
+
+def scrub_import_rows_for_voters(
+    db: Session, voter_ids: list[str], *, hash_salt: str | None = None
+) -> int:
+    """Strip PII from staged import row JSON for hard-deleted voters.
+
+    Same marker as change-request scrubbing. Pending batches keep audit metadata;
+    voter_id may be hashed when ``hash_salt`` is set.
+    """
+    ids = [normalize_voter_id(v) for v in voter_ids if v]
+    if not ids:
+        return 0
+    scrubbed = _encode(SCRUBBED_MARKER)
+    count = 0
+    # Chunk for SQLite bind limits.
+    for i in range(0, len(ids), 900):
+        chunk = ids[i : i + 900]
+        rows = list(
+            db.scalars(select(VoterImportRow).where(VoterImportRow.voter_id.in_(chunk))).all()
+        )
+        for row in rows:
+            row.payload_json = scrubbed
+            row.before_json = scrubbed
+            row.diff_json = scrubbed
+            row.invalid_reason = None
+            if hash_salt and row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX):
+                row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+            count += 1
+    return count
 
 
 def _voter_is_deleted_for_retention_hash(db: Session, voter_id: str) -> bool:
@@ -209,6 +243,98 @@ def scrub_expired_decided_requests(
     if count:
         logger.info(
             "Scrubbed PII from %s decided change requests older than %s days",
+            count,
+            retention_days,
+        )
+    count += scrub_expired_import_batches(
+        db, retention_days, should_stop=should_stop, hash_salt=hash_salt
+    )
+    return count
+
+
+def scrub_expired_import_batches(
+    db: Session,
+    retention_days: int,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+    hash_salt: str | None = None,
+) -> int:
+    """Scrub payload/before/diff PII on decided import batches older than retention_days."""
+    if retention_days < 1:
+        return 0
+    if hash_salt is None:
+        from app.config import load_settings
+
+        settings = load_settings()
+        hash_salt = retention_hmac_key(
+            secret_key=settings.secret_key,
+            retention_hash_key=getattr(settings, "retention_hash_key", None),
+        )
+    cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(days=retention_days))
+    scrubbed = _encode(SCRUBBED_MARKER)
+    count = 0
+    after_id = 0
+    while True:
+        if should_stop is not None and should_stop():
+            break
+        batches = list(
+            db.scalars(
+                select(VoterImportBatch)
+                .where(
+                    VoterImportBatch.id > after_id,
+                    VoterImportBatch.status.in_(tuple(IMPORT_DECIDED_STATUSES)),
+                    func.coalesce(
+                        VoterImportBatch.rolled_back_at,
+                        VoterImportBatch.committed_at,
+                        VoterImportBatch.reviewed_at,
+                        VoterImportBatch.submitted_at,
+                    )
+                    < cutoff,
+                )
+                .order_by(VoterImportBatch.id.asc())
+                .limit(RETENTION_SCRUB_BATCH)
+            ).all()
+        )
+        if not batches:
+            break
+        batch_scrubbed = 0
+        for batch in batches:
+            after_id = batch.id
+            rows = list(
+                db.scalars(
+                    select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+                ).all()
+            )
+            touched = False
+            for row in rows:
+                try:
+                    payload = _decode(row.payload_json)
+                except ServiceError:
+                    payload = {}
+                if is_scrubbed_payload(payload):
+                    continue
+                row.payload_json = scrubbed
+                row.before_json = scrubbed
+                row.diff_json = scrubbed
+                row.invalid_reason = None
+                if (
+                    row.voter_id
+                    and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
+                    and _voter_is_deleted_for_retention_hash(db, row.voter_id)
+                ):
+                    row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+                touched = True
+                batch_scrubbed += 1
+            if touched:
+                batch.review_note = None
+        if batch_scrubbed:
+            db.commit()
+            count += batch_scrubbed
+        if len(batches) < RETENTION_SCRUB_BATCH:
+            break
+    if count:
+        logger.info(
+            "Scrubbed PII from %s import staging rows older than %s days",
             count,
             retention_days,
         )
