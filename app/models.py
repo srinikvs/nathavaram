@@ -374,7 +374,8 @@ class VoterChangeRequest(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     # Proposed or existing VoterId. Null only if a create somehow lacks one (not used in practice).
-    voter_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    # 64: retention may replace EPIC with "h:" + 32-hex HMAC digest.
+    voter_id: Mapped[str | None] = mapped_column(String(64), index=True)
     action: Mapped[str] = mapped_column(String(16), nullable=False)
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     snapshot_json: Mapped[str] = mapped_column(Text, nullable=False)
@@ -417,7 +418,8 @@ class VoterImportBatch(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     import_type: Mapped[str] = mapped_column(String(16), nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    # 32: fits partially_rolled_back (21) and future status labels.
+    status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     submitted_by: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     submitted_at: Mapped[str] = mapped_column(String(32), nullable=False)
     reviewed_by: Mapped[str | None] = mapped_column(String(36))
@@ -479,7 +481,8 @@ class VoterImportRow(Base):
     )
     row_number: Mapped[int] = mapped_column(Integer, nullable=False)
     classification: Mapped[str] = mapped_column(String(32), nullable=False)
-    voter_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    # 64: retention may replace EPIC with "h:" + 32-hex HMAC digest.
+    voter_id: Mapped[str | None] = mapped_column(String(64), index=True)
     invalid_reason: Mapped[str | None] = mapped_column(Text)
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     before_json: Mapped[str | None] = mapped_column(Text)

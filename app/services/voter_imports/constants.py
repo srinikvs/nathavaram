@@ -36,5 +36,18 @@ NOT_COMMITTED = "Only a committed import can be rolled back"
 SCRUBBED_ROLLBACK_MESSAGE = (
     "This import batch was scrubbed by retention and cannot be rolled back"
 )
+SCRUBBED_COMMIT_MESSAGE = (
+    "This import batch was scrubbed by retention and cannot be committed"
+)
 IN_CHUNK = 900
 MULTIPART_OVERHEAD = 512 * 1024  # allowance for multipart boundaries + form fields
+ALL_BATCH_STATUSES = (
+    STATUS_PENDING,
+    STATUS_APPROVED,
+    STATUS_REJECTED,
+    STATUS_COMMITTED,
+    STATUS_ROLLED_BACK,
+    STATUS_PARTIALLY_ROLLED_BACK,
+)
+BATCH_STATUS_MAX_LEN = 32
+IMPORT_VOTER_ID_MAX_LEN = 64

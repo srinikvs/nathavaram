@@ -7,11 +7,13 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
+from sqlalchemy import exists, or_, select
 from sqlalchemy.orm import Session
 
 from app.constants import DATA_FIELDS
 from app.errors import ServiceError
-from app.models import User, Voter, VoterImportBatch
+from app.models import User, Voter, VoterImportBatch, VoterImportRow
+from app.services.retention import SCRUBBED_MARKER
 from app.services.voter_imports.constants import IN_CHUNK
 from app.validation import dump_dt
 
@@ -63,8 +65,6 @@ def chunked(ids: list[str], size: int = IN_CHUNK) -> Iterable[list[str]]:
 
 
 def load_voters_by_ids(db: Session, voter_ids: list[str]) -> dict[str, Voter]:
-    from sqlalchemy import select
-
     by_id: dict[str, Voter] = {}
     for chunk in chunked(voter_ids):
         for row in db.scalars(select(Voter).where(Voter.voter_id.in_(chunk))).all():
@@ -73,20 +73,20 @@ def load_voters_by_ids(db: Session, voter_ids: list[str]) -> dict[str, Voter]:
 
 
 def is_scrubbed_batch(db: Session, batch: VoterImportBatch) -> bool:
-    from sqlalchemy import select
-
-    from app.models import VoterImportRow
-    from app.services.retention import is_scrubbed_payload
-
-    rows = db.scalars(
-        select(VoterImportRow).where(VoterImportRow.batch_id == batch.id).limit(20)
-    ).all()
-    for row in rows:
-        try:
-            if is_scrubbed_payload(decode_json(row.payload_json)):
-                return True
-            if row.before_json and is_scrubbed_payload(decode_json(row.before_json)):
-                return True
-        except ServiceError:
-            continue
-    return False
+    """True when any staging row in the batch carries the retention scrub marker."""
+    marker = json.dumps(SCRUBBED_MARKER, ensure_ascii=False, sort_keys=True)
+    # Exact marker match (encode uses sort_keys=True) — covers payload/before/diff.
+    return bool(
+        db.scalar(
+            select(
+                exists().where(
+                    VoterImportRow.batch_id == batch.id,
+                    or_(
+                        VoterImportRow.payload_json == marker,
+                        VoterImportRow.before_json == marker,
+                        VoterImportRow.diff_json == marker,
+                    ),
+                )
+            )
+        )
+    )

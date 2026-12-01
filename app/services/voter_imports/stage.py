@@ -14,7 +14,6 @@ from app.models import User, Voter, VoterImportBatch, VoterImportRow
 from app.services.impex import ImportRejected
 from app.services.voters import is_unrecoverable_soft_delete, normalize_voter_id
 from app.services.voter_imports.constants import (
-    APPLY_CLASSES,
     CLASS_DELETED_EXISTING,
     CLASS_DUPLICATE,
     CLASS_INVALID,
@@ -22,8 +21,6 @@ from app.services.voter_imports.constants import (
     CLASS_MATCHED_UNCHANGED,
     CLASS_MISSING,
     CLASS_NEW,
-    ROW_APPROVED,
-    ROW_REJECTED,
     SCOPE_FIELDS,
     STATUS_APPROVED,
     STATUS_COMMITTED,
@@ -41,6 +38,7 @@ from app.services.voter_imports.parse import (
     read_upload,
     validate_write,
 )
+from app.permissions import can_review_imports
 from app.services.voter_imports.queries import approval_required, ensure_can_upload
 from app.services.voter_imports.util import (
     audit,
@@ -49,20 +47,6 @@ from app.services.voter_imports.util import (
     now,
     snapshot_voter,
 )
-
-
-def _auto_approve_rows(db: Session, batch: VoterImportBatch) -> None:
-    for row in db.scalars(
-        select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
-    ).all():
-        if row.row_decision is not None:
-            continue
-        if row.classification in APPLY_CLASSES or (
-            row.classification == CLASS_MISSING and batch.mark_missing_inactive
-        ):
-            row.row_decision = ROW_APPROVED
-        elif row.classification in {CLASS_INVALID, CLASS_DUPLICATE}:
-            row.row_decision = ROW_REJECTED
 
 
 def _prepare_ids(
@@ -479,7 +463,8 @@ def stage_import(
         raise ImportRejected(f"{label} has no data rows")
 
     cfg = settings or load_settings()
-    needs_approval = approval_required(import_type, cfg)
+    # Approval-off auto-commit is Manager / Super Admin only. A User always stages.
+    auto_commit = (not approval_required(import_type, cfg)) and can_review_imports(user)
 
     cleaned_explicit: dict[str, str] = {}
     if explicit_scope:
@@ -493,7 +478,7 @@ def stage_import(
     batch = VoterImportBatch(
         import_type=import_type,
         filename=(filename or "upload")[:255],
-        status=STATUS_PENDING if needs_approval else STATUS_APPROVED,
+        status=STATUS_APPROVED if auto_commit else STATUS_PENDING,
         submitted_by=user.id,
         submitted_at=now(),
         clear_blanks=bool(clear_blanks),
@@ -565,8 +550,8 @@ def stage_import(
     db.add_all(staging_rows)
     db.flush()
 
-    if not needs_approval:
-        from app.services.voter_imports.commit import apply_commit_rows
+    if auto_commit:
+        from app.services.voter_imports.commit import _auto_approve_rows, apply_commit_rows
 
         _auto_approve_rows(db, batch)
         db.flush()

@@ -2,28 +2,28 @@
 
 from __future__ import annotations
 
-from urllib.parse import quote
+import json
+from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.constants import DATA_FIELDS, IMPORT_BYTE_LIMIT, LABEL_BY_FIELD
 from app.database import get_db
 from app.deps import source_for
 from app.errors import ServiceError
+from app.models import User, VoterImportRow
 from app.permissions import (
     can_review_imports,
     can_rollback_import,
     can_upload_staged_import,
     is_admin,
 )
-from app.services.impex import ImportRejected, oversize_message
 from app.services import voter_imports as import_svc
-from app.constants import USER_EDITABLE_FIELDS
-from app.permissions import can_edit_all_fields
 from app.services.approval_views import mask_field_value
-from app.services.issues import mask_issue_mobile
+from app.services.impex import ImportRejected, oversize_message
 from app.web.routes import web_user
 from app.web.templates import render
 
@@ -31,25 +31,48 @@ router = APIRouter(tags=["imports-web"])
 
 SCOPE_FIELDS = import_svc.SCOPE_FIELDS
 READ_CHUNK = 64 * 1024
-# Fields restricted for non-admins (same edit lock rules as voter form).
-_RESTRICTED_FOR_NON_ADMIN = frozenset(DATA_FIELDS) - USER_EDITABLE_FIELDS - {"voter_id"}
+FLASH_COOKIE = "import_flash"
 
 
 def _forbidden(request: Request, user):
     return render(request, "403.html", {"user": user}, status_code=403)
 
 
-def _error_redirect(batch_id: int, message: str, status: int = 400) -> RedirectResponse:
-    return RedirectResponse(
-        f"/imports/{batch_id}?error={quote(message)}&code={status}",
-        status_code=303,
+def _flash_redirect(url: str, message: str) -> RedirectResponse:
+    response = RedirectResponse(url, status_code=303)
+    response.set_cookie(
+        FLASH_COOKIE,
+        quote(message, safe=""),
+        max_age=120,
+        httponly=True,
+        samesite="lax",
+        path="/",
     )
+    return response
+
+
+def _pop_flash(request: Request) -> tuple[str | None, bool]:
+    """Return (message, should_clear_cookie)."""
+    raw = request.cookies.get(FLASH_COOKIE)
+    if not raw:
+        return None, False
+    try:
+        return unquote(raw), True
+    except Exception:
+        return None, True
+
+
+def _clear_flash(response) -> None:
+    response.delete_cookie(FLASH_COOKIE, path="/")
+
+
+def _error_redirect(batch_id: int, message: str, status: int = 400) -> RedirectResponse:
+    # status kept for callers; flash carries the message (no ?error=).
+    _ = status
+    return _flash_redirect(f"/imports/{batch_id}", message)
 
 
 def _usernames(db: Session, batches) -> dict[str, str]:
-    from app.models import User
-    from sqlalchemy import select
-
     ids = set()
     for b in batches:
         ids.add(b.submitted_by)
@@ -65,7 +88,7 @@ def _usernames(db: Session, batches) -> dict[str, str]:
     return {u.id: u.username for u in rows}
 
 
-async def _read_upload_limited(upload) -> bytes:
+async def read_upload_limited(upload) -> bytes:
     """Stream the upload and refuse past IMPORT_BYTE_LIMIT without buffering more."""
     chunks: list[bytes] = []
     total = 0
@@ -80,22 +103,40 @@ async def _read_upload_limited(upload) -> bytes:
     return b"".join(chunks)
 
 
-def _mask_value_for_user(user, field: str, value):
-    if field == "mobile":
-        return mask_field_value("mobile", value)
-    if not can_edit_all_fields(user) and field in _RESTRICTED_FOR_NON_ADMIN:
-        if value is None or value == "":
-            return value
-        return "••••"
-    return value
+def _upload_form_context(user, error: str | None = None) -> dict:
+    return {
+        "user": user,
+        "error": error,
+        "fields": [(f, LABEL_BY_FIELD[f]) for f in DATA_FIELDS if f != "voter_id"],
+        "scope_fields": [(f, LABEL_BY_FIELD.get(f, f)) for f in SCOPE_FIELDS],
+    }
 
 
-def _mask_row_json(raw: str | None, user) -> str | None:
-    """Mask sensitive fields in staging JSON for display (role-aware)."""
+def _render_upload_error(request: Request, user, exc: Exception):
+    if isinstance(exc, ImportRejected):
+        status = 413 if "larger than" in exc.message.lower() else 400
+        return render(
+            request,
+            "imports/upload.html",
+            _upload_form_context(user, exc.message),
+            status_code=status,
+        )
+    if isinstance(exc, ServiceError):
+        return render(
+            request,
+            "imports/upload.html",
+            _upload_form_context(user, exc.message),
+            status_code=exc.status_code,
+        )
+    raise exc
+
+
+def _mask_row_json(raw: str | None) -> str | None:
+    """Mask mobile in staging JSON for display (same phone-PII policy as voter API)."""
     if not raw:
         return raw
     try:
-        data = __import__("json").loads(raw)
+        data = json.loads(raw)
     except Exception:
         return raw
     if not isinstance(data, dict):
@@ -105,11 +146,11 @@ def _mask_row_json(raw: str | None, user) -> str | None:
     for key, value in list(data.items()):
         if isinstance(value, dict) and {"existing", "imported"} & set(value):
             for nested_key in ("existing", "imported"):
-                if nested_key in value:
-                    value[nested_key] = _mask_value_for_user(user, key, value[nested_key])
-        else:
-            data[key] = _mask_value_for_user(user, key, value)
-    return __import__("json").dumps(data, ensure_ascii=False, sort_keys=True)
+                if nested_key in value and key == "mobile":
+                    value[nested_key] = mask_field_value("mobile", value[nested_key])
+        elif key == "mobile":
+            data[key] = mask_field_value("mobile", value)
+    return json.dumps(data, ensure_ascii=False, sort_keys=True)
 
 
 @router.get("/imports")
@@ -131,12 +172,11 @@ def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(w
         {
             "user": user,
             "batches": batches,
-            "total": total,
+            "usernames": names,
+            "status_filter": status or "",
             "page": page,
             "pages": pages,
-            "status_filter": status,
-            "usernames": names,
-            "can_review": can_review_imports(user),
+            "total": total,
             "can_upload": can_upload_staged_import(user),
         },
     )
@@ -146,16 +186,7 @@ def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(w
 def import_new_form(request: Request, user=Depends(web_user)):
     if not can_upload_staged_import(user):
         return _forbidden(request, user)
-    return render(
-        request,
-        "imports/upload.html",
-        {
-            "user": user,
-            "error": None,
-            "fields": [(f, LABEL_BY_FIELD[f]) for f in DATA_FIELDS if f != "voter_id"],
-            "scope_fields": [(f, LABEL_BY_FIELD.get(f, f)) for f in SCOPE_FIELDS],
-        },
-    )
+    return render(request, "imports/upload.html", _upload_form_context(user))
 
 
 @router.post("/imports/new")
@@ -175,7 +206,6 @@ async def import_new_submit(
     selected_fields = None
     if import_type == import_svc.TYPE_PARTIAL and mode == "selected":
         selected_fields = [str(s) for s in selected]
-    # clear_blanks applies to both Full and Partial (default off).
     scope_confirmed = form.get("scope_confirmed") == "on"
     explicit_scope = {
         field: str(form.get(f"scope_{field}") or "").strip()
@@ -183,18 +213,16 @@ async def import_new_submit(
         if str(form.get(f"scope_{field}") or "").strip()
     }
 
-    ctx = {
-        "user": user,
-        "error": None,
-        "fields": [(f, LABEL_BY_FIELD[f]) for f in DATA_FIELDS if f != "voter_id"],
-        "scope_fields": [(f, LABEL_BY_FIELD.get(f, f)) for f in SCOPE_FIELDS],
-    }
     if upload is None or not hasattr(upload, "read"):
-        ctx["error"] = "Choose a CSV or Excel (.xlsx) file"
-        return render(request, "imports/upload.html", ctx, status_code=400)
+        return render(
+            request,
+            "imports/upload.html",
+            _upload_form_context(user, "Choose a CSV or Excel (.xlsx) file"),
+            status_code=400,
+        )
     filename = getattr(upload, "filename", "") or ""
     try:
-        content = await _read_upload_limited(upload)
+        content = await read_upload_limited(upload)
         batch = import_svc.stage_import(
             db,
             user,
@@ -207,13 +235,8 @@ async def import_new_submit(
             explicit_scope=explicit_scope or None,
             scope_confirmed=scope_confirmed,
         )
-    except ImportRejected as exc:
-        status = 413 if "larger than" in exc.message.lower() else 400
-        ctx["error"] = exc.message
-        return render(request, "imports/upload.html", ctx, status_code=status)
-    except ServiceError as exc:
-        ctx["error"] = exc.message
-        return render(request, "imports/upload.html", ctx, status_code=exc.status_code)
+    except (ImportRejected, ServiceError) as exc:
+        return _render_upload_error(request, user, exc)
     return RedirectResponse(f"/imports/{batch.id}", status_code=303)
 
 
@@ -229,9 +252,6 @@ def import_detail(
             return render(request, "404.html", {"user": user}, status_code=404)
         return _forbidden(request, user)
 
-    from sqlalchemy import select
-    from app.models import VoterImportRow
-
     rows = list(
         db.scalars(
             select(VoterImportRow)
@@ -240,7 +260,6 @@ def import_detail(
             .limit(500)
         ).all()
     )
-    # Display-only: mask sensitive fields (do not mutate ORM).
     display_rows = []
     for row in rows:
         display_rows.append(
@@ -250,20 +269,20 @@ def import_detail(
                 "classification": row.classification,
                 "voter_id": row.voter_id,
                 "invalid_reason": row.invalid_reason,
-                "diff_json": _mask_row_json(row.diff_json, user),
+                "diff_json": _mask_row_json(row.diff_json),
                 "row_decision": row.row_decision,
             }
         )
     names = _usernames(db, [batch])
-    error = request.query_params.get("error")
+    flash, clear = _pop_flash(request)
     scrubbed = import_svc.is_scrubbed_batch(db, batch)
     skipped = []
     if batch.rollback_skipped_json:
         try:
-            skipped = __import__("json").loads(batch.rollback_skipped_json)
+            skipped = json.loads(batch.rollback_skipped_json)
         except Exception:
             skipped = []
-    return render(
+    response = render(
         request,
         "imports/detail.html",
         {
@@ -277,9 +296,12 @@ def import_detail(
             "scrubbed": scrubbed,
             "rollback_skipped": skipped if isinstance(skipped, list) else [],
             "labels": LABEL_BY_FIELD,
-            "error": error,
+            "error": flash,
         },
     )
+    if clear:
+        _clear_flash(response)
+    return response
 
 
 @router.post("/imports/{batch_id}/approve")
@@ -383,18 +405,16 @@ async def legacy_import_post_to_staged(
         return _forbidden(request, user)
     form = await request.form()
     upload = form.get("file")
-    ctx = {
-        "user": user,
-        "error": None,
-        "fields": [(f, LABEL_BY_FIELD[f]) for f in DATA_FIELDS if f != "voter_id"],
-        "scope_fields": [(f, LABEL_BY_FIELD.get(f, f)) for f in SCOPE_FIELDS],
-    }
     if upload is None or not hasattr(upload, "read"):
-        ctx["error"] = "Choose a CSV or Excel (.xlsx) file"
-        return render(request, "imports/upload.html", ctx, status_code=400)
+        return render(
+            request,
+            "imports/upload.html",
+            _upload_form_context(user, "Choose a CSV or Excel (.xlsx) file"),
+            status_code=400,
+        )
     filename = getattr(upload, "filename", "") or ""
     try:
-        content = await _read_upload_limited(upload)
+        content = await read_upload_limited(upload)
         batch = import_svc.stage_import(
             db,
             user,
@@ -403,11 +423,6 @@ async def legacy_import_post_to_staged(
             payload=content,
             source_id=source_for(user),
         )
-    except ImportRejected as exc:
-        status = 413 if "larger than" in exc.message.lower() else 400
-        ctx["error"] = exc.message
-        return render(request, "imports/upload.html", ctx, status_code=status)
-    except ServiceError as exc:
-        ctx["error"] = exc.message
-        return render(request, "imports/upload.html", ctx, status_code=exc.status_code)
+    except (ImportRejected, ServiceError) as exc:
+        return _render_upload_error(request, user, exc)
     return RedirectResponse(f"/imports/{batch.id}", status_code=303)

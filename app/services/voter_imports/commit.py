@@ -13,7 +13,7 @@ from app.constants import DATA_FIELDS
 from app.errors import ServiceError
 from app.models import User, Voter, VoterImportBatch, VoterImportRow
 from app.permissions import can_rollback_import, is_admin
-from app.services.revision import allocate_revision
+from app.services.revision import allocate_revision, allocate_revisions
 from app.services.voters import is_unrecoverable_soft_delete, normalize_voter_id, soft_delete_voter
 from app.services.voter_imports.constants import (
     APPLY_CLASSES,
@@ -31,6 +31,7 @@ from app.services.voter_imports.constants import (
     ROW_CONFLICT,
     ROW_REJECTED,
     ROW_SKIPPED,
+    SCRUBBED_COMMIT_MESSAGE,
     SCRUBBED_ROLLBACK_MESSAGE,
     STATUS_APPROVED,
     STATUS_COMMITTED,
@@ -159,16 +160,11 @@ def approve_batch(
                 "missing_confirm_count",
             )
         settings = load_settings()
-        scope_size = max(batch.total_rows, batch.count_missing, 1)
-        cap = min(
-            int(getattr(settings, "import_missing_inactive_cap", 500) or 500),
-            max(1, scope_size // 10) if scope_size >= 10 else 500,
-        )
-        # Prefer the smaller of default 500 and 10% of scope.
-        percent_cap = max(1, (batch.total_rows + batch.count_missing) // 10) if (
-            batch.total_rows + batch.count_missing
-        ) >= 10 else 500
-        cap = min(int(getattr(settings, "import_missing_inactive_cap", 500) or 500), percent_cap)
+        # Cap = min(configured default, 10% of scope); scope under 10 uses the configured default.
+        configured = int(getattr(settings, "import_missing_inactive_cap", 500) or 500)
+        scope_size = batch.total_rows + batch.count_missing
+        percent_cap = max(1, scope_size // 10) if scope_size >= 10 else configured
+        cap = min(configured, percent_cap)
         if batch.count_missing > cap and not is_admin(user):
             raise ServiceError(
                 f"Marking {batch.count_missing} missing voters inactive exceeds the safety "
@@ -240,6 +236,7 @@ def _cas_update_voter(
     payload: dict[str, Any],
     source_id: str | None,
     clear_deleted: bool = False,
+    new_revision: int | None = None,
 ) -> int | None:
     """Apply field updates only if revision still matches. Returns new revision or None."""
     values: dict[str, Any] = {
@@ -253,7 +250,7 @@ def _cas_update_voter(
     if clear_deleted:
         values["deleted_at"] = None
         values["hard_deleted_at"] = None
-    new_rev = allocate_revision(db)
+    new_rev = new_revision if new_revision is not None else allocate_revision(db)
     values["revision"] = new_rev
     stmt = update(Voter).where(Voter.voter_id == voter.voter_id)
     if expected_revision is not None:
@@ -261,12 +258,18 @@ def _cas_update_voter(
     result = db.execute(stmt.values(**values))
     if result.rowcount != 1:
         return None
-    db.refresh(voter)
+    for key, value in values.items():
+        setattr(voter, key, value)
     return new_rev
 
 
 def _create_voter_from_payload(
-    db: Session, *, voter_id: str, payload: dict[str, Any], source_id: str | None
+    db: Session,
+    *,
+    voter_id: str,
+    payload: dict[str, Any],
+    source_id: str | None,
+    revision: int | None = None,
 ) -> Voter:
     stamp = now()
     voter = Voter(voter_id=voter_id, revision=0)
@@ -278,8 +281,22 @@ def _create_voter_from_payload(
     voter.hard_deleted_at = None
     for field in DATA_FIELDS:
         setattr(voter, field, payload.get(field))
-    voter.revision = allocate_revision(db)
+    voter.revision = revision if revision is not None else allocate_revision(db)
     return voter
+
+
+def _count_commit_revisions(rows: list[VoterImportRow], batch: VoterImportBatch) -> int:
+    n = 0
+    for row in rows:
+        if row.row_decision != ROW_APPROVED:
+            continue
+        if row.classification == CLASS_MISSING and batch.mark_missing_inactive:
+            n += 1
+        elif row.classification in APPLY_CLASSES:
+            if row.classification == CLASS_DELETED_EXISTING and not batch.restore_deleted:
+                continue
+            n += 1
+    return n
 
 
 def apply_commit_rows(db: Session, batch: VoterImportBatch, *, actor: User) -> int:
@@ -288,6 +305,8 @@ def apply_commit_rows(db: Session, batch: VoterImportBatch, *, actor: User) -> i
     )
     voter_ids = [r.voter_id for r in rows if r.voter_id]
     by_id = load_voters_by_ids(db, voter_ids)
+    rev_pool = allocate_revisions(db, _count_commit_revisions(rows, batch))
+    rev_iter = iter(rev_pool)
     conflicts = 0
 
     for row in rows:
@@ -317,7 +336,7 @@ def apply_commit_rows(db: Session, batch: VoterImportBatch, *, actor: User) -> i
                 continue
             expected = voter.revision
             stamp = now()
-            new_rev = allocate_revision(db)
+            new_rev = next(rev_iter)
             result = db.execute(
                 update(Voter)
                 .where(Voter.voter_id == voter.voter_id, Voter.revision == expected)
@@ -335,6 +354,8 @@ def apply_commit_rows(db: Session, batch: VoterImportBatch, *, actor: User) -> i
                 continue
             voter.deleted_at = stamp
             voter.revision = new_rev
+            voter.updated_at = stamp
+            voter.source_id = batch.source_id
             row.applied_revision = new_rev
             continue
 
@@ -354,7 +375,11 @@ def apply_commit_rows(db: Session, batch: VoterImportBatch, *, actor: User) -> i
                 conflicts += 1
                 continue
             voter = _create_voter_from_payload(
-                db, voter_id=voter_id, payload=payload, source_id=batch.source_id
+                db,
+                voter_id=voter_id,
+                payload=payload,
+                source_id=batch.source_id,
+                revision=next(rev_iter),
             )
             row.applied_revision = voter.revision
             by_id[voter_id] = voter
@@ -389,6 +414,7 @@ def apply_commit_rows(db: Session, batch: VoterImportBatch, *, actor: User) -> i
                 payload=clean,
                 source_id=batch.source_id,
                 clear_deleted=True,
+                new_revision=next(rev_iter),
             )
             if new_rev is None:
                 row.row_decision = ROW_CONFLICT
@@ -419,6 +445,7 @@ def apply_commit_rows(db: Session, batch: VoterImportBatch, *, actor: User) -> i
             expected_revision=row.before_revision,
             payload=payload,
             source_id=batch.source_id,
+            new_revision=next(rev_iter),
         )
         if new_rev is None:
             row.row_decision = ROW_CONFLICT
@@ -434,6 +461,8 @@ def apply_commit_rows(db: Session, batch: VoterImportBatch, *, actor: User) -> i
 def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
     batch = get_batch(db, batch_id)
     ensure_can_review(user, batch)
+    if is_scrubbed_batch(db, batch):
+        raise ServiceError(SCRUBBED_COMMIT_MESSAGE, 409, "scrubbed")
     stamp = now()
     batch = transition_batch(
         db,
@@ -535,16 +564,39 @@ def rollback_batch(
             if row.classification == CLASS_NEW:
                 if voter.deleted_at is None:
                     soft_delete_voter(db, voter, batch.source_id or "import-rollback", now())
-                    voter.revision = allocate_revision(db)
                 continue
 
-            if row.classification in {CLASS_MISSING, CLASS_DELETED_EXISTING}:
-                # Missing: undelete if we soft-deleted. Deleted_existing: re-soft-delete.
-                if row.classification == CLASS_DELETED_EXISTING:
-                    if voter.deleted_at is None:
-                        soft_delete_voter(db, voter, batch.source_id or "import-rollback", now())
-                        voter.revision = allocate_revision(db)
+            if row.classification == CLASS_DELETED_EXISTING:
+                # Restore pre-restore field values, then re-soft-delete.
+                if voter.deleted_at is not None:
                     continue
+                before = decode_json(row.before_json)
+                restore = {
+                    k: v
+                    for k, v in before.items()
+                    if k in DATA_FIELDS and k != "voter_id"
+                }
+                new_rev = _cas_update_voter(
+                    db,
+                    voter,
+                    expected_revision=row.applied_revision,
+                    payload=restore,
+                    source_id=batch.source_id,
+                )
+                if new_rev is None:
+                    skipped.append(
+                        {
+                            "voter_id": row.voter_id,
+                            "reason": "voter edited after commit",
+                            "row_id": row.id,
+                        }
+                    )
+                    continue
+                soft_delete_voter(db, voter, batch.source_id or "import-rollback", now())
+                continue
+
+            if row.classification == CLASS_MISSING:
+                # Undelete if we soft-deleted on commit.
                 if voter.deleted_at is None:
                     skipped.append({"voter_id": row.voter_id, "reason": "already active"})
                     continue

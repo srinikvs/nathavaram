@@ -266,7 +266,7 @@ def test_partial_selected_fields_only_and_empty_rejected(ctx):
         db.close()
 
 
-def test_commit_skips_concurrent_edits_as_conflict(ctx):
+def test_commit_skips_stale_revision_as_conflict(ctx):
     ctx.client.post(
         "/api/voters",
         headers=ctx.auth,
@@ -443,14 +443,19 @@ def test_rollback_restores_only_changed_fields_and_skips_later_edits(ctx):
 def test_approval_off_auto_approves_and_commits(ctx):
     from types import SimpleNamespace
 
-    settings = SimpleNamespace(import_approval_full=False, import_approval_partial=False)
-    make_user(ctx, USER, USER_PW, role="user")
+    settings = SimpleNamespace(
+        import_approval_full=False,
+        import_approval_partial=False,
+        import_missing_inactive_cap=500,
+    )
+    # Auto-commit with approval off is Manager / Super Admin only.
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
     db = database.SessionLocal()
     try:
-        user = _user(db, USER)
+        manager = _user(db, MANAGER)
         batch = import_svc.stage_import(
             db,
-            user,
+            manager,
             import_type="full",
             filename="auto.csv",
             payload=_csv([_row("ZZZ2000050", FirstName="Auto")]),
@@ -562,10 +567,10 @@ def test_http_rbac_routes_user_manager_admin(ctx):
     assert uploaded.status_code == 303
     batch_id = int(uploaded.headers["location"].rstrip("/").split("/")[-1])
 
-    # Self-approval blocked for user who submitted (even if somehow manager).
+    # Self-approval UI is hidden for the submitter.
     detail = ctx.client.get(f"/imports/{batch_id}")
     assert detail.status_code == 200
-    assert "Approve" not in detail.text or "can_review"  # template hides when submitter
+    assert ">Approve<" not in detail.text
 
     ctx.client.cookies.clear()
     assert (
@@ -663,11 +668,14 @@ def test_http_rbac_routes_user_manager_admin(ctx):
     )
     assert denied.status_code == 303
     loc = denied.headers.get("location", "")
-    assert "error=" in loc
+    assert loc.endswith(f"/imports/{own_id}")
+    # Flash cookie carries the error (no ?error= query string).
+    assert "import_flash" in denied.cookies
     from urllib.parse import unquote
 
-    assert "cannot approve" in unquote(loc).lower()
-    assert "cannot approve" in ctx.client.get(loc).text.lower()
+    assert "cannot approve" in unquote(denied.cookies["import_flash"]).lower()
+    detail = ctx.client.get(loc)
+    assert "cannot approve" in detail.text.lower()
 
 
 def test_mark_missing_requires_confirmed_scope(ctx):
@@ -975,10 +983,8 @@ def test_upload_size_cap_before_multipart_parse(ctx):
         files={"file": ("big.csv", b"0" * (IMPORT_BYTE_LIMIT + 1), "text/csv")},
         follow_redirects=False,
     )
-    assert web.status_code in (303, 413)
-    if web.status_code == 303:
-        loc = web.headers.get("location", "")
-        assert "error=" in loc or loc.startswith("/imports/new")
+    assert web.status_code in (400, 413), web.text
+    assert "5 MB" in web.text or "larger than" in web.text.lower()
 
 
 def test_missing_inactive_requires_typed_count(ctx):
@@ -1034,3 +1040,246 @@ def test_missing_inactive_requires_typed_count(ctx):
         assert db.get(VoterImportBatch, batch.id).mark_missing_inactive is True
     finally:
         db.close()
+
+
+def test_user_always_stages_when_approval_off(ctx):
+    from types import SimpleNamespace
+
+    settings = SimpleNamespace(
+        import_approval_full=False,
+        import_approval_partial=False,
+        import_missing_inactive_cap=500,
+    )
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="user.csv",
+            payload=_csv([_row("ZZZ2000150", FirstName="Staged")]),
+            source_id="test",
+            settings=settings,
+        )
+        assert batch.status == "pending"
+        assert db.get(Voter, "ZZZ2000150") is None
+    finally:
+        db.close()
+
+
+def test_refuse_commit_on_scrubbed_approved_batch(ctx):
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        admin = _user(db, "admin")
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="scrub-commit.csv",
+            payload=_csv([_row("ZZZ2000160", FirstName="NoCommit")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        import_svc.approve_batch(db, batch.id, admin)
+        from app.services.retention import SCRUBBED_MARKER
+        import json
+
+        marker = json.dumps(SCRUBBED_MARKER, ensure_ascii=False, sort_keys=True)
+        for row in db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+        ).all():
+            row.payload_json = marker
+            row.before_json = marker
+            row.diff_json = marker
+        db.commit()
+        assert import_svc.is_scrubbed_batch(db, batch) is True
+        with pytest.raises(ServiceError) as exc:
+            import_svc.commit_batch(db, batch.id, admin)
+        assert exc.value.status_code == 409
+        assert "scrub" in exc.value.message.lower()
+        assert db.get(Voter, "ZZZ2000160") is None
+    finally:
+        db.close()
+
+
+def test_retention_does_not_scrub_approved_uncommitted(ctx):
+    from app.services.retention import IMPORT_DECIDED_STATUSES, scrub_expired_import_batches
+
+    assert "approved" not in IMPORT_DECIDED_STATUSES
+    assert "pending" not in IMPORT_DECIDED_STATUSES
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        admin = _user(db, "admin")
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="keep.csv",
+            payload=_csv([_row("ZZZ2000165", FirstName="KeepPayload")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        import_svc.approve_batch(db, batch.id, admin)
+        # Force an old reviewed_at so scrub would match if approved were included.
+        batch.reviewed_at = "2000-01-01T00:00:00+00:00"
+        db.commit()
+        scrub_expired_import_batches(db, retention_days=1)
+        row = db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+        ).first()
+        assert "_scrubbed" not in (row.payload_json or "")
+    finally:
+        db.close()
+
+
+def test_retention_hash_and_status_fit_column_widths(ctx):
+    from app.models import VoterChangeRequest, VoterImportBatch, VoterImportRow
+    from app.services.retention import hash_voter_id_for_retention
+
+    digest = hash_voter_id_for_retention("ZZZ2000170", "test-salt")
+    assert len(digest) == 34
+    assert len(digest) <= import_svc.IMPORT_VOTER_ID_MAX_LEN
+    assert VoterImportRow.__table__.c.voter_id.type.length >= len(digest)
+    assert VoterChangeRequest.__table__.c.voter_id.type.length >= len(digest)
+    for status in import_svc.ALL_BATCH_STATUSES:
+        assert len(status) <= import_svc.BATCH_STATUS_MAX_LEN
+        assert VoterImportBatch.__table__.c.status.type.length >= len(status)
+
+
+def test_imports_post_endpoints_require_csrf(ctx):
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": MANAGER, "password": MANAGER_PW},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    paths = [
+        ("/imports/new", {"import_type": "full"}, True),
+        ("/imports/1/approve", {}, False),
+        ("/imports/1/reject", {"review_note": "no"}, False),
+        ("/imports/1/commit", {}, False),
+        ("/imports/1/rollback", {}, False),
+        ("/imports/1/rows/1/decision", {"row_decision": "approved"}, False),
+    ]
+    for path, data, with_file in paths:
+        kwargs = {"data": data, "follow_redirects": False}
+        if with_file:
+            kwargs["files"] = {
+                "file": ("t.csv", _csv([_row("ZZZ2000180")]), "text/csv")
+            }
+        assert ctx.client.post(path, **kwargs).status_code == 403, path
+
+
+def test_restore_deleted_rollback_restores_before_and_soft_deletes(ctx):
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000190", first_name="Before", party="TDP"),
+    )
+    assert ctx.client.delete("/api/voters/ZZZ2000190", headers=ctx.auth).status_code == 200
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        admin = _user(db, "admin")
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="restore-rb.csv",
+            payload=_csv([_row("ZZZ2000190", FirstName="Restored", Party="INC")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        assert batch.count_deleted_existing == 1
+        import_svc.approve_batch(db, batch.id, admin, restore_deleted=True)
+        import_svc.commit_batch(db, batch.id, admin)
+        live = db.get(Voter, "ZZZ2000190")
+        assert live.deleted_at is None
+        assert live.first_name == "Restored"
+        assert live.party == "INC"
+
+        import_svc.rollback_batch(db, batch.id, admin, review_note="undo restore")
+        back = db.get(Voter, "ZZZ2000190")
+        assert back.deleted_at is not None
+        assert back.first_name == "Before"
+        assert back.party == "TDP"
+    finally:
+        db.close()
+
+
+def test_api_202_includes_import_report_keys(ctx, monkeypatch):
+    monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_FULL", "true")
+    payload = _csv([_row("ZZZ2000200", FirstName="PendingKeys")])
+    api = ctx.client.post(
+        "/api/voters/import.csv",
+        headers=ctx.auth,
+        files={"file": ("p.csv", payload, "text/csv")},
+    )
+    assert api.status_code == 202, api.text
+    body = api.json()
+    assert body["batch_id"]
+    assert body["status"] == "pending"
+    assert "rows_read" in body and "imported" in body and "skipped" in body
+    assert "errors" in body and isinstance(body["errors"], list)
+
+
+def test_chunked_upload_without_content_length_is_capped():
+    import asyncio
+
+    from app.middleware_import_size import ImportUploadSizeLimitMiddleware
+
+    limit = 100
+    seen = {"status": None}
+
+    async def run():
+        async def app(scope, receive, send):
+            while True:
+                message = await receive()
+                if message["type"] != "http.request" or not message.get("more_body", False):
+                    break
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"text/plain")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        middleware = ImportUploadSizeLimitMiddleware(app, limit=limit)
+        chunks = [
+            {"type": "http.request", "body": b"x" * 60, "more_body": True},
+            {"type": "http.request", "body": b"y" * 60, "more_body": False},
+        ]
+        idx = {"i": 0}
+
+        async def receive():
+            message = chunks[idx["i"]]
+            idx["i"] += 1
+            return message
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                seen["status"] = message["status"]
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/imports/new",
+            "headers": [],
+        }
+        await middleware(scope, receive, send)
+
+    asyncio.run(run())
+    assert seen["status"] == 413

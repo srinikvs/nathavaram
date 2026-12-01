@@ -247,9 +247,13 @@ def _stage_api_import(
 ) -> ImportReport | JSONResponse:
     """Honor the Full-import approval gate on every API path.
 
-    Approval on → stage_import (202 pending batch). Approval off → legacy insert-only
-    impex write (ImportReport), which is the only allowed direct-write mode.
+    Approval on → stage_import (202 pending batch with ImportReport keys).
+    Approval off → legacy insert-only impex write (admin/manager auto-commit paths).
     """
+    from sqlalchemy import select
+
+    from app.models import VoterImportRow
+    from app.schemas import ImportErrorItem
     from app.services.impex import import_upload
 
     if import_svc.approval_required(import_svc.TYPE_FULL):
@@ -263,21 +267,42 @@ def _stage_api_import(
             clear_blanks=False,
         )
         summary = import_svc.batch_summary(batch)
+        imported = (
+            batch.count_new + batch.count_matched_changed + batch.count_deleted_existing
+        )
+        skipped = batch.count_invalid + batch.count_duplicate + batch.count_conflict
+        errors: list[dict] = []
+        for row in db.scalars(
+            select(VoterImportRow).where(
+                VoterImportRow.batch_id == batch.id,
+                VoterImportRow.classification.in_(
+                    [import_svc.CLASS_INVALID, import_svc.CLASS_DUPLICATE]
+                ),
+            )
+        ).all():
+            errors.append(
+                ImportErrorItem(
+                    row=row.row_number,
+                    field="VoterId" if row.voter_id else None,
+                    message=row.invalid_reason or row.classification,
+                ).model_dump()
+            )
         if batch.status == import_svc.STATUS_COMMITTED:
-            # Defensive: approval-off should not reach here, but keep a report shape.
             return ImportReport(
                 rows_read=batch.total_rows,
-                imported=batch.count_new
-                + batch.count_matched_changed
-                + batch.count_deleted_existing,
-                skipped=batch.count_invalid + batch.count_duplicate + batch.count_conflict,
-                errors=[],
+                imported=imported,
+                skipped=skipped,
+                errors=[ImportErrorItem(**e) for e in errors],
             )
         return JSONResponse(
             {
                 "status": batch.status,
                 "batch_id": batch.id,
                 "detail": "Import staged pending approval",
+                "rows_read": batch.total_rows,
+                "imported": imported,
+                "skipped": skipped,
+                "errors": errors,
                 **summary,
             },
             status_code=202,

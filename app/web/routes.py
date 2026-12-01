@@ -965,25 +965,11 @@ async def import_submit(request: Request, db: Session = Depends(get_db), user=De
             status_code=400,
         )
     filename = getattr(upload, "filename", "") or ""
-    # Stream with a hard cap (Content-Length already checked in middleware/csrf).
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = await upload.read(64 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > IMPORT_BYTE_LIMIT:
-            return render(
-                request,
-                "import.html",
-                {"user": user, "report": None, "error": oversize_message(filename)},
-                status_code=413,
-            )
-        chunks.append(chunk)
-    content = b"".join(chunks)
     clear_blanks = form.get("clear_blanks") == "on"
     try:
+        from app.web.import_routes import read_upload_limited
+
+        content = await read_upload_limited(upload)
         if import_svc.approval_required(import_svc.TYPE_FULL):
             batch = import_svc.stage_import(
                 db,
@@ -997,11 +983,12 @@ async def import_submit(request: Request, db: Session = Depends(get_db), user=De
             return RedirectResponse(f"/imports/{batch.id}", status_code=303)
         report = import_upload(db, filename, content, source_for(user))
     except ImportRejected as exc:
+        status = 413 if "larger than" in exc.message.lower() else 400
         return render(
             request,
             "import.html",
             {"user": user, "report": None, "error": exc.message},
-            status_code=400,
+            status_code=status,
         )
     except ServiceError as exc:
         return render(

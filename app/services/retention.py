@@ -35,8 +35,10 @@ HASHED_VOTER_ID_PREFIX = "h:"
 RETENTION_SCRUB_BATCH = 200
 REVIEW_CODE_HARD_DELETE_CANCEL = "hard_delete_cancel"
 
+# Terminal / decided only — never scrub pending or approved-but-uncommitted batches
+# (commit would otherwise apply blank scrubbed payloads).
 IMPORT_DECIDED_STATUSES = frozenset(
-    {"approved", "rejected", "committed", "rolled_back", "partially_rolled_back"}
+    {"rejected", "committed", "rolled_back", "partially_rolled_back"}
 )
 
 
@@ -158,8 +160,29 @@ def _voter_is_deleted_for_retention_hash(db: Session, voter_id: str) -> bool:
     key = normalize_voter_id(voter_id)
     if not key or key.startswith(HASHED_VOTER_ID_PREFIX):
         return False
-    voter = db.get(Voter, key)
-    return voter is not None and voter.deleted_at is not None
+    return key in _deleted_voter_ids(db, [key])
+
+
+def _deleted_voter_ids(db: Session, voter_ids: list[str]) -> set[str]:
+    """Return the subset of voter_ids that exist and are soft- or hard-deleted."""
+    keys = [
+        normalize_voter_id(v)
+        for v in voter_ids
+        if v and not str(v).startswith(HASHED_VOTER_ID_PREFIX)
+    ]
+    if not keys:
+        return set()
+    found: set[str] = set()
+    for i in range(0, len(keys), 900):
+        chunk = keys[i : i + 900]
+        rows = db.scalars(
+            select(Voter.voter_id).where(
+                Voter.voter_id.in_(chunk),
+                Voter.deleted_at.is_not(None),
+            )
+        ).all()
+        found.update(rows)
+    return found
 
 
 def scrub_expired_decided_requests(
@@ -305,6 +328,12 @@ def scrub_expired_import_batches(
                     select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
                 ).all()
             )
+            candidate_ids = [
+                normalize_voter_id(row.voter_id)
+                for row in rows
+                if row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
+            ]
+            deleted_ids = _deleted_voter_ids(db, candidate_ids)
             touched = False
             for row in rows:
                 try:
@@ -320,7 +349,7 @@ def scrub_expired_import_batches(
                 if (
                     row.voter_id
                     and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
-                    and _voter_is_deleted_for_retention_hash(db, row.voter_id)
+                    and normalize_voter_id(row.voter_id) in deleted_ids
                 ):
                     row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
                 touched = True

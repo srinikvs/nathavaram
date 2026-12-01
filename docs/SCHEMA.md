@@ -195,15 +195,25 @@ Web: `/my-requests` (users, under Voters), `/approvals` (Manager / Super Admin, 
 
 ## Staged voter imports
 
-`voter_import_batches` + `voter_import_rows` hold Full/Partial uploads until Manager/Admin approve and commit. Production `voters` are unchanged until commit (one transaction). Updates store and apply **only changed/supplied fields** with optimistic concurrency (`before_revision` + `before_json`); concurrent edits become `conflict` at commit. Commit and rollback bump `revision` so Android sync pull delivers the rows. Rollback is admin-only, restores only fields this batch applied, and skips rows edited after commit. Missing-voter soft-inactivation requires an **explicit confirmed scope**. Per-type approval gates: `NATHAVARAM_IMPORT_APPROVAL_FULL` / `NATHAVARAM_IMPORT_APPROVAL_PARTIAL` (default true); when off, staging auto-approves eligible rows and auto-commits.
+`voter_import_batches` + `voter_import_rows` hold Full/Partial uploads until Manager/Admin approve and commit. Production `voters` are unchanged until commit (one transaction). Updates store and apply **only changed/supplied fields** with optimistic concurrency (`before_revision` + `before_json`); concurrent edits become `conflict` at commit. Commit and rollback bump `revision` so Android sync pull delivers the rows. Rollback is admin-only, restores only fields this batch applied, and skips rows edited after commit. Missing-voter soft-inactivation requires an **explicit confirmed scope**. Per-type approval gates: `NATHAVARAM_IMPORT_APPROVAL_FULL` / `NATHAVARAM_IMPORT_APPROVAL_PARTIAL` (default true). When a gate is off, Manager / Super Admin uploads auto-commit; a **User** role always stages for approval on every path. Safety cap for mark-missing: `NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP` (default 500, also ≤10% of scope).
 
-Staging `payload_json` / `before_json` / `diff_json` may hold PII (including mobiles). Hard-delete and retention scrub them the same way as `voter_change_requests` (`scrub_import_rows_for_voters`, retention window via `NATHAVARAM_REQUEST_RETENTION_DAYS`). Web detail views mask mobiles.
+### API import responses
+
+`POST /api/voters/import.csv` and `POST /api/voters/import.xlsx` honor the Full gate:
+
+- **Approval on:** **HTTP 202** with JSON that includes `batch_id`, `status`, and the legacy `ImportReport` keys (`rows_read`, `imported`, `skipped`, `errors`) filled from staging so existing clients keep parsing the body.
+- **Approval off:** **HTTP 200** with the classic insert-only `ImportReport` (admin-only direct write via impex).
+
+Staging `payload_json` / `before_json` / `diff_json` may hold PII (including mobiles). Hard-delete and retention scrub them the same way as `voter_change_requests` (`scrub_import_rows_for_voters`, retention window via `NATHAVARAM_REQUEST_RETENTION_DAYS`). Retention never scrubs `pending` or `approved` (uncommitted) batches; commit/rollback of a scrubbed batch returns **409**. Web detail views mask mobiles (same phone-PII policy as voter API responses).
+
+Column widths: `voter_import_batches.status` is String(32) (fits `partially_rolled_back`); `voter_import_rows.voter_id` and `voter_change_requests.voter_id` are String(64) (fits retention `h:` + 32-hex digests).
 
 ## Migrations
 
 - `0010_manager_role`: widens `users.role` to allow `manager` (SQLite rebuilds the table and copies every row; PostgreSQL replaces the named check), and adds nullable `voters.hard_deleted_at`. No existing user or voter row is changed. Downgrade refuses while a manager account exists.
 - `0014_voter_change_requests`: adds `voter_change_requests` only (see above).
 - `0015_voter_imports`: adds `voter_import_batches` and `voter_import_rows` for staged Full/Partial imports.
+- `0016_import_column_widths`: widens import batch status to 32 and retention-hashed voter_id columns to 64.
 
 ## Age bands used by reports
 
