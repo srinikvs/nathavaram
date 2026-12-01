@@ -12,8 +12,7 @@ from tests.csrf_helpers import BearerIsolatingClient
 _CSRF_TOKEN_RE = re.compile(r'name="csrf_token" value="([0-9a-f]+)"')
 
 
-@pytest.fixture
-def ctx(tmp_path, monkeypatch):
+def _make_ctx(tmp_path, monkeypatch, *, approval_on: bool):
     db_path = tmp_path / "app.db"
     monkeypatch.setenv("DATABASE_URL", "sqlite:///" + db_path.as_posix())
     monkeypatch.setenv("SECRET_KEY", "test-secret-key-0123456789")
@@ -21,10 +20,14 @@ def ctx(tmp_path, monkeypatch):
     monkeypatch.setenv("ADMIN_PASSWORD", "admin-pass-123")
     monkeypatch.setenv("BCRYPT_ROUNDS", "4")
     monkeypatch.setenv("APP_ENV", "test")
-    # Existing import/export tests expect voters to land immediately. Approval-required
-    # behaviour is covered explicitly in test_voter_imports (settings override / env on).
-    monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_FULL", "false")
-    monkeypatch.setenv("NATHAVARAM_IMPORT_APPROVAL_PARTIAL", "false")
+    # Default fixture turns gates off so legacy/API import tests keep writing voters.
+    # ``ctx_approval_on`` keeps product defaults (approval required).
+    monkeypatch.setenv(
+        "NATHAVARAM_IMPORT_APPROVAL_FULL", "true" if approval_on else "false"
+    )
+    monkeypatch.setenv(
+        "NATHAVARAM_IMPORT_APPROVAL_PARTIAL", "true" if approval_on else "false"
+    )
 
     from app.main import create_app
 
@@ -42,7 +45,19 @@ def ctx(tmp_path, monkeypatch):
             client=client,
             auth={"Authorization": f"Bearer {token}"},
             db_path=db_path,
+            approval_on=approval_on,
         )
+
+
+@pytest.fixture
+def ctx(tmp_path, monkeypatch):
+    yield from _make_ctx(tmp_path, monkeypatch, approval_on=False)
+
+
+@pytest.fixture
+def ctx_approval_on(tmp_path, monkeypatch):
+    """Product-default gates: Full/Partial approval required."""
+    yield from _make_ctx(tmp_path, monkeypatch, approval_on=True)
 
 
 def search(ctx, **filters):

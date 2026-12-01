@@ -11,12 +11,15 @@ Mark-missing daily ledger is charged to the approver who enabled mark-missing
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.config import load_settings
 from app.constants import DATA_FIELDS
 from app.errors import ServiceError
 from app.models import ImportMissingInactiveLedger, User, Voter, VoterImportBatch, VoterImportRow
@@ -48,7 +51,7 @@ from app.services.voter_imports.constants import (
 )
 from app.services.voter_imports.queries import ensure_can_review, get_batch
 from app.services.voter_imports.util import (
-    allocate_revisions_short,
+    allocate_revisions_for_apply,
     audit,
     decode_json,
     encode,
@@ -58,6 +61,10 @@ from app.services.voter_imports.util import (
 )
 from app.services.voter_imports.writes import cas_update_voter, create_voter_from_payload
 from app.validation import dump_dt
+
+# Bounded retries when SQLite reports a lock during commit / cap reservation.
+_COMMIT_LOCK_RETRIES = 5
+_COMMIT_LOCK_SLEEP_SEC = 0.05
 
 
 def _planned_missing_inactive(rows: list[VoterImportRow], batch: VoterImportBatch) -> int:
@@ -70,46 +77,31 @@ def _planned_missing_inactive(rows: list[VoterImportRow], batch: VoterImportBatc
     )
 
 
-def reserve_missing_daily_cap(
-    db: Session,
-    batch: VoterImportBatch,
+def _reserve_ledger_in_session(
+    session: Session,
+    *,
+    batch_id: int,
+    charge_user: User,
     actor: User,
     planned: int,
 ) -> ImportMissingInactiveLedger | None:
-    """Reserve against the Manager 24h mark-missing ledger (actual count later).
-
-    Charged to the approver (``batch.reviewed_by``), falling back to the committer.
-    Unique on ``batch_id``: retries must not double-charge. Rollback does not refund.
-    """
-    if planned <= 0:
-        return None
-    existing = db.scalar(
+    existing = session.scalar(
         select(ImportMissingInactiveLedger).where(
-            ImportMissingInactiveLedger.batch_id == batch.id
+            ImportMissingInactiveLedger.batch_id == batch_id
         )
     )
     if existing is not None:
         return existing
-
-    charge_user_id = batch.reviewed_by or actor.id
-    charge_user = db.get(User, charge_user_id) or actor
-    locked = db.execute(
-        select(User).where(User.id == charge_user.id).with_for_update()
-    ).scalar_one()
-    assert locked.id == charge_user.id
-    from app.services.voter_imports.commit import load_settings
-
     settings = load_settings()
     daily_cap = int(
         getattr(settings, "import_missing_inactive_daily_cap", DEFAULT_MISSING_INACTIVE_DAILY_CAP)
         or 0
     )
     stamp = now()
-    # Cap is checked against the charged approver; Super Admin committers may exceed it.
     if daily_cap > 0 and not is_admin(charge_user) and not is_admin(actor):
         cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(hours=24))
         prior = int(
-            db.scalar(
+            session.scalar(
                 select(func.coalesce(func.sum(ImportMissingInactiveLedger.count), 0)).where(
                     ImportMissingInactiveLedger.user_id == charge_user.id,
                     ImportMissingInactiveLedger.created_at >= cutoff,
@@ -126,13 +118,127 @@ def reserve_missing_daily_cap(
             )
     row = ImportMissingInactiveLedger(
         user_id=charge_user.id,
-        batch_id=batch.id,
+        batch_id=batch_id,
         count=planned,
         created_at=stamp,
     )
-    db.add(row)
-    db.flush()
+    session.add(row)
+    session.flush()
     return row
+
+
+def reserve_missing_daily_cap(
+    db: Session,
+    batch: VoterImportBatch,
+    actor: User,
+    planned: int,
+) -> ImportMissingInactiveLedger | None:
+    """Reserve against the Manager 24h mark-missing ledger (actual count later).
+
+    Charged to the approver (``batch.reviewed_by``), falling back to the committer.
+    Unique on ``batch_id``: retries must not double-charge. Rollback does not refund.
+
+    Postgres: ``FOR UPDATE`` on the charged user in the caller's session.
+    SQLite: a short **separate** ``BEGIN IMMEDIATE`` session commits the ledger row
+    **before** the caller's apply transaction starts writing, so two concurrent commits
+    cannot both pass the sum check (SQLite ignores ``FOR UPDATE``).
+    """
+    if planned <= 0:
+        return None
+    existing = db.scalar(
+        select(ImportMissingInactiveLedger).where(
+            ImportMissingInactiveLedger.batch_id == batch.id
+        )
+    )
+    if existing is not None:
+        return existing
+
+    charge_user_id = batch.reviewed_by or actor.id
+    charge_user = db.get(User, charge_user_id) or actor
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        locked = db.execute(
+            select(User).where(User.id == charge_user.id).with_for_update()
+        ).scalar_one_or_none()
+        if locked is None:
+            raise ServiceError("Approver account not found for mark-missing cap", 500)
+        return _reserve_ledger_in_session(
+            db,
+            batch_id=batch.id,
+            charge_user=locked,
+            actor=actor,
+            planned=planned,
+        )
+
+    # SQLite: the engine forces deferred BEGIN via a listen hook, so take a raw
+    # DBAPI connection with BEGIN IMMEDIATE (FOR UPDATE is a no-op on SQLite).
+    # Release the caller's SHARED lock first so IMMEDIATE is not blocked.
+    if db.in_transaction():
+        db.commit()
+    bind = db.get_bind()
+    raw = bind.raw_connection()
+    try:
+        cur = raw.cursor()
+        try:
+            cur.execute("BEGIN IMMEDIATE")
+            # Existing ledger row for this batch?
+            cur.execute(
+                "SELECT id FROM import_missing_inactive_ledger WHERE batch_id = ?",
+                (batch.id,),
+            )
+            if cur.fetchone() is not None:
+                raw.commit()
+                return db.scalar(
+                    select(ImportMissingInactiveLedger).where(
+                        ImportMissingInactiveLedger.batch_id == batch.id
+                    )
+                )
+            settings = load_settings()
+            daily_cap = int(
+                getattr(
+                    settings,
+                    "import_missing_inactive_daily_cap",
+                    DEFAULT_MISSING_INACTIVE_DAILY_CAP,
+                )
+                or 0
+            )
+            if daily_cap > 0 and not is_admin(charge_user) and not is_admin(actor):
+                cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(hours=24))
+                cur.execute(
+                    "SELECT COALESCE(SUM(count), 0) FROM import_missing_inactive_ledger "
+                    "WHERE user_id = ? AND created_at >= ?",
+                    (charge_user_id, cutoff),
+                )
+                prior = int(cur.fetchone()[0] or 0)
+                if prior + planned > daily_cap:
+                    raw.rollback()
+                    raise ServiceError(
+                        f"Marking missing inactive would exceed your 24-hour cap "
+                        f"({daily_cap}; already used {prior}). Super Admin only above the cap.",
+                        403,
+                        "mark_missing_inactive",
+                    )
+            stamp = now()
+            cur.execute(
+                "INSERT INTO import_missing_inactive_ledger "
+                "(user_id, batch_id, count, created_at) VALUES (?, ?, ?, ?)",
+                (charge_user_id, batch.id, planned, stamp),
+            )
+            raw.commit()
+        except ServiceError:
+            raise
+        except Exception:
+            raw.rollback()
+            raise
+        finally:
+            cur.close()
+    finally:
+        raw.close()
+    return db.scalar(
+        select(ImportMissingInactiveLedger).where(
+            ImportMissingInactiveLedger.batch_id == batch.id
+        )
+    )
 
 
 def count_commit_revisions(rows: list[VoterImportRow], batch: VoterImportBatch) -> int:
@@ -323,19 +429,22 @@ def apply_commit_rows(
     *,
     actor: User,
     revisions: list[int] | None = None,
+    ledger: ImportMissingInactiveLedger | None = None,
+    skip_cap_reserve: bool = False,
 ) -> int:
     rows = list(
         db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
     )
     voter_ids = [r.voter_id for r in rows if r.voter_id]
     by_id = load_voters_by_ids(db, voter_ids)
-    rev_pool = revisions if revisions is not None else allocate_revisions_short(
+    rev_pool = revisions if revisions is not None else allocate_revisions_for_apply(
         db, count_commit_revisions(rows, batch)
     )
     rev_iter = iter(rev_pool)
     conflicts = 0
-    planned_missing = _planned_missing_inactive(rows, batch)
-    ledger = reserve_missing_daily_cap(db, batch, actor, planned_missing)
+    if not skip_cap_reserve and ledger is None:
+        planned_missing = _planned_missing_inactive(rows, batch)
+        ledger = reserve_missing_daily_cap(db, batch, actor, planned_missing)
     marked_inactive = 0
 
     for row in rows:
@@ -362,8 +471,7 @@ def apply_commit_rows(
     return conflicts
 
 
-def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
-    """Apply an approved batch. On apply failure the batch stays ``approved`` (retryable)."""
+def _commit_batch_once(db: Session, batch_id: int, user: User) -> VoterImportBatch:
     batch = get_batch(db, batch_id)
     ensure_can_review(user, batch)
     if is_scrubbed_batch(db, batch):
@@ -372,9 +480,16 @@ def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
         db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
     )
     needed = count_commit_revisions(rows, batch)
+    # Cap reserve first (SQLite IMMEDIATE on a side session) before any write locks.
+    planned_missing = _planned_missing_inactive(rows, batch)
+    ledger = reserve_missing_daily_cap(db, batch, user, planned_missing)
     stamp = now()
     from app.services.voter_imports.decisions import transition_batch
 
+    from app.services.voter_imports.constants import hash_voter_id_for_import
+
+    hashed = hash_voter_id_for_import(batch.filename or "upload") or "h:unknown"
+    redacted_name = f"committed-{hashed[2:10] if hashed.startswith('h:') else 'file'}"
     batch = transition_batch(
         db,
         batch_id,
@@ -383,12 +498,20 @@ def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
             "status": STATUS_COMMITTED,
             "committed_at": stamp,
             "committed_by": user.id,
+            "filename": redacted_name[:255],
         },
         conflict_message=NOT_APPROVED,
     )
     try:
-        rev_pool = allocate_revisions_short(db, needed)
-        apply_commit_rows(db, batch, actor=user, revisions=rev_pool)
+        rev_pool = allocate_revisions_for_apply(db, needed)
+        apply_commit_rows(
+            db,
+            batch,
+            actor=user,
+            revisions=rev_pool,
+            ledger=ledger,
+            skip_cap_reserve=True,
+        )
         db.commit()
     except Exception:
         db.rollback()
@@ -398,8 +521,33 @@ def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
     return batch
 
 
+def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
+    """Apply an approved batch. On apply failure the batch stays ``approved`` (retryable).
+
+    Retries a bounded number of times on SQLite ``OperationalError`` (database is locked).
+    """
+    last_exc: Exception | None = None
+    for attempt in range(_COMMIT_LOCK_RETRIES):
+        try:
+            return _commit_batch_once(db, batch_id, user)
+        except OperationalError as exc:
+            last_exc = exc
+            db.rollback()
+            if "locked" not in str(exc).lower() or attempt + 1 >= _COMMIT_LOCK_RETRIES:
+                raise ServiceError(
+                    "Import commit could not acquire a database lock; try again",
+                    503,
+                    "commit",
+                ) from exc
+            time.sleep(_COMMIT_LOCK_SLEEP_SEC * (attempt + 1))
+    if last_exc is None:  # pragma: no cover
+        raise ServiceError("Import commit failed without an error", 500, "commit")
+    raise last_exc
+
+
 # Back-compat aliases for patches / stage_import.
 _count_commit_revisions = count_commit_revisions
 _reserve_missing_daily_cap = reserve_missing_daily_cap
 _cas_update_voter = cas_update_voter
 _create_voter_from_payload = create_voter_from_payload
+allocate_revisions_short = allocate_revisions_for_apply

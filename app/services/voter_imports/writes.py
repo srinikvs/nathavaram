@@ -17,7 +17,7 @@ def cas_update_voter(
     db: Session,
     voter: Voter,
     *,
-    expected_revision: int | None,
+    expected_revision: int,
     payload: dict[str, Any],
     source_id: str | None,
     clear_deleted: bool = False,
@@ -25,8 +25,11 @@ def cas_update_voter(
 ) -> int | None:
     """Apply field updates only if revision still matches. Returns new revision or None.
 
+    ``expected_revision`` is required — callers must pass the revision they observed.
     ``clear_deleted`` clears soft-delete only — never clears ``hard_deleted_at``.
     """
+    if expected_revision is None:
+        raise ValueError("expected_revision is required for cas_update_voter")
     values: dict[str, Any] = {
         "updated_at": now(),
         "source_id": source_id,
@@ -40,10 +43,11 @@ def cas_update_voter(
         values["deleted_at"] = None
     new_rev = new_revision if new_revision is not None else allocate_revision(db)
     values["revision"] = new_rev
-    stmt = update(Voter).where(Voter.voter_id == voter.voter_id)
-    if expected_revision is not None:
-        stmt = stmt.where(Voter.revision == expected_revision)
-    result = db.execute(stmt.values(**values))
+    result = db.execute(
+        update(Voter)
+        .where(Voter.voter_id == voter.voter_id, Voter.revision == expected_revision)
+        .values(**values)
+    )
     if result.rowcount != 1:
         return None
     for key, value in values.items():

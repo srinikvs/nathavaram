@@ -31,11 +31,12 @@ def upgrade() -> None:
         sa.Column("count", sa.Integer(), nullable=False),
         sa.Column("created_at", sa.String(length=32), nullable=False, index=True),
         sa.CheckConstraint("count >= 0", name="ck_import_missing_ledger_count"),
+        # RESTRICT: keep Manager cap history if the user row is removed.
         sa.ForeignKeyConstraint(
             ["user_id"],
             ["users.id"],
             name="fk_import_missing_ledger_user",
-            ondelete="CASCADE",
+            ondelete="RESTRICT",
         ),
         sa.ForeignKeyConstraint(
             ["batch_id"],

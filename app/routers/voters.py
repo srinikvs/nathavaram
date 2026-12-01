@@ -253,16 +253,23 @@ def _imported_count(batch) -> int:
 def _stage_api_import(
     db: Session, user: User, *, filename: str, content: bytes
 ) -> ImportReport | JSONResponse:
-    """Stage (and maybe auto-commit) a Full import for every API upload path.
+    """Stage (and maybe auto-commit) a Full import for API upload paths.
 
+    API import endpoints are **Manager / Super Admin only** (``require_manager``).
     Always ``stage_import`` — never a direct impex write:
     * Gate on → 202 pending (``imported`` omits deleted_existing unless restore).
-    * Gate off → Manager/Admin auto-commit → 200 ImportReport; User → 202 pending.
+    * Gate off → auto-commit → 200 ImportReport (self-approval bypass is intentional;
+      there is no approval step when the gate is off).
     """
     from sqlalchemy import select
 
     from app.models import VoterImportRow
+    from app.permissions import is_admin
     from app.schemas import ImportErrorItem, ImportReport
+    from app.services.voter_imports.constants import (
+        GENERIC_USER_REASON_CODES,
+        VOTER_ID_NOT_AVAILABLE,
+    )
 
     batch = import_svc.stage_import(
         db,
@@ -274,15 +281,6 @@ def _stage_api_import(
         clear_blanks=False,
     )
     summary = import_svc.batch_summary(batch)
-    from app.permissions import can_review_imports
-
-    # Missing counts/IDs are Manager-only — strip from user-facing staged responses.
-    if not can_review_imports(user):
-        summary = dict(summary)
-        summary["count_missing"] = 0
-        summary["scope"] = {}
-        summary["scope_confirmed"] = False
-        summary["count_deleted_existing"] = 0
     imported = _imported_count(batch)
     skipped = (
         (batch.count_invalid or 0)
@@ -302,7 +300,12 @@ def _stage_api_import(
         reason = row.invalid_reason or row.classification
         field = None
         message = reason
-        if isinstance(reason, str) and reason.startswith("invalid_field:"):
+        # Non-Super-Admin: collapse existence-oracle codes to one generic message.
+        code = reason.split(":", 1)[0] if isinstance(reason, str) else reason
+        if not is_admin(user) and code in GENERIC_USER_REASON_CODES:
+            field = "VoterId"
+            message = VOTER_ID_NOT_AVAILABLE
+        elif isinstance(reason, str) and reason.startswith("invalid_field:"):
             field = reason.split(":", 1)[1] or None
             message = reason
         elif row.voter_id:
@@ -341,7 +344,7 @@ def post_import(
     request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    user: User = Depends(require_admin),
+    user: User = Depends(require_manager),
 ):
     from app.deps import import_body_too_large
 
@@ -369,7 +372,7 @@ def post_import_xlsx(
     request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    user: User = Depends(require_admin),
+    user: User = Depends(require_manager),
 ):
     from app.deps import import_body_too_large
 

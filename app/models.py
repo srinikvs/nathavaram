@@ -55,6 +55,8 @@ class SyncState(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     current_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Monotonic high-water for sync pull cursors (never moves backwards).
+    pull_high_water: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
 class Voter(Base):
@@ -390,7 +392,7 @@ class VoterChangeRequest(Base):
 _IMPORT_TYPE_SQL = "'full', 'partial'"
 _IMPORT_STATUS_SQL = (
     "'pending', 'approved', 'rejected', 'committed', 'rolled_back', "
-    "'partially_rolled_back', 'expired'"
+    "'partially_rolled_back', 'expired', 'failed'"
 )
 _IMPORT_CLASS_SQL = (
     "'new', 'matched_changed', 'matched_unchanged', 'duplicate', 'invalid', "
@@ -453,6 +455,8 @@ class VoterImportBatch(Base):
     count_deleted_existing: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     rollback_skipped_json: Mapped[str | None] = mapped_column(Text)
     source_id: Mapped[str | None] = mapped_column(String(64))
+    # SHA-256 of upload bytes — auto-commit failure idempotency / duplicate detection.
+    payload_sha256: Mapped[str | None] = mapped_column(String(64), index=True)
     # True only after a batch-level retention scrub (not per-row hard-delete scrubbing).
     retention_scrubbed: Mapped[bool] = mapped_column(
         nullable=False, default=False, server_default=false()
@@ -512,7 +516,7 @@ class ImportMissingInactiveLedger(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+        String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     batch_id: Mapped[int] = mapped_column(
         Integer,

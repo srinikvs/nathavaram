@@ -91,6 +91,17 @@ class Settings(BaseSettings):
         default=30,
         validation_alias="NATHAVARAM_IMPORT_PENDING_MAX_DAYS",
     )
+    # Scrub PII on decided import batches older than this many days (independent of
+    # change-request retention). Env: NATHAVARAM_IMPORT_RETENTION_DAYS (default 180).
+    import_retention_days: int = Field(
+        default=180,
+        validation_alias="NATHAVARAM_IMPORT_RETENTION_DAYS",
+    )
+    # Max import POSTs per user in a rolling minute (API + web upload paths).
+    import_upload_rate_limit: int = Field(
+        default=30,
+        validation_alias="NATHAVARAM_IMPORT_UPLOAD_RATE_LIMIT",
+    )
     # Max live voters a confirmed missing-scope expansion may cover.
     import_scope_max_voters: int = Field(
         default=20_000,
@@ -243,6 +254,12 @@ def _validate(settings: Settings) -> None:
         raise RuntimeError("CAMPAIGN_CREATE_RATE_LIMIT must be between 1 and 1000")
     if settings.request_retention_days < 1 or settings.request_retention_days > 3650:
         raise RuntimeError("NATHAVARAM_REQUEST_RETENTION_DAYS must be between 1 and 3650")
+    if settings.import_retention_days < 1 or settings.import_retention_days > 3650:
+        raise RuntimeError("NATHAVARAM_IMPORT_RETENTION_DAYS must be between 1 and 3650")
+    if settings.import_pending_max_days < 1 or settings.import_pending_max_days > 3650:
+        raise RuntimeError("NATHAVARAM_IMPORT_PENDING_MAX_DAYS must be between 1 and 3650")
+    if settings.import_upload_rate_limit < 1 or settings.import_upload_rate_limit > 1000:
+        raise RuntimeError("NATHAVARAM_IMPORT_UPLOAD_RATE_LIMIT must be between 1 and 1000")
     sms_url = (settings.sms_api_url or "").strip()
     if sms_url and not sms_url.lower().startswith("https://"):
         raise RuntimeError("SMS_API_URL must use HTTPS when set")

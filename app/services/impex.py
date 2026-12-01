@@ -92,8 +92,13 @@ def _cell_text(value) -> str:
     return str(value)
 
 
-def _assert_xlsx_unpacked_safe(payload: bytes) -> None:
-    """Stream-decompress ZIP entries; do not trust header ``file_size`` (zip bombs)."""
+def _materialize_xlsx_under_cap(payload: bytes) -> io.BytesIO:
+    """Decompress once under the 100 MB unpacked cap; return a rewritten zip for openpyxl.
+
+    Do not trust ZIP header ``file_size`` (zip bombs). Stream each entry; refuse past the
+    unpacked budget. openpyxl then reads the already-bounded rewrite (no second bomb check).
+    """
+    out = io.BytesIO()
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         infos = [info for info in archive.infolist() if not info.is_dir()]
         if len(infos) > XLSX_ENTRY_LIMIT:
@@ -101,15 +106,24 @@ def _assert_xlsx_unpacked_safe(payload: bytes) -> None:
                 f"{XLSX_LABEL} has too many entries (max {XLSX_ENTRY_LIMIT})"
             )
         total = 0
-        for info in infos:
-            with archive.open(info, "r") as handle:
-                while True:
-                    chunk = handle.read(XLSX_DECOMPRESS_CHUNK)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > XLSX_UNPACKED_LIMIT:
-                        raise ImportRejected(f"{XLSX_LABEL} is too large when unpacked")
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as rewritten:
+            for info in infos:
+                buf = io.BytesIO()
+                with archive.open(info, "r") as handle:
+                    while True:
+                        chunk = handle.read(XLSX_DECOMPRESS_CHUNK)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > XLSX_UNPACKED_LIMIT:
+                            raise ImportRejected(
+                                f"{XLSX_LABEL} is too large when unpacked"
+                            )
+                        buf.write(chunk)
+                # Preserve path; store uncompressed entry bytes (already counted).
+                rewritten.writestr(info.filename, buf.getvalue())
+    out.seek(0)
+    return out
 
 
 def _read_xlsx(payload: bytes) -> tuple[list[str], list[tuple[int, dict[str, str]]]]:
@@ -125,8 +139,8 @@ def _read_xlsx(payload: bytes) -> tuple[list[str], list[tuple[int, dict[str, str
     if not payload.startswith(ZIP_MAGIC):
         raise corrupt
     try:
-        _assert_xlsx_unpacked_safe(payload)
-        book = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
+        safe = _materialize_xlsx_under_cap(payload)
+        book = load_workbook(safe, read_only=True, data_only=True)
     except ImportRejected:
         raise
     except Exception as exc:  # openpyxl and zipfile raise many types for bad files

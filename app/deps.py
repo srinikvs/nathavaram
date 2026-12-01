@@ -56,14 +56,6 @@ IMPORT_UPLOAD_PATHS = frozenset(
 )
 
 
-def _bearer_credentials(request: Request) -> str | None:
-    header = request.headers.get("authorization", "")
-    scheme, _, value = header.partition(" ")
-    if scheme.lower() == "bearer" and value.strip():
-        return value.strip()
-    return None
-
-
 def import_body_too_large(request: Request) -> bool:
     """True when Content-Length already exceeds the import upload budget (+ multipart overhead)."""
     from app.constants import IMPORT_BYTE_LIMIT

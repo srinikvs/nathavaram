@@ -111,15 +111,36 @@ def create_app() -> FastAPI:
 
         def _run_scrub() -> None:
             from app.services.approvals import scrub_expired_decided_requests
+            from app.services.retention import (
+                retention_hmac_key,
+                run_import_retention_pass,
+            )
 
             if database.SessionLocal is None:
                 return
             session = database.SessionLocal()
             try:
+                # Change-request scrub uses request_retention_days (may early-return when <1).
                 scrub_expired_decided_requests(
                     session,
                     settings.request_retention_days,
                     should_stop=retention_scrub_stop.is_set,
+                )
+                # Import scrub/expire are independent — always run with their own settings.
+                salt = retention_hmac_key(
+                    secret_key=settings.secret_key,
+                    retention_hash_key=getattr(settings, "retention_hash_key", None),
+                )
+                run_import_retention_pass(
+                    session,
+                    import_retention_days=int(
+                        getattr(settings, "import_retention_days", 180) or 180
+                    ),
+                    pending_max_days=int(
+                        getattr(settings, "import_pending_max_days", 30) or 30
+                    ),
+                    should_stop=retention_scrub_stop.is_set,
+                    hash_salt=salt,
                 )
             finally:
                 session.close()

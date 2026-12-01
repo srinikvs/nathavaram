@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, load_settings
 from app.constants import DATA_FIELDS
 from app.errors import ServiceError
 from app.models import User, Voter, VoterImportBatch, VoterImportRow
+from app.permissions import can_review_imports
 from app.services.impex import ImportRejected
 from app.services.voters import is_unrecoverable_soft_delete, normalize_voter_id
 from app.services.voter_imports.constants import (
@@ -35,12 +38,14 @@ from app.services.voter_imports.constants import (
     SCOPE_FIELDS,
     STATUS_APPROVED,
     STATUS_COMMITTED,
+    STATUS_FAILED,
     STATUS_PENDING,
     TYPE_FULL,
     TYPE_PARTIAL,
     TYPES,
-    truncate_voter_id,
+    hash_voter_id_for_import,
 )
+from app.validation import dump_dt
 from app.services.voter_imports.parse import (
     apply_merge_values,
     changed_payload,
@@ -50,7 +55,6 @@ from app.services.voter_imports.parse import (
     read_upload,
     validate_write,
 )
-from app.permissions import can_review_imports
 from app.services.voter_imports.queries import approval_required, ensure_can_upload
 from app.services.voter_imports.util import (
     audit,
@@ -74,7 +78,7 @@ def _minimal_error_row(
         batch_id=batch_id,
         row_number=offset,
         classification=classification,
-        voter_id=truncate_voter_id(voter_id),
+        voter_id=hash_voter_id_for_import(voter_id),
         invalid_reason=reason_code,
         payload_json=encode({}),
         before_json=None,
@@ -507,12 +511,12 @@ def _add_missing_rows(
     counts: dict[str, int],
     scope_max_voters: int,
 ) -> None:
-    from sqlalchemy import func
-
     from app.services.voter_imports.constants import IN_CHUNK
 
     filters = [Voter.deleted_at.is_(None)]
     for field, value in scope.items():
+        if field not in SCOPE_FIELDS:
+            raise ServiceError(f"Unknown scope field: {field}", 400, "scope")
         filters.append(getattr(Voter, field) == value)
     scope_total = int(db.scalar(select(func.count()).select_from(Voter).where(*filters)) or 0)
     if scope_total > scope_max_voters:
@@ -692,6 +696,58 @@ def _set_batch_counts(batch: VoterImportBatch, counts: dict[str, int]) -> None:
     batch.count_deleted_existing = counts.get(CLASS_DELETED_EXISTING, 0)
 
 
+def _check_import_upload_rate_limit(db: Session, user: User, settings: Settings) -> None:
+    """Simple per-user rolling-minute cap on staged import POSTs."""
+    limit = int(getattr(settings, "import_upload_rate_limit", 30) or 30)
+    if limit < 1:
+        return
+    cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(minutes=1))
+    count = int(
+        db.scalar(
+            select(func.count())
+            .select_from(VoterImportBatch)
+            .where(
+                VoterImportBatch.submitted_by == user.id,
+                VoterImportBatch.submitted_at >= cutoff,
+            )
+        )
+        or 0
+    )
+    if count >= limit:
+        raise ServiceError(
+            f"Import upload rate limit exceeded ({limit} per minute). Try again shortly.",
+            429,
+            "rate_limit",
+        )
+
+
+def _payload_sha256(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _reject_duplicate_failed_payload(
+    db: Session, user: User, digest: str
+) -> None:
+    """If a prior auto-commit failed for the same bytes, refuse a silent duplicate."""
+    prior = db.scalar(
+        select(VoterImportBatch)
+        .where(
+            VoterImportBatch.submitted_by == user.id,
+            VoterImportBatch.payload_sha256 == digest,
+            VoterImportBatch.status == STATUS_FAILED,
+        )
+        .order_by(VoterImportBatch.id.desc())
+        .limit(1)
+    )
+    if prior is not None:
+        raise ServiceError(
+            f"A previous auto-commit for this file failed (batch {prior.id}). "
+            "Open that batch or change the file before uploading again.",
+            409,
+            "duplicate_failed",
+        )
+
+
 def stage_import(
     db: Session,
     user: User,
@@ -715,8 +771,13 @@ def stage_import(
         raise ImportRejected(f"{label} has no data rows")
 
     cfg = settings or load_settings()
+    _check_import_upload_rate_limit(db, user, cfg)
+    digest = _payload_sha256(payload)
+    _reject_duplicate_failed_payload(db, user, digest)
     # clear_blanks always requires approval (even when the type gate is off).
-    # Approval-off auto-commit is Manager / Super Admin only. A User always stages.
+    # Gate-off auto-commit intentionally bypasses self-approval: when the gate is off
+    # there is no approval step, so Manager / Super Admin uploads apply immediately
+    # (including the submitter's own file). A User always stages. Documented in SCHEMA.md.
     gate_off = not approval_required(import_type, cfg)
     auto_commit = gate_off and can_review_imports(user) and not bool(clear_blanks)
     may_scope = can_review_imports(user)
@@ -740,6 +801,7 @@ def stage_import(
         ),
         source_id=source_id,
         total_rows=rows_read,
+        payload_sha256=digest,
     )
     if import_type == TYPE_FULL and may_scope and cleaned_explicit and scope_confirmed:
         batch.scope_json = encode(cleaned_explicit)
@@ -782,7 +844,13 @@ def stage_import(
     audit("stage", user, batch, rows=rows_read)
     return batch
 
+
 def _recover_failed_auto_commit(db: Session, batch_id: int, exc: Exception) -> None:
+    """Mark a failed auto-commit as ``failed`` so a retry cannot create a duplicate batch.
+
+    ``payload_sha256`` on the failed row blocks re-upload of the same bytes (see
+    ``_reject_duplicate_failed_payload``). Clear apply side-effects so the batch is inert.
+    """
     from app.services.voter_imports.commit import transition_batch
 
     from_status = STATUS_COMMITTED
@@ -794,16 +862,16 @@ def _recover_failed_auto_commit(db: Session, batch_id: int, exc: Exception) -> N
         batch_id,
         from_status=from_status,
         values={
-            "status": STATUS_PENDING,
-            "review_note": f"Auto-commit failed: {type(exc).__name__}",
+            "status": STATUS_FAILED,
+            "review_note": f"Auto-commit failed: {type(exc).__name__}: {exc}",
             "reviewed_by": None,
             "reviewed_at": None,
             "committed_at": None,
             "committed_by": None,
+            "filename": "failed-upload",
         },
         conflict_message="Auto-commit recovery race",
     )
-    # Reset row decisions so a later approve starts clean.
     for row in db.scalars(
         select(VoterImportRow).where(VoterImportRow.batch_id == batch_id)
     ).all():
@@ -819,22 +887,30 @@ def _recover_failed_auto_commit(db: Session, batch_id: int, exc: Exception) -> N
 
 
 def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
+    from app.services.voter_imports.apply import (
+        _planned_missing_inactive,
+        reserve_missing_daily_cap,
+    )
     from app.services.voter_imports.commit import (
         _auto_approve_rows,
         _count_commit_revisions,
         apply_commit_rows,
         transition_batch,
     )
-    from app.services.voter_imports.util import allocate_revisions_short
+    from app.services.voter_imports.util import allocate_revisions_for_apply
 
     _auto_approve_rows(db, batch)
     db.flush()
     rows_for_rev = list(
         db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
     )
+    # Cap reserve before transition writes (SQLite IMMEDIATE side session).
+    planned = _planned_missing_inactive(rows_for_rev, batch)
+    ledger = reserve_missing_daily_cap(db, batch, user, planned)
     stamp = now()
     try:
         # CAS APPROVED → COMMITTED before apply; allocate in the same txn as writes.
+        # Gate-off path: self-approval is intentionally bypassed (no approval step).
         transition_batch(
             db,
             batch.id,
@@ -849,10 +925,17 @@ def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
             conflict_message="Auto-commit race",
         )
         db.refresh(batch)
-        rev_pool = allocate_revisions_short(
+        rev_pool = allocate_revisions_for_apply(
             db, _count_commit_revisions(rows_for_rev, batch)
         )
-        apply_commit_rows(db, batch, actor=user, revisions=rev_pool)
+        apply_commit_rows(
+            db,
+            batch,
+            actor=user,
+            revisions=rev_pool,
+            ledger=ledger,
+            skip_cap_reserve=True,
+        )
         audit("auto_commit", user, batch)
     except Exception as exc:
         db.rollback()
@@ -860,4 +943,9 @@ def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
             _recover_failed_auto_commit(db, batch.id, exc)
         except Exception:
             db.rollback()
-        raise
+        raise ServiceError(
+            f"Import auto-commit failed ({type(exc).__name__}). "
+            "The batch was marked failed; change the file or contact an admin before retrying.",
+            500,
+            "auto_commit",
+        ) from exc

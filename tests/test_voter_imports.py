@@ -702,11 +702,8 @@ def test_http_rbac_routes_user_manager_admin(ctx):
         data={"csrf_token": token, "review_note": "no"},
         follow_redirects=False,
     )
-    assert rb.status_code == 303
-    detail = ctx.client.get(f"/imports/{batch_id}")
-    assert detail.status_code == 200
-    # Manager rollback is refused; batch must not show rolled_back.
-    assert "rolled_back" not in detail.text.lower()
+    # Authz failures are a real 403 (not a 303 flash redirect).
+    assert rb.status_code == 403
     check = dbmod.SessionLocal()
     try:
         assert check.get(VoterImportBatch, batch_id).status == "committed"
@@ -756,19 +753,8 @@ def test_http_rbac_routes_user_manager_admin(ctx):
         data={"csrf_token": token},
         follow_redirects=False,
     )
-    assert denied.status_code == 303
-    loc = denied.headers.get("location", "")
-    assert loc.endswith(f"/imports/{own_id}")
-    # Flash cookie carries the signed error (no ?error= query string).
-    assert "import_flash" in denied.cookies
-    from tests.csrf_helpers import flash_message_from_cookie
-
-    flash = flash_message_from_cookie(
-        denied.cookies["import_flash"], ctx.client.app.state.settings
-    )
-    assert flash and "cannot approve" in flash.lower()
-    detail = ctx.client.get(loc)
-    assert "cannot approve" in detail.text.lower()
+    # Authz failures must be a real 403 (not a 303 flash redirect).
+    assert denied.status_code == 403
 
 
 def test_mark_missing_requires_confirmed_scope(ctx):
@@ -1900,7 +1886,7 @@ def test_clear_blanks_always_requires_approval(ctx):
         db.close()
 
 
-def test_auto_commit_failure_returns_batch_to_pending(ctx):
+def test_auto_commit_failure_marks_batch_failed(ctx):
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -1908,7 +1894,9 @@ def test_auto_commit_failure_returns_batch_to_pending(ctx):
         import_approval_full=False,
         import_approval_partial=False,
         import_missing_inactive_cap=500,
+        import_missing_inactive_daily_cap=1000,
         import_scope_max_voters=20_000,
+        import_upload_rate_limit=100,
     )
     make_user(ctx, MANAGER, MANAGER_PW, role="manager")
     db = database.SessionLocal()
@@ -1918,7 +1906,7 @@ def test_auto_commit_failure_returns_batch_to_pending(ctx):
             "app.services.voter_imports.commit.apply_commit_rows",
             side_effect=RuntimeError("boom"),
         ):
-            with pytest.raises(RuntimeError):
+            with pytest.raises(ServiceError) as exc:
                 import_svc.stage_import(
                     db,
                     manager,
@@ -1928,12 +1916,27 @@ def test_auto_commit_failure_returns_batch_to_pending(ctx):
                     source_id="test",
                     settings=settings,
                 )
+        assert exc.value.status_code == 500
+        assert "auto-commit failed" in exc.value.message.lower()
         batch = db.scalars(
             select(VoterImportBatch).order_by(VoterImportBatch.id.desc())
         ).first()
         assert batch is not None
-        assert batch.status == "pending"
+        assert batch.status == "failed"
+        assert batch.payload_sha256
         assert "Auto-commit failed" in (batch.review_note or "")
+        # Same bytes refused on retry (idempotency).
+        with pytest.raises(ServiceError) as dup:
+            import_svc.stage_import(
+                db,
+                manager,
+                import_type="full",
+                filename="fail.csv",
+                payload=_csv([_row("ZZZ2000330", FirstName="Fail")]),
+                source_id="test",
+                settings=settings,
+            )
+        assert dup.value.status_code == 409
     finally:
         db.close()
 
@@ -2716,10 +2719,10 @@ def test_xlsx_zip_bomb_rejected_by_stream_guard(ctx, monkeypatch):
         + _u16(0)
     )
     bomb = local + central + end
-    from app.services.impex import ImportRejected, _assert_xlsx_unpacked_safe
+    from app.services.impex import ImportRejected, _materialize_xlsx_under_cap
 
     with pytest.raises(ImportRejected) as exc:
-        _assert_xlsx_unpacked_safe(bomb)
+        _materialize_xlsx_under_cap(bomb)
     assert "too large" in exc.value.message.lower()
 
 
@@ -2849,5 +2852,198 @@ def test_hard_deleted_restore_rejected_and_clear_deleted_keeps_hard_flag(ctx):
         assert voter.hard_deleted_at == stamp
         assert voter.deleted_at is None
         db.rollback()
+    finally:
+        db.close()
+
+
+def test_non_reviewer_approve_commit_reject_row_decision_are_403(ctx):
+    """L5: approve/reject/commit/row-decision return a real 403 for non-reviewers."""
+    make_user(ctx, USER, USER_PW, role="user")
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        manager = _user(db, MANAGER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="partial",
+            filename="n.csv",
+            payload=_csv([_row("ZZZ2000901", Party="TDP")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+            selected_fields=["party"],
+        )
+        batch_id = batch.id
+        row_id = db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch_id)
+        ).first().id
+    finally:
+        db.close()
+
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": USER, "password": USER_PW},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    token = csrf_from_page(ctx.client.get(f"/imports/{batch_id}").text)
+    for path, data in (
+        (f"/imports/{batch_id}/approve", {"csrf_token": token}),
+        (f"/imports/{batch_id}/reject", {"csrf_token": token, "review_note": "no"}),
+        (f"/imports/{batch_id}/commit", {"csrf_token": token}),
+        (
+            f"/imports/{batch_id}/rows/{row_id}/decision",
+            {"csrf_token": token, "row_decision": "approved"},
+        ),
+    ):
+        resp = ctx.client.post(path, data=data, follow_redirects=False)
+        assert resp.status_code == 403, path
+
+
+def test_import_retention_runs_when_request_retention_disabled(ctx, monkeypatch):
+    """H1: import scrub/expire still run when request_retention_days < 1."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.retention import run_import_retention_pass
+    from app.validation import dump_dt
+
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="old.csv",
+            payload=_csv([_row("ZZZ2000910", FirstName="Old")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        # Age the batch past pending max days.
+        old = dump_dt(datetime.now(timezone.utc) - timedelta(days=40))
+        batch.submitted_at = old
+        db.commit()
+        bid = batch.id
+        # Request retention disabled must not block import expiry.
+        count = run_import_retention_pass(
+            db,
+            import_retention_days=180,
+            pending_max_days=30,
+            hash_salt="test-salt",
+        )
+        assert count >= 1
+        db.refresh(batch)
+        assert batch.status == "expired"
+        assert batch.retention_scrubbed is True
+        assert bid == batch.id
+    finally:
+        db.close()
+
+
+def test_ctx_approval_on_stages_api_import(ctx_approval_on):
+    """M7: approval-ON fixture leaves Full gate required (API returns 202)."""
+    api = ctx_approval_on.client.post(
+        "/api/voters/import.csv",
+        headers=ctx_approval_on.auth,
+        files={
+            "file": (
+                "g.csv",
+                _csv([_row("ZZZ2000920", FirstName="GateOn")]),
+                "text/csv",
+            )
+        },
+    )
+    assert api.status_code == 202, api.text
+    assert api.json()["status"] == "pending"
+    assert ctx_approval_on.client.get(
+        "/api/voters/ZZZ2000920", headers=ctx_approval_on.auth
+    ).status_code == 404
+
+
+def test_cookie_and_bearer_together_on_import(ctx):
+    """M7: cookie + Bearer on an import POST still enforces CSRF (dual-auth)."""
+    from tests.conftest import csrf_from_page
+
+    login = ctx.client.post(
+        "/login",
+        data={"username": "admin", "password": "admin-pass-123"},
+        follow_redirects=False,
+    )
+    assert login.status_code == 303
+    csrf = csrf_from_page(ctx.client.get("/imports/new").text)
+    ctx.client.keep_session_with_bearer = True
+    try:
+        no_csrf = ctx.client.post(
+            "/api/voters/import.csv",
+            headers=ctx.auth,
+            files={
+                "file": (
+                    "c.csv",
+                    _csv([_row("ZZZ2000930", FirstName="Dual")]),
+                    "text/csv",
+                )
+            },
+        )
+        assert no_csrf.status_code == 403
+        with_csrf = ctx.client.post(
+            "/api/voters/import.csv",
+            headers={**ctx.auth, "X-CSRF-Token": csrf},
+            files={
+                "file": (
+                    "c2.csv",
+                    _csv([_row("ZZZ2000931", FirstName="DualOk")]),
+                    "text/csv",
+                )
+            },
+        )
+        assert with_csrf.status_code in (200, 202), with_csrf.text
+    finally:
+        ctx.client.keep_session_with_bearer = False
+
+
+def test_partially_rolled_back_can_retry_rollback(ctx):
+    """M5: partially_rolled_back batches may retry rollback."""
+    ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(voter_id="ZZZ2000940", first_name="Keep"),
+    )
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        admin = _user(db, "admin")
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="rb.csv",
+            payload=_csv(
+                [
+                    _row("ZZZ2000940", FirstName="Changed"),
+                    _row("ZZZ2000941", FirstName="NewOne"),
+                ]
+            ),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        import_svc.approve_batch(db, batch.id, admin)
+        import_svc.commit_batch(db, batch.id, admin)
+        # Simulate an edited-after-commit skip by bumping revision on the new voter.
+        new_v = db.get(Voter, "ZZZ2000941")
+        assert new_v is not None
+        new_v.first_name = "Edited"
+        new_v.revision = (new_v.revision or 0) + 10
+        db.commit()
+        rolled = import_svc.rollback_batch(db, batch.id, admin, review_note="first")
+        assert rolled.status == "partially_rolled_back"
+        # Retry is allowed (may still be partial if the edited row remains).
+        again = import_svc.rollback_batch(db, batch.id, admin, review_note="retry")
+        assert again.status in {"rolled_back", "partially_rolled_back"}
     finally:
         db.close()

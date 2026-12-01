@@ -116,7 +116,8 @@ def set_row_decision(
         raise ServiceError(NOT_PENDING, 409, "status")
     db.commit()
     row = db.get(VoterImportRow, row_id)
-    assert row is not None
+    if row is None:
+        raise ServiceError("Import row not found after decision", 500)
     audit("row_decision", user, batch, row_id=row.id, decision=decision)
     return row
 
@@ -239,29 +240,37 @@ def approve_batch(
             400,
             "review_note",
         )
-    if confirm_scope and not batch.scope_confirmed:
-        _expand_missing_on_confirm(db, batch)
-    if mark_missing_inactive:
-        _validate_mark_missing(
-            user, batch, missing_confirm_count=missing_confirm_count
-        )
     stamp = now()
-    batch = transition_batch(
-        db,
-        batch_id,
-        from_status=STATUS_PENDING,
-        values={
-            "status": STATUS_APPROVED,
-            "reviewed_by": user.id,
-            "reviewed_at": stamp,
-            "review_note": note or None,
-            "mark_missing_inactive": bool(mark_missing_inactive),
-            "restore_deleted": bool(restore_deleted),
-        },
-        conflict_message=NOT_PENDING,
-    )
-    auto_approve_rows(db, batch)
-    db.commit()
+    need_scope = bool(confirm_scope and not batch.scope_confirmed)
+    # CAS first so concurrent approvers cannot both expand/validate; expand + mark-missing
+    # validation share this transaction and roll back with the claim on failure.
+    try:
+        batch = transition_batch(
+            db,
+            batch_id,
+            from_status=STATUS_PENDING,
+            values={
+                "status": STATUS_APPROVED,
+                "reviewed_by": user.id,
+                "reviewed_at": stamp,
+                "review_note": note or None,
+                "mark_missing_inactive": False,
+                "restore_deleted": bool(restore_deleted),
+            },
+            conflict_message=NOT_PENDING,
+        )
+        if need_scope:
+            _expand_missing_on_confirm(db, batch)
+        if mark_missing_inactive:
+            _validate_mark_missing(
+                user, batch, missing_confirm_count=missing_confirm_count
+            )
+            batch.mark_missing_inactive = True
+        auto_approve_rows(db, batch)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(batch)
     audit("approve", user, batch)
     return batch
@@ -282,6 +291,11 @@ def reject_batch(
             "review_note",
         )
     stamp = now()
+    # Redact original filename for non-reviewer history (store hashed suffix only).
+    from app.services.voter_imports.constants import hash_voter_id_for_import
+
+    hashed = hash_voter_id_for_import(batch.filename or "upload") or "h:unknown"
+    redacted_name = f"rejected-{hashed[2:10] if hashed.startswith('h:') else 'file'}"
     batch = transition_batch(
         db,
         batch_id,
@@ -291,6 +305,7 @@ def reject_batch(
             "reviewed_by": user.id,
             "reviewed_at": stamp,
             "review_note": note,
+            "filename": redacted_name[:255],
         },
         conflict_message=NOT_PENDING,
     )

@@ -43,9 +43,21 @@ def current_revision(db: Session) -> int:
 def pull_high_water_revision(db: Session) -> int:
     """Revision safe for sync clients to store as a cursor.
 
-    Never ahead of committed ``Voter.revision`` values — guards against a bumped
-    ``sync_state.current_revision`` that is not yet visible on voter rows.
+    Never ahead of committed ``Voter.revision`` values, and never moves backwards —
+    ``sync_state.pull_high_water`` is advanced monotonically to the safe high-water.
     """
-    sync_rev = current_revision(db)
+    dialect = db.get_bind().dialect.name
+    stmt = select(SyncState).where(SyncState.id == 1)
+    if dialect == "postgresql":
+        stmt = stmt.with_for_update()
+    state = db.scalar(stmt)
+    if state is None:
+        raise RuntimeError("sync_state row is missing; run migrations")
     max_voter = int(db.scalar(select(func.max(Voter.revision))) or 0)
-    return min(sync_rev, max_voter)
+    candidate = min(int(state.current_revision), max_voter)
+    stored = int(getattr(state, "pull_high_water", 0) or 0)
+    if candidate > stored:
+        state.pull_high_water = candidate
+        db.flush()
+        return candidate
+    return stored

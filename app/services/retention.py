@@ -377,14 +377,23 @@ def scrub_expired_decided_requests(
             count,
             retention_days,
         )
-    count += scrub_expired_import_batches(
-        db, retention_days, should_stop=should_stop, hash_salt=hash_salt
-    )
-    from app.config import load_settings
+    return count
 
-    pending_days = int(getattr(load_settings(), "import_pending_max_days", 30) or 30)
+
+def run_import_retention_pass(
+    db: Session,
+    *,
+    import_retention_days: int,
+    pending_max_days: int,
+    should_stop: Callable[[], bool] | None = None,
+    hash_salt: str | None = None,
+) -> int:
+    """Import age-scrub + pending expiry — independent of change-request retention days."""
+    count = scrub_expired_import_batches(
+        db, import_retention_days, should_stop=should_stop, hash_salt=hash_salt
+    )
     count += expire_stale_import_batches(
-        db, pending_days, should_stop=should_stop, hash_salt=hash_salt
+        db, pending_max_days, should_stop=should_stop, hash_salt=hash_salt
     )
     return count
 

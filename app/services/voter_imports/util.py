@@ -28,13 +28,20 @@ def encode(data: Any) -> str:
     return json.dumps(data if data is not None else {}, ensure_ascii=False, sort_keys=True)
 
 
+def loads_json(raw: str | None) -> Any:
+    """Parse staging JSON (object or array). Empty/None → ``None``."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ServiceError("Corrupt import staging payload", 500) from exc
+
+
 def decode_json(raw: str | None) -> dict[str, Any]:
     if not raw:
         return {}
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ServiceError("Corrupt import staging payload", 500) from exc
+    value = loads_json(raw)
     if not isinstance(value, dict):
         raise ServiceError("Corrupt import staging payload", 500)
     return value

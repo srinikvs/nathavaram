@@ -190,10 +190,10 @@ def rollback_batch(
     prior = get_batch(db, batch_id)
     if is_scrubbed_batch(db, prior):
         raise ServiceError(SCRUBBED_ROLLBACK_MESSAGE, 409, "scrubbed")
+    # Allow retry from partially_rolled_back (re-attempt remaining applied rows).
     if prior.status not in {STATUS_COMMITTED, STATUS_PARTIALLY_ROLLED_BACK}:
-        if prior.status == STATUS_PARTIALLY_ROLLED_BACK:
-            raise ServiceError("Import was already partially rolled back", 409, "status")
         raise ServiceError(NOT_COMMITTED, 409, "status")
+    from_status = prior.status
 
     stamp = now()
     prior_note = prior.review_note or ""
@@ -205,7 +205,7 @@ def rollback_batch(
     batch = transition_batch(
         db,
         batch_id,
-        from_status=STATUS_COMMITTED,
+        from_status=from_status,
         values={
             "status": STATUS_ROLLED_BACK,
             "rolled_back_at": stamp,

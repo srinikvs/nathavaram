@@ -108,19 +108,17 @@
 </section>
 {% endif %}
 
-{% if can_rollback and batch.status == 'committed' and not scrubbed %}
+{% if can_rollback and batch.status in ['committed', 'partially_rolled_back'] and not scrubbed %}
 <section class="stack">
-  <h2>Rollback</h2>
-  <p class="lede">Super Admin only. Restores stored before-values and soft-deletes rows created by this import. Rows edited after commit are skipped and the batch becomes partially rolled back.</p>
+  <h2>{% if batch.status == 'partially_rolled_back' %}Retry rollback{% else %}Rollback{% endif %}</h2>
+  <p class="lede">Super Admin only. Restores stored before-values and soft-deletes rows created by this import. Rows edited after commit are skipped and the batch becomes partially rolled back; you may retry to finish remaining rows.</p>
   <form method="post" action="/imports/{{ batch.id }}/rollback" class="stack">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label for="rollback_note">Note (optional)</label>
     <textarea id="rollback_note" name="review_note" rows="2" maxlength="2000"></textarea>
-    <button type="submit" class="danger">Roll back</button>
+    <button type="submit" class="danger">{% if batch.status == 'partially_rolled_back' %}Retry roll back{% else %}Roll back{% endif %}</button>
   </form>
 </section>
-{% elif batch.status == 'partially_rolled_back' %}
-<p class="lede">This import was partially rolled back; skipped rows are listed above.</p>
 {% endif %}
 
 <section class="report-block">

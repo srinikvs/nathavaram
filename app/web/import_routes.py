@@ -87,9 +87,12 @@ def _error_redirect(
     batch_id: int,
     message: str,
     status: int = 400,
-) -> RedirectResponse:
-    # status kept for callers; flash carries the message (no ?error=).
-    _ = status
+    *,
+    user=None,
+):
+    """Surface import action errors. Authz failures are a real 403 (not a 303 flash)."""
+    if status == 403:
+        return _forbidden(request, user)
     return _flash_redirect(
         request,
         f"/imports/{batch_id}",
@@ -319,11 +322,14 @@ def import_detail(
     except ValueError:
         row_page = 1
     row_page_size = 100
+    is_reviewer = can_review_imports(user)
+    row_filters = [VoterImportRow.batch_id == batch.id]
+    # Missing rows are Manager-only — exclude them from the non-reviewer total.
+    if not is_reviewer:
+        row_filters.append(VoterImportRow.classification != CLASS_MISSING)
     row_total = int(
         db.scalar(
-            select(func.count()).select_from(VoterImportRow).where(
-                VoterImportRow.batch_id == batch.id
-            )
+            select(func.count()).select_from(VoterImportRow).where(*row_filters)
         )
         or 0
     )
@@ -331,19 +337,15 @@ def import_detail(
     rows = list(
         db.scalars(
             select(VoterImportRow)
-            .where(VoterImportRow.batch_id == batch.id)
+            .where(*row_filters)
             .order_by(VoterImportRow.row_number.asc(), VoterImportRow.id.asc())
             .offset((row_page - 1) * row_page_size)
             .limit(row_page_size)
         ).all()
     )
-    is_reviewer = can_review_imports(user)
     display_rows = []
     for row in rows:
         classification = row.classification
-        # Missing rows (IDs and counts) are Manager-only.
-        if not is_reviewer and classification == CLASS_MISSING:
-            continue
         code = row.invalid_reason
         diff = _mask_row_json(row.diff_json)
         # Below Manager: soft-/hard-deleted / not-found look like get_active() 404.
@@ -467,7 +469,9 @@ async def import_approve(
             confirm_scope=confirm_scope,
         )
     except ServiceError as exc:
-        return _error_redirect(request, batch_id, exc.message, exc.status_code)
+        return _error_redirect(
+            request, batch_id, exc.message, exc.status_code, user=user
+        )
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -480,7 +484,9 @@ async def import_reject(
     try:
         import_svc.reject_batch(db, batch_id, user, review_note=note)
     except ServiceError as exc:
-        return _error_redirect(request, batch_id, exc.message, exc.status_code)
+        return _error_redirect(
+            request, batch_id, exc.message, exc.status_code, user=user
+        )
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -491,7 +497,9 @@ async def import_commit(
     try:
         import_svc.commit_batch(db, batch_id, user)
     except ServiceError as exc:
-        return _error_redirect(request, batch_id, exc.message, exc.status_code)
+        return _error_redirect(
+            request, batch_id, exc.message, exc.status_code, user=user
+        )
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -504,7 +512,9 @@ async def import_rollback(
     try:
         import_svc.rollback_batch(db, batch_id, user, review_note=note)
     except ServiceError as exc:
-        return _error_redirect(request, batch_id, exc.message, exc.status_code)
+        return _error_redirect(
+            request, batch_id, exc.message, exc.status_code, user=user
+        )
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -521,7 +531,9 @@ async def import_row_decision(
     try:
         import_svc.set_row_decision(db, batch_id, row_id, user, decision)
     except ServiceError as exc:
-        return _error_redirect(request, batch_id, exc.message, exc.status_code)
+        return _error_redirect(
+            request, batch_id, exc.message, exc.status_code, user=user
+        )
     return RedirectResponse(f"/imports/{batch_id}", status_code=303)
 
 
@@ -535,22 +547,27 @@ def legacy_import_redirect(request: Request, user=Depends(web_user)):
     return _forbidden(request, user)
 
 
-@router.post("/import")
-async def legacy_import_post_to_staged(
-    request: Request, db: Session = Depends(get_db), user=Depends(web_user)
+async def stage_full_upload(
+    request: Request,
+    db: Session,
+    user,
+    *,
+    error_template: str = "imports/upload.html",
+    error_context: dict | None = None,
+    clear_blanks: bool = False,
 ):
-    """Existing clients POSTing /import land on the staged Full import flow."""
-    if not can_upload_staged_import(user):
-        return _forbidden(request, user)
+    """Shared Full-import upload handler for ``/import`` and ``/import/legacy``."""
     form = await request.form()
     upload = form.get("file")
+    if clear_blanks is False and form.get("clear_blanks") == "on":
+        clear_blanks = True
     if upload is None or not hasattr(upload, "read"):
-        return render(
-            request,
-            "imports/upload.html",
-            _upload_form_context(user, "Choose a CSV or Excel (.xlsx) file"),
-            status_code=400,
+        ctx = error_context or _upload_form_context(
+            user, "Choose a CSV or Excel (.xlsx) file"
         )
+        if error_template == "import.html":
+            ctx = {"user": user, "report": None, "error": "Choose a CSV or Excel (.xlsx) file"}
+        return render(request, error_template, ctx, status_code=400)
     filename = getattr(upload, "filename", "") or ""
     try:
         content = await read_upload_limited(upload)
@@ -561,7 +578,44 @@ async def legacy_import_post_to_staged(
             filename=filename,
             payload=content,
             source_id=source_for(user),
+            clear_blanks=clear_blanks,
         )
     except (ImportRejected, ServiceError) as exc:
+        if error_template == "import.html":
+            status = 413 if "larger than" in str(getattr(exc, "message", exc)).lower() else (
+                getattr(exc, "status_code", 400) or 400
+            )
+            return render(
+                request,
+                "import.html",
+                {
+                    "user": user,
+                    "report": None,
+                    "error": getattr(exc, "message", str(exc)),
+                },
+                status_code=status,
+            )
         return _render_upload_error(request, user, exc)
     return RedirectResponse(f"/imports/{batch.id}", status_code=303)
+
+
+@router.post("/import")
+async def legacy_import_post_to_staged(
+    request: Request, db: Session = Depends(get_db), user=Depends(web_user)
+):
+    """Existing clients POSTing /import land on the staged Full import flow."""
+    if not can_upload_staged_import(user):
+        return _forbidden(request, user)
+    return await stage_full_upload(request, db, user)
+
+
+@router.post("/import/legacy")
+async def import_legacy_submit(
+    request: Request, db: Session = Depends(get_db), user=Depends(web_user)
+):
+    """Admin-only legacy form — same staged Full upload as ``POST /import``."""
+    if not is_admin(user):
+        return _forbidden(request, user)
+    return await stage_full_upload(
+        request, db, user, error_template="import.html", clear_blanks=False
+    )

@@ -13,6 +13,7 @@ STATUS_COMMITTED = "committed"
 STATUS_ROLLED_BACK = "rolled_back"
 STATUS_PARTIALLY_ROLLED_BACK = "partially_rolled_back"
 STATUS_EXPIRED = "expired"
+STATUS_FAILED = "failed"
 
 ALL_BATCH_STATUSES = frozenset(
     {
@@ -23,6 +24,7 @@ ALL_BATCH_STATUSES = frozenset(
         STATUS_ROLLED_BACK,
         STATUS_PARTIALLY_ROLLED_BACK,
         STATUS_EXPIRED,
+        STATUS_FAILED,
     }
 )
 
@@ -148,7 +150,7 @@ _IMPORT_HASH_SALT: str | None = None
 
 
 def configure_import_hash_salt(salt: str) -> None:
-    """Install the retention HMAC key used by ``truncate_voter_id`` (call at startup)."""
+    """Install the retention HMAC key used by ``hash_voter_id_for_import`` (call at startup)."""
     global _IMPORT_HASH_SALT
     if not salt or not str(salt).strip():
         raise RuntimeError("Import hash salt is required when imports are enabled")
@@ -163,8 +165,8 @@ def require_import_hash_salt() -> str:
     return _IMPORT_HASH_SALT
 
 
-def truncate_voter_id(voter_id: str | None) -> str | None:
-    """Opaque hashed id for storage/display (HMAC with retention key; no EPIC prefix)."""
+def hash_voter_id_for_import(voter_id: str | None) -> str | None:
+    """Full keyed HMAC digest for storage/display (``h:`` + hex; never an EPIC prefix)."""
     if not voter_id:
         return None
     text = str(voter_id)
@@ -173,6 +175,10 @@ def truncate_voter_id(voter_id: str | None) -> str | None:
     from app.services.retention import hash_voter_id_for_retention
 
     return hash_voter_id_for_retention(text, require_import_hash_salt())
+
+
+# Back-compat alias — name historically implied truncation; value is a full HMAC.
+truncate_voter_id = hash_voter_id_for_import
 
 
 def reason_label(code: str | None, *, detail: str | None = None) -> str:

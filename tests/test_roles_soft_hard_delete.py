@@ -480,7 +480,11 @@ def test_import_export_master_data_and_users_are_403_for_user_and_manager(ctx, r
         "/api/voters/import.csv", headers=headers, files={"file": ("v.csv", csv_text.encode(), "text/csv")}
     )
 
-    assert imported.status_code == 403
+    # API import is Manager / Super Admin only (Users always 403).
+    if role == "user":
+        assert imported.status_code == 403
+    else:
+        assert imported.status_code in (200, 202), imported.text
     assert ctx.client.post("/api/voters/export.csv", headers=headers, json={}).status_code == 403
     assert ctx.client.get("/api/master-data/tabs", headers=headers).status_code == 403
     assert ctx.client.get("/api/users", headers=headers).status_code == 403

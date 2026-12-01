@@ -16,7 +16,7 @@ from app.services.voter_imports.constants import (
     TYPE_FULL,
     TYPE_PARTIAL,
 )
-from app.services.voter_imports.util import decode_json
+from app.services.voter_imports.util import decode_json, loads_json
 
 
 def approval_required(import_type: str, settings: Settings | None = None) -> bool:
@@ -31,9 +31,8 @@ def approval_required(import_type: str, settings: Settings | None = None) -> boo
 def selected_fields_list(batch: VoterImportBatch) -> list[str] | None:
     if not batch.selected_fields_json:
         return None
-    import json
-
-    data = json.loads(batch.selected_fields_json)
+    # selected_fields_json is a JSON array (encode() of a list); use shared loads_json.
+    data = loads_json(batch.selected_fields_json)
     if not isinstance(data, list):
         return None
     return [str(item) for item in data]

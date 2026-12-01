@@ -21,8 +21,9 @@ these helpers on the server.
 
 *A regular `user` may submit create / edit / soft-delete as a pending change request; the
 voters table is updated only when a manager or admin approves it. Staged import submitters
-cannot approve or commit their own batch (except when per-type approval is configured off,
-in which case staging auto-commits). Rollback remains admin-only.
+cannot approve or commit their own batch when approval is required. When a per-type gate is
+off there is no approval step, so Manager/Admin auto-commit (including self-upload) is
+intentional. API import endpoints stay Manager/Admin-only. Rollback remains admin-only.
 """
 
 from __future__ import annotations
