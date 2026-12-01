@@ -81,7 +81,7 @@ class Settings(BaseSettings):
         validation_alias="NATHAVARAM_IMPORT_APPROVAL_PARTIAL",
     )
     # Max missing voters a non-admin may mark inactive (also capped at ceil(10% of scope)).
-    # 0 = Super Admin only.
+    # Minimum 1 (Super Admin may still exceed the effective cap at approve).
     import_missing_inactive_cap: int = Field(
         default=500,
         validation_alias="NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP",
@@ -262,6 +262,10 @@ def _validate(settings: Settings) -> None:
         raise RuntimeError("NATHAVARAM_IMPORT_UPLOAD_RATE_LIMIT must be between 1 and 1000")
     if settings.import_scope_max_voters < 1 or settings.import_scope_max_voters > 1_000_000:
         raise RuntimeError("NATHAVARAM_IMPORT_SCOPE_MAX_VOTERS must be between 1 and 1000000")
+    if settings.import_missing_inactive_cap < 1 or settings.import_missing_inactive_cap > 1_000_000:
+        raise RuntimeError(
+            "NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP must be between 1 and 1000000"
+        )
     # Daily mark-missing cap: minimum 1 (0 is rejected — use Super Admin exemption via role).
     if (
         settings.import_missing_inactive_daily_cap < 1

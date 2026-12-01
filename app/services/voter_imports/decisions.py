@@ -135,7 +135,7 @@ def _expand_missing_on_confirm(
             400,
             "confirm_scope",
         )
-    from app.services.voter_imports.commit import load_settings
+    from app.config import load_settings
 
     settings = load_settings()
     scope_max = int(
@@ -187,22 +187,14 @@ def _validate_mark_missing(
             400,
             "missing_confirm_count",
         )
-    from app.services.voter_imports.commit import load_settings
+    from app.config import load_settings
 
     settings = load_settings()
     configured = int(
         getattr(settings, "import_missing_inactive_cap", DEFAULT_MISSING_INACTIVE_CAP)
     )
-    if configured < 0:
-        configured = 0
-    if configured == 0:
-        if not is_admin(user):
-            raise ServiceError(
-                "Marking missing voters inactive is Super Admin only when the safety cap is 0",
-                403,
-                "mark_missing_inactive",
-            )
-        return
+    if configured < 1:
+        configured = DEFAULT_MISSING_INACTIVE_CAP
     scope_size = max(
         (batch.count_new or 0)
         + (batch.count_matched_changed or 0)

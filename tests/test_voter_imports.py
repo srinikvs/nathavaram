@@ -1440,8 +1440,6 @@ def test_hard_delete_scrubs_only_that_voter_row_and_keeps_batch_committable(ctx)
 
 def test_missing_inactive_cap_small_scope_and_zero(ctx):
     import math
-    from types import SimpleNamespace
-    from unittest.mock import patch
 
     # Scope under 10: cap = min(configured, max(1, ceil(10%))).
     for vid, name, mobile in (
@@ -1498,28 +1496,14 @@ def test_missing_inactive_cap_small_scope_and_zero(ctx):
                 missing_confirm_count=batch.count_missing,
             )
         assert capped.value.status_code == 403
-
-        # CAP=0: manager blocked even for tiny counts; admin allowed.
-        with patch(
-            "app.services.voter_imports.commit.load_settings",
-            return_value=SimpleNamespace(import_missing_inactive_cap=0),
-        ):
-            with pytest.raises(ServiceError) as zero_mgr:
-                import_svc.approve_batch(
-                    db,
-                    batch.id,
-                    manager,
-                    mark_missing_inactive=True,
-                    missing_confirm_count=batch.count_missing,
-                )
-            assert zero_mgr.value.status_code == 403
-            import_svc.approve_batch(
-                db,
-                batch.id,
-                admin,
-                mark_missing_inactive=True,
-                missing_confirm_count=batch.count_missing,
-            )
+        # Super Admin may still approve above the per-approve safety cap.
+        import_svc.approve_batch(
+            db,
+            batch.id,
+            admin,
+            mark_missing_inactive=True,
+            missing_confirm_count=batch.count_missing,
+        )
         assert db.get(VoterImportBatch, batch.id).mark_missing_inactive is True
     finally:
         db.close()
@@ -2300,9 +2284,11 @@ def test_missing_inactive_daily_cap_blocks_manager_at_commit(ctx, monkeypatch):
         assert exc.value.status_code == 403
         assert "24-hour" in exc.value.message or "cap" in exc.value.message.lower()
         assert db.get(VoterImportBatch, batch.id).status == "approved"
-        # Another Super Admin (not the submitter) may still commit above the cap.
-        import_svc.commit_batch(db, batch.id, admin2)
-        assert db.get(VoterImportBatch, batch.id).status == "committed"
+        # Exemption follows the charged Manager — Super Admin committer is still rejected.
+        with pytest.raises(ServiceError) as admin_exc:
+            import_svc.commit_batch(db, batch.id, admin2)
+        assert admin_exc.value.status_code == 403
+        assert db.get(VoterImportBatch, batch.id).status == "approved"
     finally:
         db.close()
         if hasattr(load_settings, "cache_clear"):
@@ -3593,3 +3579,184 @@ def test_reject_batch_scrubs_pii_immediately(ctx):
         assert "ZZZ2001020" not in (row.voter_id or "")
     finally:
         db.close()
+
+
+def test_admin_commit_still_enforces_manager_daily_cap(ctx, monkeypatch):
+    """M1: daily-cap exemption follows charged approver, not the Super Admin committer."""
+    monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_DAILY_CAP", "1")
+    monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP", "500")
+    from app.config import load_settings
+
+    if hasattr(load_settings, "cache_clear"):
+        load_settings.cache_clear()
+
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    make_user(ctx, "imp.admin3", "imp-admin3-pass-123", role="admin")
+    for i in range(20):
+        assert (
+            ctx.client.post(
+                "/api/voters",
+                headers=ctx.auth,
+                json=voter_payload(
+                    voter_id=f"ZZZ20011{i:02d}",
+                    first_name=f"A{i}",
+                    village="AdminCap",
+                    party="TDP",
+                ),
+            ).status_code
+            in (200, 201)
+        )
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        admin = _user(db, "admin")
+        admin3 = _user(db, "imp.admin3")
+        file_rows = [
+            _row(f"ZZZ20011{i:02d}", FirstName=f"A{i}", Village="AdminCap")
+            for i in range(18)
+        ]
+        batch = import_svc.stage_import(
+            db,
+            admin,
+            import_type="full",
+            filename="admin-cap.csv",
+            payload=_csv(file_rows),
+            source_id="test",
+            explicit_scope={"village": "AdminCap"},
+            scope_confirmed=True,
+            settings=APPROVAL_ON,
+        )
+        assert batch.count_missing == 2
+        import_svc.approve_batch(
+            db,
+            batch.id,
+            manager,
+            mark_missing_inactive=True,
+            missing_confirm_count=2,
+        )
+        with pytest.raises(ServiceError) as exc:
+            import_svc.commit_batch(db, batch.id, admin3)
+        assert exc.value.status_code == 403
+        assert exc.value.field == "mark_missing_inactive"
+        assert "24-hour" in exc.value.message
+        assert db.get(VoterImportBatch, batch.id).status == "approved"
+    finally:
+        db.close()
+        if hasattr(load_settings, "cache_clear"):
+            load_settings.cache_clear()
+
+
+def test_auto_commit_reserve_failure_marks_batch_failed(ctx):
+    """M2: reserve failure recovers to failed; same bytes blocked; commit refused."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    settings = SimpleNamespace(
+        import_approval_full=False,
+        import_approval_partial=False,
+        import_missing_inactive_cap=500,
+        import_missing_inactive_daily_cap=1000,
+        import_scope_max_voters=20_000,
+        import_upload_rate_limit=100,
+    )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    payload = _csv([_row("ZZZ2001120", FirstName="Orphan")])
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        admin = _user(db, "admin")
+        with patch(
+            "app.services.voter_imports.apply.reserve_missing_daily_cap",
+            side_effect=RuntimeError("reserve boom"),
+        ):
+            with pytest.raises(ServiceError) as exc:
+                import_svc.stage_import(
+                    db,
+                    manager,
+                    import_type="full",
+                    filename="orphan.csv",
+                    payload=payload,
+                    source_id="test",
+                    settings=settings,
+                )
+        assert exc.value.status_code == 500
+        assert exc.value.field == "auto_commit"
+        batch = db.scalars(
+            select(VoterImportBatch).order_by(VoterImportBatch.id.desc())
+        ).first()
+        assert batch is not None
+        assert batch.status == "failed"
+        assert batch.payload_sha256 is not None
+        digest = batch.payload_sha256
+        with pytest.raises(ServiceError) as again:
+            import_svc.stage_import(
+                db,
+                manager,
+                import_type="full",
+                filename="orphan.csv",
+                payload=payload,
+                source_id="test",
+                settings=settings,
+            )
+        assert again.value.status_code == 409
+        assert again.value.field == "duplicate_failed"
+        with pytest.raises(ServiceError) as commit_exc:
+            import_svc.commit_batch(db, batch.id, admin)
+        assert commit_exc.value.status_code == 409
+        assert commit_exc.value.field == "status"
+        assert db.get(VoterImportBatch, batch.id).status == "failed"
+        assert db.get(VoterImportBatch, batch.id).payload_sha256 == digest
+    finally:
+        db.close()
+
+
+def test_hash_voter_id_for_import_pass_through_is_strict():
+    """L4: only ``h:`` + 32–64 lowercase hex digits pass through unchanged."""
+    from app.services.voter_imports.constants import (
+        configure_import_hash_salt,
+        hash_voter_id_for_import,
+    )
+
+    configure_import_hash_salt("unit-test-salt-for-hash-pass")
+    good = "h:" + ("ab" * 16)
+    assert len(good) == 2 + 32
+    assert hash_voter_id_for_import(good) == good
+    long_good = "h:" + ("cd" * 32)
+    assert hash_voter_id_for_import(long_good) == long_good
+    bogus = "h:not-a-digest"
+    out = hash_voter_id_for_import(bogus)
+    assert out is not None
+    assert out != bogus
+    assert out.startswith("h:")
+    assert out == hash_voter_id_for_import(bogus)
+
+
+def test_import_missing_inactive_cap_rejects_zero(monkeypatch):
+    """L12: NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP minimum is 1."""
+    from app.config import Settings, _validate, load_settings
+
+    monkeypatch.setenv("SECRET_KEY", "test-secret-key-0123456789")
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "admin-pass-123")
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP", "0")
+    if hasattr(load_settings, "cache_clear"):
+        load_settings.cache_clear()
+    with pytest.raises(RuntimeError) as exc:
+        load_settings()
+    assert str(exc.value) == (
+        "NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP must be between 1 and 1000000"
+    )
+    monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP", "500")
+    if hasattr(load_settings, "cache_clear"):
+        load_settings.cache_clear()
+    settings = load_settings()
+    assert settings.import_missing_inactive_cap == 500
+    # Direct range check stays in force for mutated settings objects.
+    settings.import_missing_inactive_cap = 0
+    with pytest.raises(RuntimeError) as again:
+        _validate(settings)
+    assert str(again.value) == (
+        "NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP must be between 1 and 1000000"
+    )
+    assert isinstance(settings, Settings)

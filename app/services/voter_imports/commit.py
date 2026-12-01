@@ -27,12 +27,12 @@ Mark-missing daily ledger
 -------------------------
 Charged to the approver who enabled mark-missing (``reviewed_by``), falling back to the
 committer on auto-commit. Unique on ``batch_id`` — retries do not double-charge.
-Rollback does **not** refund the ledger (safety limit, not a balance).
+Rollback does **not** refund the ledger (safety limit, not a balance). Daily-cap
+exemption follows the charged user, not the committer.
 """
 
 from __future__ import annotations
 
-from app.config import load_settings
 from app.services.voter_imports.apply import (
     apply_commit_rows,
     commit_batch,
@@ -57,7 +57,6 @@ __all__ = [
     "commit_batch",
     "count_commit_revisions",
     "create_voter_from_payload",
-    "load_settings",
     "reject_batch",
     "reserve_missing_daily_cap",
     "rollback_batch",

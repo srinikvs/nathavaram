@@ -129,7 +129,8 @@ def _reserve_ledger_in_session(
         or 0
     )
     stamp = now()
-    if daily_cap > 0 and not is_admin(charge_user) and not is_admin(actor):
+    # Exemption follows the charged user (approver), not the committer/actor.
+    if daily_cap > 0 and not is_admin(charge_user):
         cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(hours=24))
         prior = int(
             session.scalar(
@@ -240,7 +241,8 @@ def reserve_missing_daily_cap(
                 )
                 or 0
             )
-            if daily_cap > 0 and not is_admin(charge_user) and not is_admin(actor):
+            # Exemption follows the charged user (approver), not the committer/actor.
+            if daily_cap > 0 and not is_admin(charge_user):
                 cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(hours=24))
                 cur.execute(
                     "SELECT COALESCE(SUM(count), 0) FROM import_missing_inactive_ledger "

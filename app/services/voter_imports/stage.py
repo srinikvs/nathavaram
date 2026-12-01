@@ -928,16 +928,17 @@ def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
     )
     from app.services.voter_imports.util import allocate_revisions_for_apply
 
-    auto_approve_rows(db, batch)
-    db.flush()
-    rows_for_rev = list(
-        db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
-    )
-    # Cap reserve before transition (SQLite early-commits; reverse only if created now).
-    planned = _planned_missing_inactive(rows_for_rev, batch)
-    ledger, created_now = reserve_missing_daily_cap(db, batch, user, planned)
-    stamp = now()
+    created_now = False
     try:
+        auto_approve_rows(db, batch)
+        db.flush()
+        rows_for_rev = list(
+            db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
+        )
+        # Cap reserve before transition (SQLite early-commits; reverse only if created now).
+        planned = _planned_missing_inactive(rows_for_rev, batch)
+        ledger, created_now = reserve_missing_daily_cap(db, batch, user, planned)
+        stamp = now()
         # CAS APPROVED → COMMITTED before apply; allocate in the same txn as writes.
         # Gate-off path: self-approval is intentionally bypassed (no approval step).
         transition_batch(

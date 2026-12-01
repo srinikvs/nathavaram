@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 TYPE_FULL = "full"
 TYPE_PARTIAL = "partial"
 TYPES = frozenset({TYPE_FULL, TYPE_PARTIAL})
@@ -165,12 +167,16 @@ def require_import_hash_salt() -> str:
     return _IMPORT_HASH_SALT
 
 
+_HASHED_IMPORT_ID_RE = re.compile(r"^h:[0-9a-f]{32,64}$")
+
+
 def hash_voter_id_for_import(voter_id: str | None) -> str | None:
     """Full keyed HMAC digest for storage/display (``h:`` + hex; never an EPIC prefix)."""
     if not voter_id:
         return None
     text = str(voter_id)
-    if text.startswith("h:"):
+    # Pass through only well-formed digests — not arbitrary ``h:…`` prefixes.
+    if _HASHED_IMPORT_ID_RE.fullmatch(text):
         return text
     from app.services.retention import hash_voter_id_for_retention
 
