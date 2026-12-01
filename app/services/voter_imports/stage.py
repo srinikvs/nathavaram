@@ -21,6 +21,16 @@ from app.services.voter_imports.constants import (
     CLASS_MATCHED_UNCHANGED,
     CLASS_MISSING,
     CLASS_NEW,
+    REASON_DUPLICATE,
+    REASON_HARD_DELETED,
+    REASON_INVALID_FIELD,
+    REASON_MISSING_FROM_SCOPE,
+    REASON_NOT_FOUND,
+    REASON_SOFT_DELETED,
+    REASON_UNRESTORABLE,
+    REASON_VALIDATION,
+    REASON_VOTER_INVALID,
+    REASON_VOTER_REQUIRED,
     SCOPE_FIELD_MAX_LEN,
     SCOPE_FIELDS,
     STATUS_APPROVED,
@@ -29,6 +39,7 @@ from app.services.voter_imports.constants import (
     TYPE_FULL,
     TYPE_PARTIAL,
     TYPES,
+    truncate_voter_id,
 )
 from app.services.voter_imports.parse import (
     apply_merge_values,
@@ -50,31 +61,21 @@ from app.services.voter_imports.util import (
 )
 
 
-def _truncate_voter_id(voter_id: str | None) -> str | None:
-    """Short opaque id for INVALID/DUPLICATE staging (no full EPIC in payload)."""
-    if not voter_id:
-        return None
-    text = str(voter_id)
-    if len(text) <= 8:
-        return text
-    return f"{text[:3]}…{text[-3:]}"
-
-
 def _minimal_error_row(
     *,
     batch_id: int,
     offset: int,
     classification: str,
     voter_id: str | None,
-    invalid_reason: str,
+    reason_code: str,
 ) -> VoterImportRow:
-    """INVALID/DUPLICATE: error + row number + truncated id only (no full snapshots)."""
+    """INVALID/DUPLICATE: reason code + row number + truncated id only (no full snapshots/EPICs)."""
     return VoterImportRow(
         batch_id=batch_id,
         row_number=offset,
         classification=classification,
-        voter_id=_truncate_voter_id(voter_id),
-        invalid_reason=invalid_reason,
+        voter_id=truncate_voter_id(voter_id),
+        invalid_reason=reason_code,
         payload_json=encode({}),
         before_json=None,
         diff_json=None,
@@ -90,28 +91,22 @@ def _prepare_ids(
     for offset, payload_row in mapped:
         voter_id_raw = payload_row.get("voter_id")
         if not voter_id_raw or not str(voter_id_raw).strip():
-            prepared.append((offset, payload_row, None, "VoterId is required"))
+            prepared.append((offset, payload_row, None, REASON_VOTER_REQUIRED))
             continue
         if not isinstance(voter_id_raw, str):
             voter_id_raw = str(voter_id_raw)
         try:
             voter_id = normalize_voter_id(voter_id_raw)
         except (AttributeError, TypeError, ValueError):
-            prepared.append((offset, payload_row, None, "VoterId is invalid"))
+            prepared.append((offset, payload_row, None, REASON_VOTER_INVALID))
             continue
         if not voter_id:
-            prepared.append((offset, payload_row, None, "VoterId is required"))
+            prepared.append((offset, payload_row, None, REASON_VOTER_REQUIRED))
             continue
         payload_row = {**payload_row, "voter_id": voter_id}
         if voter_id in seen_in_file:
-            prepared.append(
-                (
-                    offset,
-                    payload_row,
-                    voter_id,
-                    f"Duplicate VoterId {voter_id} earlier in this file (row {seen_in_file[voter_id]})",
-                )
-            )
+            # Code only — earlier row number is in row_number of the first occurrence.
+            prepared.append((offset, payload_row, voter_id, REASON_DUPLICATE))
             continue
         seen_in_file[voter_id] = offset
         file_ids.append(voter_id)
@@ -143,29 +138,23 @@ def _classify_update(
     parsed, err = validate_write(merged)
     if err:
         return (
-            VoterImportRow(
+            _minimal_error_row(
                 batch_id=batch_id,
-                row_number=offset,
+                offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
-                invalid_reason=err,
-                payload_json=encode(payload_row),
-                before_json=encode(before),
-                before_revision=before_revision,
+                reason_code=REASON_INVALID_FIELD,
             ),
             CLASS_INVALID,
         )
     if parsed is None:
         return (
-            VoterImportRow(
+            _minimal_error_row(
                 batch_id=batch_id,
-                row_number=offset,
+                offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
-                invalid_reason="Validation failed",
-                payload_json=encode(payload_row),
-                before_json=encode(before),
-                before_revision=before_revision,
+                reason_code=REASON_VALIDATION,
             ),
             CLASS_INVALID,
         )
@@ -209,14 +198,14 @@ def _classify_row(
     clear_blanks: bool,
     payloads_for_scope: list[dict[str, Any]],
 ) -> tuple[VoterImportRow, str]:
-    if early_error and voter_id and "Duplicate VoterId" in early_error:
+    if early_error and voter_id and early_error == REASON_DUPLICATE:
         return (
             _minimal_error_row(
                 batch_id=batch.id,
                 offset=offset,
                 classification=CLASS_DUPLICATE,
                 voter_id=voter_id,
-                invalid_reason=early_error,
+                reason_code=REASON_DUPLICATE,
             ),
             CLASS_DUPLICATE,
         )
@@ -227,7 +216,7 @@ def _classify_row(
                 offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
-                invalid_reason=early_error,
+                reason_code=early_error,
             ),
             CLASS_INVALID,
         )
@@ -238,7 +227,7 @@ def _classify_row(
                 offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=None,
-                invalid_reason=early_error or "VoterId is required",
+                reason_code=early_error or REASON_VOTER_REQUIRED,
             ),
             CLASS_INVALID,
         )
@@ -247,24 +236,18 @@ def _classify_row(
         # Match get_active(): soft-/hard-deleted look like not found to non-reviewers.
         if existing is None or existing.deleted_at is not None:
             if existing is None:
-                manager_reason = f"VoterId {voter_id} not found for partial update"
+                code = REASON_NOT_FOUND
             elif existing.hard_deleted_at is not None or is_unrecoverable_soft_delete(existing):
-                manager_reason = (
-                    f"VoterId {voter_id} belongs to a permanently deleted record "
-                    "and cannot be updated"
-                )
+                code = REASON_HARD_DELETED
             else:
-                manager_reason = (
-                    f"VoterId {voter_id} is soft-deleted; use a Full import with "
-                    "restore-deleted opt-in to revive it"
-                )
+                code = REASON_SOFT_DELETED
             return (
                 _minimal_error_row(
                     batch_id=batch.id,
                     offset=offset,
                     classification=CLASS_INVALID,
                     voter_id=voter_id,
-                    invalid_reason=manager_reason,
+                    reason_code=code,
                 ),
                 CLASS_INVALID,
             )
@@ -300,10 +283,7 @@ def _classify_row(
                 offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
-                invalid_reason=(
-                    f"VoterId {voter_id} was permanently deleted (hard-delete / retention) "
-                    "and cannot be re-imported until the tombstone is removed"
-                ),
+                reason_code=REASON_HARD_DELETED,
             ),
             CLASS_INVALID,
         )
@@ -315,10 +295,7 @@ def _classify_row(
                 offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
-                invalid_reason=(
-                    f"VoterId {voter_id} belongs to a deleted record whose details were "
-                    "removed and cannot be restored; permanently delete it first"
-                ),
+                reason_code=REASON_UNRESTORABLE,
             ),
             CLASS_INVALID,
         )
@@ -336,7 +313,7 @@ def _classify_row(
                     offset=offset,
                     classification=CLASS_INVALID,
                     voter_id=voter_id,
-                    invalid_reason=err,
+                    reason_code=REASON_INVALID_FIELD,
                 ),
                 CLASS_INVALID,
             )
@@ -347,7 +324,7 @@ def _classify_row(
                     offset=offset,
                     classification=CLASS_INVALID,
                     voter_id=voter_id,
-                    invalid_reason="Validation failed",
+                    reason_code=REASON_VALIDATION,
                 ),
                 CLASS_INVALID,
             )
@@ -364,7 +341,7 @@ def _classify_row(
                 before_json=encode({"voter_id": voter_id, "revision": existing.revision}),
                 diff_json=None,
                 before_revision=existing.revision,
-                invalid_reason="Soft-deleted voter; restore requires approver opt-in",
+                invalid_reason=REASON_SOFT_DELETED,
             ),
             CLASS_DELETED_EXISTING,
         )
@@ -372,25 +349,23 @@ def _classify_row(
     parsed, err = validate_write(payload_row)
     if err:
         return (
-            VoterImportRow(
+            _minimal_error_row(
                 batch_id=batch.id,
-                row_number=offset,
+                offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
-                invalid_reason=err,
-                payload_json=encode(payload_row),
+                reason_code=REASON_INVALID_FIELD,
             ),
             CLASS_INVALID,
         )
     if parsed is None:
         return (
-            VoterImportRow(
+            _minimal_error_row(
                 batch_id=batch.id,
-                row_number=offset,
+                offset=offset,
                 classification=CLASS_INVALID,
                 voter_id=voter_id,
-                invalid_reason="Validation failed",
-                payload_json=encode(payload_row),
+                reason_code=REASON_VALIDATION,
             ),
             CLASS_INVALID,
         )
@@ -460,7 +435,7 @@ def _add_missing_rows(
                     payload_json=encode({}),
                     before_json=encode({"deleted_at": None}),
                     before_revision=voter.revision,
-                    invalid_reason="Present in confirmed scope but missing from import file",
+                    invalid_reason=REASON_MISSING_FROM_SCOPE,
                 )
             )
             counts[CLASS_MISSING] += 1
@@ -624,27 +599,44 @@ def stage_import(
         rev_pool = allocate_revisions_short(db, _count_commit_revisions(rows_for_rev, batch))
         # allocate_revisions_short commits; re-attach batch for the apply transaction.
         db.refresh(batch)
+        stamp = now()
         try:
+            # CAS APPROVED → COMMITTED before apply (same as commit_batch).
+            transition_batch(
+                db,
+                batch.id,
+                from_status=STATUS_APPROVED,
+                values={
+                    "status": STATUS_COMMITTED,
+                    "committed_at": stamp,
+                    "committed_by": user.id,
+                    "reviewed_by": user.id,
+                    "reviewed_at": stamp,
+                },
+                conflict_message="Auto-commit race",
+            )
+            db.refresh(batch)
             apply_commit_rows(db, batch, actor=user, revisions=rev_pool)
-            batch.status = STATUS_COMMITTED
-            batch.committed_at = now()
-            batch.committed_by = user.id
-            batch.reviewed_by = user.id
-            batch.reviewed_at = batch.committed_at
             audit("auto_commit", user, batch)
         except Exception as exc:
             db.rollback()
-            # Do not leave an orphan approved batch after a failed apply.
+            # Do not leave an orphan approved/committed batch after a failed apply.
             try:
+                from_status = STATUS_COMMITTED
+                batch_now = db.get(VoterImportBatch, batch.id)
+                if batch_now is not None and batch_now.status == STATUS_APPROVED:
+                    from_status = STATUS_APPROVED
                 transition_batch(
                     db,
                     batch.id,
-                    from_status=STATUS_APPROVED,
+                    from_status=from_status,
                     values={
                         "status": STATUS_PENDING,
                         "review_note": f"Auto-commit failed: {type(exc).__name__}",
                         "reviewed_by": None,
                         "reviewed_at": None,
+                        "committed_at": None,
+                        "committed_by": None,
                     },
                     conflict_message="Auto-commit recovery race",
                 )

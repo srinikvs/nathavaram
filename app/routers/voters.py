@@ -287,13 +287,7 @@ def _stage_api_import(
                     message=row.invalid_reason or row.classification,
                 ).model_dump()
             )
-        if batch.status == import_svc.STATUS_COMMITTED:
-            return ImportReport(
-                rows_read=batch.total_rows,
-                imported=imported,
-                skipped=skipped,
-                errors=[ImportErrorItem(**e) for e in errors],
-            )
+        # Approval-on path always stages (never auto-commits); approval-off uses impex below.
         return JSONResponse(
             {
                 "status": batch.status,

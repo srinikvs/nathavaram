@@ -125,6 +125,63 @@ def scrub_change_requests_for_voters(
     return len(rows)
 
 
+def _hash_or_clear_filename(filename: str | None, hash_salt: str | None) -> str:
+    name = (filename or "upload").strip() or "upload"
+    if hash_salt:
+        digest = hash_voter_id_for_retention(name, hash_salt)
+        return f"scrubbed-{digest[2:10]}.csv" if digest.startswith("h:") else "scrubbed.csv"
+    return "scrubbed.csv"
+
+
+def _scrub_rollback_skipped_json(
+    raw: str | None, *, hash_salt: str | None
+) -> str | None:
+    """Clear or hash any voter_id values inside rollback_skipped_json."""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, list):
+        return None
+    from app.services.voter_imports.constants import truncate_voter_id
+
+    cleaned: list[dict] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        vid = item.get("voter_id")
+        if isinstance(vid, str) and vid and not vid.startswith(HASHED_VOTER_ID_PREFIX):
+            if hash_salt:
+                vid = hash_voter_id_for_retention(vid, hash_salt)
+            else:
+                vid = truncate_voter_id(vid)
+        entry = {k: v for k, v in item.items() if k != "voter_id"}
+        entry["voter_id"] = vid
+        # Prefer reason codes; drop free-text that might embed EPICs.
+        if "reason" in entry and isinstance(entry["reason"], str):
+            entry["reason"] = entry["reason"].split(":")[0].strip()[:64]
+        cleaned.append(entry)
+    return json.dumps(cleaned, ensure_ascii=False, sort_keys=True) if cleaned else None
+
+
+def _scrub_import_row_fields(
+    row: VoterImportRow, *, scrubbed: str, hash_salt: str | None, clear_reason: bool = True
+) -> None:
+    row.payload_json = scrubbed
+    row.before_json = scrubbed
+    row.diff_json = scrubbed
+    if clear_reason:
+        row.invalid_reason = None
+    if (
+        hash_salt
+        and row.voter_id
+        and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
+    ):
+        row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+
+
 def scrub_import_rows_for_voters(
     db: Session, voter_ids: list[str], *, hash_salt: str | None = None
 ) -> int:
@@ -136,13 +193,12 @@ def scrub_import_rows_for_voters(
     For rows on a committed batch, append a ``rollback_skipped`` entry so rollback
     does not silently drop them.
     """
-    import json
-
     from app.services.voter_imports.constants import (
+        REASON_VOTER_DELETED,
         ROW_SKIPPED,
         STATUS_COMMITTED,
         STATUS_PARTIALLY_ROLLED_BACK,
-        VOTER_DELETED_REASON,
+        truncate_voter_id,
     )
 
     ids = [normalize_voter_id(v) for v in voter_ids if v]
@@ -159,13 +215,20 @@ def scrub_import_rows_for_voters(
         )
         for row in rows:
             raw_id = row.voter_id
+            display_id = (
+                hash_voter_id_for_retention(raw_id, hash_salt)
+                if hash_salt and raw_id and not str(raw_id).startswith(HASHED_VOTER_ID_PREFIX)
+                else truncate_voter_id(raw_id)
+            )
             row.payload_json = scrubbed
             row.before_json = scrubbed
             row.diff_json = scrubbed
             row.row_decision = ROW_SKIPPED
-            row.invalid_reason = VOTER_DELETED_REASON
+            row.invalid_reason = REASON_VOTER_DELETED
             if hash_salt and row.voter_id and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX):
                 row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+            else:
+                row.voter_id = truncate_voter_id(row.voter_id)
             batch = touched_batches.get(row.batch_id)
             if batch is None:
                 batch = db.get(VoterImportBatch, row.batch_id)
@@ -185,8 +248,8 @@ def scrub_import_rows_for_voters(
                         skipped = []
                 skipped.append(
                     {
-                        "voter_id": raw_id,
-                        "reason": VOTER_DELETED_REASON,
+                        "voter_id": display_id,
+                        "reason": REASON_VOTER_DELETED,
                         "row_id": row.id,
                     }
                 )
@@ -382,28 +445,36 @@ def scrub_expired_import_batches(
                     payload = _decode(row.payload_json)
                 except ServiceError:
                     payload = {}
-                if is_scrubbed_payload(payload):
-                    # Still hash EPICs on already-scrubbed rows when salt is set.
-                    if (
-                        hash_salt
-                        and row.voter_id
-                        and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
-                    ):
-                        row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
-                        touched = True
-                    continue
-                row.payload_json = scrubbed
-                row.before_json = scrubbed
-                row.diff_json = scrubbed
-                row.invalid_reason = None
+                already = is_scrubbed_payload(payload)
+                # Always clear/hash invalid_reason and EPIC — including already-scrubbed rows.
+                if row.invalid_reason is not None:
+                    row.invalid_reason = None
+                    touched = True
                 if (
                     hash_salt
                     and row.voter_id
                     and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
                 ):
                     row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+                    touched = True
+                if already:
+                    continue
+                row.payload_json = scrubbed
+                row.before_json = scrubbed
+                row.diff_json = scrubbed
                 touched = True
                 batch_scrubbed += 1
+            # Always scrub batch-level fields that may hold EPICs / filenames.
+            cleaned_skipped = _scrub_rollback_skipped_json(
+                batch.rollback_skipped_json, hash_salt=hash_salt
+            )
+            if cleaned_skipped != batch.rollback_skipped_json:
+                batch.rollback_skipped_json = cleaned_skipped
+                touched = True
+            new_name = _hash_or_clear_filename(batch.filename, hash_salt)
+            if batch.filename != new_name:
+                batch.filename = new_name
+                touched = True
             if touched:
                 batch.review_note = None
                 batch.retention_scrubbed = True
@@ -501,6 +572,7 @@ def expire_stale_import_batches(
                 row.payload_json = scrubbed
                 row.before_json = scrubbed
                 row.diff_json = scrubbed
+                row.invalid_reason = None
                 # After retention, hash EPICs as well (not only deleted voters).
                 if (
                     hash_salt
@@ -509,6 +581,10 @@ def expire_stale_import_batches(
                 ):
                     row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
                 count += 1
+            batch.rollback_skipped_json = _scrub_rollback_skipped_json(
+                batch.rollback_skipped_json, hash_salt=hash_salt
+            )
+            batch.filename = _hash_or_clear_filename(batch.filename, hash_salt)
             audit.info(
                 "import_audit action=expire actor_id=%s batch_id=%s prior_status=%s",
                 SYSTEM_REVIEWER_ID,

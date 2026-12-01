@@ -1,8 +1,8 @@
-"""Widen import status and retention-hashed voter_id columns.
+"""Widen change-request voter_id for retention hashes.
 
-``partially_rolled_back`` (21) overflowed ``voter_import_batches.status`` String(16).
-Retention hashes are ``h:`` + 32 hex (34) and overflowed String(32) on import rows and
-change-request ``voter_id``.
+Import tables are created wide in ``0015`` (status String(32), voter_id String(64)).
+This revision only widens ``voter_change_requests.voter_id`` from 32 to 64 so retention
+``h:`` + 32-hex digests fit. Downgrade aborts (never truncates) if any value exceeds 32.
 
 Revision ID: 0016_import_column_widths
 Revises: 0015_voter_imports
@@ -24,8 +24,6 @@ depends_on: Union[str, Sequence[str], None] = None
 
 _ALLOWED_LEN_CHECKS = {
     ("voter_change_requests", "voter_id"),
-    ("voter_import_rows", "voter_id"),
-    ("voter_import_batches", "status"),
 }
 
 
@@ -39,20 +37,6 @@ def _max_len(conn, table: str, column: str) -> int:
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("voter_import_batches") as batch:
-        batch.alter_column(
-            "status",
-            existing_type=sa.String(length=16),
-            type_=sa.String(length=32),
-            existing_nullable=False,
-        )
-    with op.batch_alter_table("voter_import_rows") as batch:
-        batch.alter_column(
-            "voter_id",
-            existing_type=sa.String(length=32),
-            type_=sa.String(length=64),
-            existing_nullable=True,
-        )
     with op.batch_alter_table("voter_change_requests") as batch:
         batch.alter_column(
             "voter_id",
@@ -64,36 +48,16 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     conn = op.get_bind()
-    checks = (
-        ("voter_change_requests", "voter_id", 32),
-        ("voter_import_rows", "voter_id", 32),
-        ("voter_import_batches", "status", 16),
-    )
-    for table, column, width in checks:
-        longest = _max_len(conn, table, column)
-        if longest > width:
-            raise RuntimeError(
-                f"Cannot downgrade 0016: {table}.{column} has value(s) of length "
-                f"{longest}, which exceeds String({width}). Never truncating."
-            )
+    longest = _max_len(conn, "voter_change_requests", "voter_id")
+    if longest > 32:
+        raise RuntimeError(
+            f"Cannot downgrade 0016: voter_change_requests.voter_id has value(s) of length "
+            f"{longest}, which exceeds String(32). Never truncating."
+        )
     with op.batch_alter_table("voter_change_requests") as batch:
         batch.alter_column(
             "voter_id",
             existing_type=sa.String(length=64),
             type_=sa.String(length=32),
             existing_nullable=True,
-        )
-    with op.batch_alter_table("voter_import_rows") as batch:
-        batch.alter_column(
-            "voter_id",
-            existing_type=sa.String(length=64),
-            type_=sa.String(length=32),
-            existing_nullable=True,
-        )
-    with op.batch_alter_table("voter_import_batches") as batch:
-        batch.alter_column(
-            "status",
-            existing_type=sa.String(length=32),
-            type_=sa.String(length=16),
-            existing_nullable=False,
         )

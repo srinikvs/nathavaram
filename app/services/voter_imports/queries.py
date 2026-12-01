@@ -49,7 +49,8 @@ def ensure_can_view(batch: VoterImportBatch, user: User) -> None:
         return
     if batch.submitted_by == user.id:
         return
-    raise ServiceError("Not allowed to view this import", 403)
+    # 404 (not 403) so existence of others' batches is not an oracle.
+    raise ServiceError("Import batch not found", 404)
 
 
 def ensure_can_review(user: User, batch: VoterImportBatch) -> None:

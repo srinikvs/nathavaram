@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 
 import pytest
 
 from tests.csrf_helpers import install_csrf_bearer_isolation
+
+_CSRF_TOKEN_RE = re.compile(r'name="csrf_token" value="([0-9a-f]+)"')
 
 
 @pytest.fixture
@@ -87,9 +90,7 @@ def make_user(
 
 
 def csrf_from_page(html: str) -> str:
-    import re
-
-    match = re.search(r'name="csrf_token" value="([0-9a-f]+)"', html)
+    match = _CSRF_TOKEN_RE.search(html)
     assert match, "page has no csrf_token field"
     return match.group(1)
 

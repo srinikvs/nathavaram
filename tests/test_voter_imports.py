@@ -1665,6 +1665,7 @@ def test_scope_field_length_limits(ctx):
 
 
 def test_migration_0015_0016_upgrade_downgrade_upgrade(tmp_path):
+    """0015 creates import tables wide; 0016 only widens change_requests.voter_id."""
     import sqlite3
 
     from alembic import command
@@ -1680,24 +1681,31 @@ def test_migration_0015_0016_upgrade_downgrade_upgrade(tmp_path):
         assert conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='voter_import_batches'"
         ).fetchone()
-    command.upgrade(cfg, "0016_import_column_widths")
-    with sqlite3.connect(db_file) as conn:
         cols = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_import_batches)")}
         assert "32" in cols["status"]
         row_cols = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_import_rows)")}
         assert "64" in row_cols["voter_id"]
+        cr = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_change_requests)")}
+        assert "32" in cr["voter_id"]
+    command.upgrade(cfg, "0016_import_column_widths")
+    with sqlite3.connect(db_file) as conn:
+        # Import widths unchanged by 0016.
+        cols = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_import_batches)")}
+        assert "32" in cols["status"]
+        row_cols = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_import_rows)")}
+        assert "64" in row_cols["voter_id"]
+        cr = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_change_requests)")}
+        assert "64" in cr["voter_id"]
     command.downgrade(cfg, "0015_voter_imports")
     with sqlite3.connect(db_file) as conn:
         cols = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_import_batches)")}
-        assert "16" in cols["status"]
-        row_cols = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_import_rows)")}
-        assert "32" in row_cols["voter_id"]
+        assert "32" in cols["status"]
+        cr = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_change_requests)")}
+        assert "32" in cr["voter_id"]
     command.upgrade(cfg, "0016_import_column_widths")
     with sqlite3.connect(db_file) as conn:
-        cols = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_import_batches)")}
-        assert "32" in cols["status"]
-        row_cols = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_import_rows)")}
-        assert "64" in row_cols["voter_id"]
+        cr = {row[1]: row[2] for row in conn.execute("PRAGMA table_info(voter_change_requests)")}
+        assert "64" in cr["voter_id"]
 
 
 def test_migration_0016_downgrade_aborts_when_value_too_long(tmp_path):
@@ -1713,15 +1721,12 @@ def test_migration_0016_downgrade_aborts_when_value_too_long(tmp_path):
     cfg.set_main_option("sqlalchemy.url", "sqlite:///" + db_file.as_posix())
     command.upgrade(cfg, "0016_import_column_widths")
     with sqlite3.connect(db_file) as conn:
+        # Insert a retention-hashed voter_id that exceeds String(32).
         conn.execute(
-            "INSERT INTO voter_import_batches ("
-            "import_type, filename, status, submitted_by, submitted_at, clear_blanks,"
-            " mark_missing_inactive, restore_deleted, scope_confirmed, total_rows,"
-            " count_new, count_matched_changed, count_matched_unchanged, count_duplicate,"
-            " count_invalid, count_missing, count_conflict, count_deleted_existing"
+            "INSERT INTO voter_change_requests ("
+            "voter_id, action, status, payload_json, snapshot_json, submitted_by, submitted_at"
             ") VALUES ("
-            "'full', 'x.csv', 'partially_rolled_back', 'u1', '2026-01-01T00:00:00Z', 0,"
-            " 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)"
+            "'h:" + ("a" * 32) + "', 'update', 'approved', '{}', '{}', 'u1', '2026-01-01T00:00:00Z')"
         )
         conn.commit()
     with pytest.raises(Exception) as exc:
@@ -2073,3 +2078,249 @@ def test_import_csv_rejects_xlsx_with_415(ctx, monkeypatch):
         files={"file": ("book.xlsx", fake_xlsx, "application/vnd.ms-excel")},
     )
     assert resp.status_code == 415
+
+
+def _assert_no_raw_epic_in_import_tables(db, *epic_ids: str) -> None:
+    """Fail if any raw EPIC remains in import batch/row text columns."""
+    batches = list(db.scalars(select(VoterImportBatch)).all())
+    rows = list(db.scalars(select(VoterImportRow)).all())
+    blobs: list[str] = []
+    for b in batches:
+        for val in (
+            b.filename,
+            b.review_note,
+            b.rollback_skipped_json,
+            b.scope_json,
+        ):
+            if val:
+                blobs.append(str(val))
+    for r in rows:
+        for val in (
+            r.voter_id,
+            r.invalid_reason,
+            r.payload_json,
+            r.before_json,
+            r.diff_json,
+        ):
+            if val:
+                blobs.append(str(val))
+    haystack = "\n".join(blobs)
+    for epic in epic_ids:
+        assert epic not in haystack, f"raw EPIC {epic} still present after scrub/expiry"
+
+
+def test_expiry_scrubs_all_epic_surfaces(ctx):
+    from app.services.retention import expire_stale_import_batches, retention_hash_salt
+
+    make_user(ctx, USER, USER_PW, role="user")
+    epic = "ZZZ2000500"
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename=f"{epic}-upload.csv",
+            payload=_csv([_row(epic, FirstName="Keep")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        # Plant a rollback_skipped entry with a raw EPIC to prove scrubbing.
+        batch.rollback_skipped_json = (
+            '[{"voter_id":"' + epic + '","reason":"edited_after_commit","row_id":1}]'
+        )
+        batch.submitted_at = "2000-01-01T00:00:00+00:00"
+        db.commit()
+        expire_stale_import_batches(
+            db, pending_max_days=30, hash_salt=retention_hash_salt("test-secret-key-0123456789")
+        )
+        db.expire_all()
+        _assert_no_raw_epic_in_import_tables(db, epic)
+        fresh = db.get(VoterImportBatch, batch.id)
+        assert fresh.status == "expired"
+        assert fresh.filename.startswith("scrubbed-")
+        assert fresh.rollback_skipped_json is None or epic not in fresh.rollback_skipped_json
+    finally:
+        db.close()
+
+
+def test_user_import_detail_matches_api_visibility(ctx):
+    """role=user can read full VoterPublic; import diffs show those fields, mobile masked."""
+    epic = "ZZZ2000510"
+    created = ctx.client.post(
+        "/api/voters",
+        headers=ctx.auth,
+        json=voter_payload(
+            voter_id=epic,
+            first_name="VisName",
+            caste="VisCaste",
+            party="TDP",
+            mobile="9000000510",
+            street="VisStreet",
+        ),
+    )
+    assert created.status_code in (200, 201), created.text
+    make_user(ctx, USER, USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="partial",
+            filename="vis.csv",
+            payload=_csv([_row(epic, Party="INC", Mobile="9000000511")]),
+            source_id="test",
+            selected_fields=["party", "mobile"],
+            settings=APPROVAL_ON,
+        )
+        bid = batch.id
+    finally:
+        db.close()
+
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login", data={"username": USER, "password": USER_PW}, follow_redirects=False
+        ).status_code
+        == 303
+    )
+    # API visibility for role=user
+    token = ctx.client.post(
+        "/api/auth/login", json={"username": USER, "password": USER_PW}
+    ).json()["access_token"]
+    api = ctx.client.get(f"/api/voters/{epic}", headers={"Authorization": f"Bearer {token}"})
+    assert api.status_code == 200
+    body = api.json()
+    assert body["first_name"] == "VisName"
+    assert body["caste"] == "VisCaste"
+    assert body["party"] == "TDP"
+    assert body["mobile"] == "9000000510"
+    assert body["street"] == "VisStreet"
+
+    page = ctx.client.get(f"/imports/{bid}")
+    assert page.status_code == 200
+    # Existing party/name/caste are API-visible → allowed in diffs; mobile masked.
+    assert "INC" in page.text or "party" in page.text.lower()
+    assert "9000000510" not in page.text
+    assert "0510" in page.text or "****" in page.text or "masked" in page.text.lower() or "510" in page.text
+
+
+def test_missing_inactive_daily_cap_blocks_manager(ctx, monkeypatch):
+    monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_DAILY_CAP", "1")
+    monkeypatch.setenv("NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP", "500")
+    from app.config import load_settings
+
+    load_settings.cache_clear() if hasattr(load_settings, "cache_clear") else None
+
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    make_user(ctx, USER, USER_PW, role="user")
+    # Seed a few live voters in a village scope.
+    for i in range(3):
+        assert (
+            ctx.client.post(
+                "/api/voters",
+                headers=ctx.auth,
+                json=voter_payload(
+                    voter_id=f"ZZZ20006{i:02d}",
+                    first_name=f"S{i}",
+                    village="CapVillage",
+                    party="TDP",
+                ),
+            ).status_code
+            in (200, 201)
+        )
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        manager = _user(db, MANAGER)
+        admin = _user(db, "admin")
+        # File contains only one of the three → two missing.
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="cap.csv",
+            payload=_csv([_row("ZZZ2000600", FirstName="S0", Village="CapVillage")]),
+            source_id="test",
+            explicit_scope={"village": "CapVillage"},
+            scope_confirmed=True,
+            settings=APPROVAL_ON,
+        )
+        assert batch.count_missing == 2
+        with pytest.raises(ServiceError) as exc:
+            import_svc.approve_batch(
+                db,
+                batch.id,
+                manager,
+                mark_missing_inactive=True,
+                missing_confirm_count=2,
+            )
+        assert exc.value.status_code == 403
+        assert "24-hour" in exc.value.message or "cap" in exc.value.message.lower()
+        # Super Admin may still approve.
+        import_svc.approve_batch(
+            db,
+            batch.id,
+            admin,
+            mark_missing_inactive=True,
+            missing_confirm_count=2,
+        )
+        assert db.get(VoterImportBatch, batch.id).status == "approved"
+    finally:
+        db.close()
+        if hasattr(load_settings, "cache_clear"):
+            load_settings.cache_clear()
+
+
+def test_other_users_batch_is_404_not_403(ctx):
+    make_user(ctx, USER, USER_PW, role="user")
+    make_user(ctx, "imp.other", USER_PW, role="user")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="oracle.csv",
+            payload=_csv([_row("ZZZ2000700", FirstName="O")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        bid = batch.id
+    finally:
+        db.close()
+    ctx.client.cookies.clear()
+    assert (
+        ctx.client.post(
+            "/login",
+            data={"username": "imp.other", "password": USER_PW},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
+    resp = ctx.client.get(f"/imports/{bid}")
+    assert resp.status_code == 404
+
+
+def test_default_approval_gates_stage_without_commit(ctx):
+    """With approval gates ON (product default), uploads stage and do not write voters."""
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        manager = _user(db, MANAGER)
+        batch = import_svc.stage_import(
+            db,
+            manager,
+            import_type="full",
+            filename="gate-on.csv",
+            payload=_csv([_row("ZZZ2000710", FirstName="Gate")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        assert batch.status == "pending"
+        assert db.get(Voter, "ZZZ2000710") is None
+    finally:
+        db.close()

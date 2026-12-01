@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -12,6 +13,8 @@ from jwt import InvalidTokenError
 
 from app.config import Settings
 from app.models import User
+
+_EPIC_IN_FLASH = re.compile(r"\b[A-Z]{3}\d{7,}\b")
 
 
 def hash_password(password: str, rounds: int) -> str:
@@ -71,14 +74,12 @@ def csrf_matches(session_token: str, supplied: str | None, settings: Settings) -
 
 
 def _scrub_flash_voter_ids(message: str) -> str:
-    """Keep EPIC-like tokens out of flash cookies."""
-    import re
-
-    return re.sub(r"\b[A-Z]{3}\d{7,}\b", "[voter]", message)
+    """Defense-in-depth: strip EPIC-like tokens. Flash is signed, not encrypted."""
+    return _EPIC_IN_FLASH.sub("[voter]", message)
 
 
 def sign_flash_message(message: str, settings: Settings) -> str:
-    """HMAC-signed flash payload (no VoterIds)."""
+    """HMAC-signed flash payload (signed, not encrypted; no VoterIds)."""
     body = _scrub_flash_voter_ids(message)[:500]
     digest = hmac.new(
         settings.secret_key.encode("utf-8"),

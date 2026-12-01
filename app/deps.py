@@ -64,35 +64,16 @@ def _bearer_credentials(request: Request) -> str | None:
     return None
 
 
-def _valid_bearer_no_session(request: Request) -> bool:
-    """True when auth is a valid active bearer and no session cookie is present.
+def _bearer_without_session(request: Request) -> bool:
+    """True when a Bearer token is present and there is no session cookie.
 
-    Reuses ``resolve_user`` rules: token must decode, user must exist and be active,
-    and ``tv`` must match ``token_version``.
+    With no session cookie, CSRF is not relevant — leave auth to ``resolve_user``.
+    Do not open a DB session or re-decode the token here.
     """
     settings = request.app.state.settings
     if request.cookies.get(settings.cookie_name):
         return False
-    token = _bearer_credentials(request)
-    if not token:
-        return False
-    try:
-        payload = decode_access_token(token, settings)
-    except InvalidTokenError:
-        return False
-    from app.database import SessionLocal
-
-    db = SessionLocal()
-    try:
-        user = db.get(User, str(payload.get("sub", "")))
-        if user is None or not user.is_active:
-            return False
-        claim = payload.get("tv")
-        if not isinstance(claim, int) or isinstance(claim, bool) or claim != user.token_version:
-            return False
-        return True
-    finally:
-        db.close()
+    return bool(_bearer_credentials(request))
 
 
 def import_body_too_large(request: Request) -> bool:
@@ -127,7 +108,7 @@ async def csrf_guard(request: Request) -> None:
         return
     if import_body_too_large(request):
         raise HTTPException(status_code=413, detail="Upload larger than 5 MB")
-    if _valid_bearer_no_session(request):
+    if _bearer_without_session(request):
         return
     settings = request.app.state.settings
     session_token = request.cookies.get(settings.cookie_name)

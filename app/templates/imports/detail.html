@@ -4,7 +4,7 @@
 <div class="page-head">
   <div>
     <h1>Import #{{ batch.id }}</h1>
-    <p class="lede">{{ batch.import_type|capitalize }} · <span translate="no">{{ batch.filename }}</span> · {{ batch.status }}</p>
+    <p class="lede">{{ batch.import_type|capitalize }} · <span translate="no">{{ batch.filename }}</span> · {{ batch.status }}{% if expires_on %} · Expires on {{ expires_on }}{% endif %}</p>
   </div>
   <div class="actions">
     <a class="button ghost" href="/imports">All imports</a>
@@ -54,12 +54,12 @@
 {% if scrubbed %}
 <p class="banner bad" role="alert">This batch was scrubbed by retention and cannot be rolled back.</p>
 {% endif %}
-{% if rollback_skipped %}
+{% if rollback_skipped_count %}
 <section class="report-block">
-  <h2>Rollback skipped rows</h2>
+  <h2>Rollback skipped ({{ rollback_skipped_count }})</h2>
   <ul>
     {% for item in rollback_skipped %}
-    <li translate="no">{{ item.voter_id }} — {{ item.reason }}</li>
+    <li>{% if is_reviewer and item.voter_id %}<span translate="no">{{ item.voter_id }}</span> — {% endif %}{{ item.reason }}</li>
     {% endfor %}
   </ul>
 </section>
@@ -119,7 +119,7 @@
 {% endif %}
 
 <section class="report-block">
-  <h2>Rows (first 500)</h2>
+  <h2>Rows ({{ row_total }} total · page {{ row_page }} of {{ row_pages }})</h2>
   <table>
     <thead>
       <tr>
@@ -161,5 +161,11 @@
       {% endfor %}
     </tbody>
   </table>
+  {% if row_pages > 1 %}
+  <p class="actions">
+    {% if row_page > 1 %}<a class="button ghost" href="/imports/{{ batch.id }}?row_page={{ row_page - 1 }}">Previous rows</a>{% endif %}
+    {% if row_page < row_pages %}<a class="button ghost" href="/imports/{{ batch.id }}?row_page={{ row_page + 1 }}">Next rows</a>{% endif %}
+  </p>
+  {% endif %}
 </section>
 {% endblock %}

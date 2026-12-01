@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.config import load_settings
@@ -26,6 +26,20 @@ from app.services.voter_imports.constants import (
     NOT_APPROVED,
     NOT_COMMITTED,
     NOT_PENDING,
+    REASON_ALREADY_ACTIVE,
+    REASON_ALREADY_EXISTS,
+    REASON_ALREADY_EXISTS_DELETED,
+    REASON_CHANGED_SINCE_STAGING,
+    REASON_EDITED_AFTER_COMMIT,
+    REASON_EXPECTED_SOFT_DELETED,
+    REASON_MISSING_INACTIVE_SKIPPED,
+    REASON_MISSING_OR_INACTIVE,
+    REASON_RESTORE_NOT_OPTED,
+    REASON_REVISION_RACE,
+    REASON_SOFT_DELETE_RACE,
+    REASON_UNRESTORABLE,
+    REASON_VOTER_GONE,
+    REASON_VOTER_REQUIRED,
     REVIEW_NOTE_MAX,
     ROW_APPROVED,
     ROW_CONFLICT,
@@ -39,6 +53,7 @@ from app.services.voter_imports.constants import (
     STATUS_PENDING,
     STATUS_REJECTED,
     STATUS_ROLLED_BACK,
+    truncate_voter_id,
 )
 from app.services.voter_imports.queries import ensure_can_review, get_batch
 from app.services.voter_imports.util import (
@@ -50,6 +65,17 @@ from app.services.voter_imports.util import (
     load_voters_by_ids,
     now,
 )
+
+
+def _skip_entry(voter_id: str | None, reason: str, *, row_id: int | None = None) -> dict[str, Any]:
+    """Rollback-skipped record: truncated id + reason code only (no raw EPIC)."""
+    entry: dict[str, Any] = {
+        "voter_id": truncate_voter_id(voter_id),
+        "reason": reason,
+    }
+    if row_id is not None:
+        entry["row_id"] = row_id
+    return entry
 
 
 def _auto_approve_rows(db: Session, batch: VoterImportBatch) -> None:
@@ -176,7 +202,9 @@ def approve_batch(
                 "missing_confirm_count",
             )
         settings = load_settings()
-        # cap = min(configured, max(1, ceil(10% of scope))); configured 0 => Super Admin only.
+        # Per-approve cap = min(configured, max(1, ceil(10% of valid scoped rows))).
+        # Valid scoped = live voters represented by this batch (excludes invalid/duplicate).
+        # Configured 0 => Super Admin only.
         configured = int(getattr(settings, "import_missing_inactive_cap", 500))
         if configured < 0:
             configured = 0
@@ -188,13 +216,49 @@ def approve_batch(
                     "mark_missing_inactive",
                 )
         else:
-            scope_size = max(batch.total_rows + batch.count_missing, 1)
+            scope_size = max(
+                (batch.count_new or 0)
+                + (batch.count_matched_changed or 0)
+                + (batch.count_matched_unchanged or 0)
+                + (batch.count_deleted_existing or 0)
+                + (batch.count_missing or 0),
+                1,
+            )
             percent_cap = max(1, math.ceil(scope_size * 0.1))
             cap = min(configured, percent_cap)
             if batch.count_missing > cap and not is_admin(user):
                 raise ServiceError(
                     f"Marking {batch.count_missing} missing voters inactive exceeds the safety "
                     f"cap ({cap}); Super Admin only",
+                    403,
+                    "mark_missing_inactive",
+                )
+        # Rolling 24h cumulative cap for Managers (Super Admin exempt).
+        daily_cap = int(getattr(settings, "import_missing_inactive_daily_cap", 1000) or 0)
+        if daily_cap > 0 and not is_admin(user):
+            from datetime import datetime, timedelta, timezone
+
+            from app.validation import dump_dt
+
+            cutoff = dump_dt(datetime.now(timezone.utc) - timedelta(hours=24))
+            prior = int(
+                db.scalar(
+                    select(func.coalesce(func.sum(VoterImportBatch.count_missing), 0)).where(
+                        VoterImportBatch.reviewed_by == user.id,
+                        VoterImportBatch.mark_missing_inactive.is_(True),
+                        VoterImportBatch.reviewed_at >= cutoff,
+                        VoterImportBatch.status.in_(
+                            (STATUS_APPROVED, STATUS_COMMITTED, STATUS_ROLLED_BACK,
+                             STATUS_PARTIALLY_ROLLED_BACK)
+                        ),
+                    )
+                )
+                or 0
+            )
+            if prior + batch.count_missing > daily_cap:
+                raise ServiceError(
+                    f"Marking missing inactive would exceed your 24-hour cap "
+                    f"({daily_cap}; already used {prior}). Super Admin only above the cap.",
                     403,
                     "mark_missing_inactive",
                 )
@@ -357,17 +421,17 @@ def apply_commit_rows(
                 continue
             if not (batch.scope_confirmed and batch.scope_json):
                 row.row_decision = ROW_SKIPPED
-                row.invalid_reason = "Missing-inactive skipped: scope not confirmed"
+                row.invalid_reason = REASON_MISSING_INACTIVE_SKIPPED
                 continue
             voter = by_id.get(row.voter_id)
             if voter is None or voter.deleted_at is not None:
                 row.row_decision = ROW_CONFLICT
-                row.invalid_reason = "Voter missing or already inactive at commit"
+                row.invalid_reason = REASON_MISSING_OR_INACTIVE
                 conflicts += 1
                 continue
             if row.before_revision is not None and voter.revision != row.before_revision:
                 row.row_decision = ROW_CONFLICT
-                row.invalid_reason = "Voter changed since staging; re-stage or review"
+                row.invalid_reason = REASON_CHANGED_SINCE_STAGING
                 conflicts += 1
                 continue
             expected = voter.revision
@@ -385,7 +449,7 @@ def apply_commit_rows(
             )
             if result.rowcount != 1:
                 row.row_decision = ROW_CONFLICT
-                row.invalid_reason = "Voter changed since staging; re-stage or review"
+                row.invalid_reason = REASON_CHANGED_SINCE_STAGING
                 conflicts += 1
                 continue
             voter.deleted_at = stamp
@@ -401,13 +465,13 @@ def apply_commit_rows(
             existing = by_id.get(voter_id) or db.get(Voter, voter_id)
             if existing is not None and existing.deleted_at is None:
                 row.row_decision = ROW_CONFLICT
-                row.invalid_reason = "VoterId already exists at commit"
+                row.invalid_reason = REASON_ALREADY_EXISTS
                 conflicts += 1
                 continue
             if existing is not None:
                 # Soft/hard deleted should never reach NEW after classification, but guard.
                 row.row_decision = ROW_CONFLICT
-                row.invalid_reason = "VoterId already exists (deleted); re-stage as restore"
+                row.invalid_reason = REASON_ALREADY_EXISTS_DELETED
                 conflicts += 1
                 continue
             voter = _create_voter_from_payload(
@@ -424,22 +488,22 @@ def apply_commit_rows(
         if row.classification == CLASS_DELETED_EXISTING:
             if not batch.restore_deleted:
                 row.row_decision = ROW_SKIPPED
-                row.invalid_reason = "Restore-deleted not opted in"
+                row.invalid_reason = REASON_RESTORE_NOT_OPTED
                 continue
             if not row.voter_id:
                 row.row_decision = ROW_CONFLICT
-                row.invalid_reason = "Missing voter_id"
+                row.invalid_reason = REASON_VOTER_REQUIRED
                 conflicts += 1
                 continue
             voter = by_id.get(row.voter_id)
             if voter is None or voter.deleted_at is None:
                 row.row_decision = ROW_CONFLICT
-                row.invalid_reason = "Expected soft-deleted voter at commit"
+                row.invalid_reason = REASON_EXPECTED_SOFT_DELETED
                 conflicts += 1
                 continue
             if is_unrecoverable_soft_delete(voter):
                 row.row_decision = ROW_CONFLICT
-                row.invalid_reason = "Voter is unrestorable"
+                row.invalid_reason = REASON_UNRESTORABLE
                 conflicts += 1
                 continue
             clean = {k: v for k, v in payload.items() if not k.startswith("_")}
@@ -461,7 +525,7 @@ def apply_commit_rows(
             )
             if new_rev is None:
                 row.row_decision = ROW_CONFLICT
-                row.invalid_reason = "Voter changed since staging; re-stage or review"
+                row.invalid_reason = REASON_CHANGED_SINCE_STAGING
                 conflicts += 1
                 continue
             row.applied_revision = new_rev
@@ -470,13 +534,13 @@ def apply_commit_rows(
         # matched_changed
         if not row.voter_id:
             row.row_decision = ROW_CONFLICT
-            row.invalid_reason = "Missing voter_id"
+            row.invalid_reason = REASON_VOTER_REQUIRED
             conflicts += 1
             continue
         voter = by_id.get(row.voter_id)
         if voter is None or voter.deleted_at is not None:
             row.row_decision = ROW_CONFLICT
-            row.invalid_reason = "Voter missing or inactive at commit"
+            row.invalid_reason = REASON_MISSING_OR_INACTIVE
             conflicts += 1
             continue
         if not payload:
@@ -492,7 +556,7 @@ def apply_commit_rows(
         )
         if new_rev is None:
             row.row_decision = ROW_CONFLICT
-            row.invalid_reason = "Voter changed since staging; re-stage or review"
+            row.invalid_reason = REASON_CHANGED_SINCE_STAGING
             conflicts += 1
             continue
         row.applied_revision = new_rev
@@ -595,20 +659,13 @@ def rollback_batch(
                 continue
             voter = by_id.get(row.voter_id)
             if voter is None:
-                skipped.append({"voter_id": row.voter_id, "reason": "voter gone"})
+                skipped.append(_skip_entry(row.voter_id, REASON_VOTER_GONE, row_id=row.id))
                 continue
             if voter.revision != row.applied_revision:
                 skipped.append(
-                    {
-                        "voter_id": row.voter_id,
-                        "reason": "voter edited after commit",
-                        "row_id": row.id,
-                    }
+                    _skip_entry(row.voter_id, REASON_EDITED_AFTER_COMMIT, row_id=row.id)
                 )
-                row.invalid_reason = (
-                    (row.invalid_reason or "")
-                    + "; rollback skipped: voter edited after commit"
-                ).lstrip("; ")
+                row.invalid_reason = REASON_EDITED_AFTER_COMMIT
                 continue
 
             if row.classification == CLASS_NEW:
@@ -622,11 +679,9 @@ def rollback_batch(
                     )
                     if not ok:
                         skipped.append(
-                            {
-                                "voter_id": row.voter_id,
-                                "reason": "voter edited after commit",
-                                "row_id": row.id,
-                            }
+                            _skip_entry(
+                                row.voter_id, REASON_EDITED_AFTER_COMMIT, row_id=row.id
+                            )
                         )
                 continue
 
@@ -649,11 +704,9 @@ def rollback_batch(
                 )
                 if new_rev is None:
                     skipped.append(
-                        {
-                            "voter_id": row.voter_id,
-                            "reason": "voter edited after commit",
-                            "row_id": row.id,
-                        }
+                        _skip_entry(
+                            row.voter_id, REASON_EDITED_AFTER_COMMIT, row_id=row.id
+                        )
                     )
                     continue
                 ok = soft_delete_voter(
@@ -665,18 +718,18 @@ def rollback_batch(
                 )
                 if not ok:
                     skipped.append(
-                        {
-                            "voter_id": row.voter_id,
-                            "reason": "soft-delete race after restore",
-                            "row_id": row.id,
-                        }
+                        _skip_entry(
+                            row.voter_id, REASON_SOFT_DELETE_RACE, row_id=row.id
+                        )
                     )
                 continue
 
             if row.classification == CLASS_MISSING:
                 # Undelete if we soft-deleted on commit.
                 if voter.deleted_at is None:
-                    skipped.append({"voter_id": row.voter_id, "reason": "already active"})
+                    skipped.append(
+                        _skip_entry(row.voter_id, REASON_ALREADY_ACTIVE, row_id=row.id)
+                    )
                     continue
                 new_rev = _cas_update_voter(
                     db,
@@ -687,7 +740,9 @@ def rollback_batch(
                     clear_deleted=True,
                 )
                 if new_rev is None:
-                    skipped.append({"voter_id": row.voter_id, "reason": "revision race"})
+                    skipped.append(
+                        _skip_entry(row.voter_id, REASON_REVISION_RACE, row_id=row.id)
+                    )
                 continue
 
             if row.classification == CLASS_MATCHED_CHANGED:
@@ -706,11 +761,9 @@ def rollback_batch(
                 )
                 if new_rev is None:
                     skipped.append(
-                        {
-                            "voter_id": row.voter_id,
-                            "reason": "voter edited after commit",
-                            "row_id": row.id,
-                        }
+                        _skip_entry(
+                            row.voter_id, REASON_EDITED_AFTER_COMMIT, row_id=row.id
+                        )
                     )
 
         if skipped:

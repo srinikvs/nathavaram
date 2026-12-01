@@ -28,7 +28,10 @@ from app.services.impex import ImportRejected, oversize_message
 from app.services.voter_imports.constants import (
     CLASS_DELETED_EXISTING,
     CLASS_INVALID,
+    GENERIC_USER_REASON_CODES,
+    REASON_SOFT_DELETED,
     VOTER_ID_NOT_AVAILABLE,
+    reason_label,
 )
 from app.web.routes import web_user
 from app.web.templates import render
@@ -154,7 +157,13 @@ def _render_upload_error(request: Request, user, exc: Exception):
 
 
 def _mask_row_json(raw: str | None) -> str | None:
-    """Mask mobile in staging JSON for display (same phone-PII policy as voter API)."""
+    """Mask mobile in staging JSON for display.
+
+    Verified: role=user can read full ``VoterPublic`` (including caste, party, name,
+    address) via GET /api/voters/{id} and the voter list/detail pages. Import diffs
+    therefore show those existing values; only mobile is masked on display (API returns
+    full mobile to authorized roles).
+    """
     if not raw:
         return raw
     try:
@@ -175,6 +184,26 @@ def _mask_row_json(raw: str | None) -> str | None:
     return json.dumps(data, ensure_ascii=False, sort_keys=True)
 
 
+def _expires_on(batch, settings) -> str | None:
+    """ISO date string when a pending/approved batch will auto-expire, or None."""
+    if batch.status not in {"pending", "approved"}:
+        return None
+    from datetime import datetime, timedelta, timezone
+
+    from app.validation import parse_dt
+
+    days = int(getattr(settings, "import_pending_max_days", 30) or 30)
+    if days < 1:
+        return None
+    try:
+        submitted = parse_dt(batch.submitted_at)
+    except Exception:
+        return None
+    if submitted.tzinfo is None:
+        submitted = submitted.replace(tzinfo=timezone.utc)
+    return (submitted + timedelta(days=days)).date().isoformat()
+
+
 @router.get("/imports")
 def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(web_user)):
     if not can_upload_staged_import(user) and not can_review_imports(user):
@@ -188,6 +217,8 @@ def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(w
     names = _usernames(db, batches)
     page_size = 50
     pages = max(1, (total + page_size - 1) // page_size)
+    settings = request.app.state.settings
+    expiry_by_id = {b.id: _expires_on(b, settings) for b in batches}
     return render(
         request,
         "imports/list.html",
@@ -195,6 +226,7 @@ def imports_list(request: Request, db: Session = Depends(get_db), user=Depends(w
             "user": user,
             "batches": batches,
             "usernames": names,
+            "expiry_by_id": expiry_by_id,
             "status_filter": status or "",
             "page": page,
             "pages": pages,
@@ -266,6 +298,8 @@ async def import_new_submit(
 def import_detail(
     batch_id: int, request: Request, db: Session = Depends(get_db), user=Depends(web_user)
 ):
+    from sqlalchemy import func
+
     try:
         batch = import_svc.get_batch(db, batch_id)
         import_svc.ensure_can_view(batch, user)
@@ -274,43 +308,58 @@ def import_detail(
             return render(request, "404.html", {"user": user}, status_code=404)
         return _forbidden(request, user)
 
+    try:
+        row_page = max(1, int(request.query_params.get("row_page") or "1"))
+    except ValueError:
+        row_page = 1
+    row_page_size = 100
+    row_total = int(
+        db.scalar(
+            select(func.count()).select_from(VoterImportRow).where(
+                VoterImportRow.batch_id == batch.id
+            )
+        )
+        or 0
+    )
+    row_pages = max(1, (row_total + row_page_size - 1) // row_page_size)
     rows = list(
         db.scalars(
             select(VoterImportRow)
             .where(VoterImportRow.batch_id == batch.id)
             .order_by(VoterImportRow.row_number.asc(), VoterImportRow.id.asc())
-            .limit(500)
+            .offset((row_page - 1) * row_page_size)
+            .limit(row_page_size)
         ).all()
     )
     is_reviewer = can_review_imports(user)
     display_rows = []
     for row in rows:
         classification = row.classification
-        reason = row.invalid_reason
+        code = row.invalid_reason
         diff = _mask_row_json(row.diff_json)
         # Below Manager: soft-/hard-deleted / not-found look like get_active() 404.
-        if not is_reviewer and classification in {CLASS_DELETED_EXISTING, CLASS_INVALID}:
-            if classification == CLASS_DELETED_EXISTING or (
-                reason
-                and (
-                    "not found" in reason.lower()
-                    or "soft-deleted" in reason.lower()
-                    or "permanently deleted" in reason.lower()
-                    or "deleted record" in reason.lower()
-                )
-            ):
-                classification = CLASS_INVALID
-                reason = VOTER_ID_NOT_AVAILABLE
-                diff = None
+        if not is_reviewer and (
+            classification == CLASS_DELETED_EXISTING
+            or (classification == CLASS_INVALID and code in GENERIC_USER_REASON_CODES)
+            or code == REASON_SOFT_DELETED
+        ):
+            classification = CLASS_INVALID
+            reason = VOTER_ID_NOT_AVAILABLE
+            diff = None
+            voter_id = None
+        else:
+            reason = reason_label(code) if is_reviewer else (
+                VOTER_ID_NOT_AVAILABLE if code in GENERIC_USER_REASON_CODES else reason_label(code)
+            )
+            voter_id = row.voter_id if is_reviewer else (
+                None if reason == VOTER_ID_NOT_AVAILABLE else row.voter_id
+            )
         display_rows.append(
             {
                 "id": row.id,
                 "row_number": row.row_number,
                 "classification": classification,
-                "voter_id": row.voter_id if is_reviewer else (
-                    None if classification == CLASS_INVALID and reason == VOTER_ID_NOT_AVAILABLE
-                    else row.voter_id
-                ),
+                "voter_id": voter_id,
                 "invalid_reason": reason,
                 "diff_json": diff,
                 "row_decision": row.row_decision,
@@ -325,6 +374,23 @@ def import_detail(
             skipped = json.loads(batch.rollback_skipped_json)
         except Exception:
             skipped = []
+    if not isinstance(skipped, list):
+        skipped = []
+    # Submitters below Manager: counts + reason codes only (no voter IDs).
+    if not is_reviewer:
+        skipped = [
+            {"reason": item.get("reason"), "row_id": item.get("row_id")}
+            for item in skipped
+            if isinstance(item, dict)
+        ]
+    else:
+        skipped = [
+            {
+                **item,
+                "reason": reason_label(item.get("reason")) if isinstance(item, dict) else item,
+            }
+            for item in skipped
+        ]
     summary = import_svc.batch_summary(batch)
     # Non-managers must not learn soft-delete classification — fold into invalid.
     if not is_reviewer and summary.get("count_deleted_existing"):
@@ -341,12 +407,17 @@ def import_detail(
             "batch": batch,
             "summary": summary,
             "rows": display_rows,
+            "row_total": row_total,
+            "row_page": row_page,
+            "row_pages": row_pages,
             "usernames": names,
             "is_reviewer": is_reviewer,
             "can_review": is_reviewer and batch.submitted_by != user.id,
             "can_rollback": can_rollback_import(user) and not scrubbed,
             "scrubbed": scrubbed,
-            "rollback_skipped": skipped if isinstance(skipped, list) else [],
+            "rollback_skipped": skipped,
+            "rollback_skipped_count": len(skipped),
+            "expires_on": _expires_on(batch, request.app.state.settings),
             "labels": LABEL_BY_FIELD,
             "error": flash,
         },

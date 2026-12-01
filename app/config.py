@@ -96,6 +96,11 @@ class Settings(BaseSettings):
         default=20_000,
         validation_alias="NATHAVARAM_IMPORT_SCOPE_MAX_VOTERS",
     )
+    # Rolling 24h cumulative mark-missing-inactive cap per Manager (Super Admin exempt).
+    import_missing_inactive_daily_cap: int = Field(
+        default=1000,
+        validation_alias="NATHAVARAM_IMPORT_MISSING_INACTIVE_DAILY_CAP",
+    )
 
 
 def normalize_database_url(url: str) -> str:

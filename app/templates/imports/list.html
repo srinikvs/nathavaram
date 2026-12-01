@@ -32,6 +32,7 @@
       <th>Type</th>
       <th>File</th>
       <th>Status</th>
+      <th>Expires</th>
       <th>Total</th>
       <th>New</th>
       <th>Changed</th>
@@ -50,6 +51,7 @@
       <td>{{ b.import_type }}</td>
       <td translate="no">{{ b.filename }}</td>
       <td>{{ b.status }}</td>
+      <td>{% if expiry_by_id.get(b.id) %}{{ expiry_by_id[b.id] }}{% else %}—{% endif %}</td>
       <td>{{ b.total_rows }}</td>
       <td>{{ b.count_new }}</td>
       <td>{{ b.count_matched_changed }}</td>

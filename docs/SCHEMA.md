@@ -195,7 +195,11 @@ Web: `/my-requests` (users, under Voters), `/approvals` (Manager / Super Admin, 
 
 ## Staged voter imports
 
-`voter_import_batches` + `voter_import_rows` hold Full/Partial uploads until Manager/Admin approve and commit. Production `voters` are unchanged until commit (one transaction). Updates store and apply **only changed/supplied fields** with optimistic concurrency (`before_revision` + `before_json`); concurrent edits become `conflict` at commit. Revisions for a commit are reserved in a short `sync_state` transaction, then applied with CAS so the lock is not held across the whole apply loop. Rollback is admin-only, restores only fields this batch applied, and skips rows edited after commit. Missing-voter soft-inactivation requires an **explicit confirmed scope**. Per-type approval gates: `NATHAVARAM_IMPORT_APPROVAL_FULL` / `NATHAVARAM_IMPORT_APPROVAL_PARTIAL` (default true). When a gate is off, Manager / Super Admin uploads auto-commit; a **User** role always stages for approval on every path. Safety cap for mark-missing: `NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP` (default 500); effective cap is `min(configured, max(1, ceil(10% of scope)))`. Configured `0` means Super Admin only (no silent fallback to 500). Pending/approved batches older than `NATHAVARAM_IMPORT_PENDING_MAX_DAYS` (default 30) auto-expire to `expired`, scrub PII, and set `retention_scrubbed`.
+`voter_import_batches` + `voter_import_rows` hold Full/Partial uploads until Manager/Admin approve and commit. Production `voters` are unchanged until commit (one transaction). Updates store and apply **only changed/supplied fields** with optimistic concurrency (`before_revision` + `before_json`); concurrent edits become `conflict` at commit. Revisions for a commit are reserved in a short `sync_state` transaction, then applied with CAS so the lock is not held across the whole apply loop. Rollback is admin-only, restores only fields this batch applied, and skips rows edited after commit. Missing-voter soft-inactivation requires an **explicit confirmed scope**. Per-type approval gates: `NATHAVARAM_IMPORT_APPROVAL_FULL` / `NATHAVARAM_IMPORT_APPROVAL_PARTIAL` (default true). When a gate is off, Manager / Super Admin uploads auto-commit; a **User** role always stages for approval on every path. Safety cap for mark-missing: `NATHAVARAM_IMPORT_MISSING_INACTIVE_CAP` (default 500); effective per-approve cap is `min(configured, max(1, ceil(10% of valid scoped rows)))`. Configured `0` means Super Admin only. Rolling 24h Manager cumulative cap: `NATHAVARAM_IMPORT_MISSING_INACTIVE_DAILY_CAP` (default 1000); above it, Super Admin only. Pending/approved batches older than `NATHAVARAM_IMPORT_PENDING_MAX_DAYS` (default 30) auto-expire to `expired`, scrub PII (including `invalid_reason`, `rollback_skipped_json`, and `filename`), and set `retention_scrubbed`. The UI shows **Expires on …** for pending/approved batches.
+
+**Web privileges (intentional):** `POST /import` stages a Full import for any staging role (`can_upload_staged_import`: User / Manager / Admin). `/sample.csv` and `/sample.xlsx` are open to the same staging roles (harmless sample files).
+
+**Reason codes:** staging stores reason *codes* (e.g. `not_found`, `soft_deleted`, `hard_deleted`, `duplicate`) in `invalid_reason` — never raw EPICs. Managers see labels; roles below Manager see a single generic `Voter ID not available` for the sensitive codes. `rollback_skipped_json` stores truncated/hashed ids + reason codes only.
 
 ### API import responses (intentional contract)
 
@@ -206,16 +210,16 @@ Web: `/my-requests` (users, under Voters), `/approvals` (Manager / Super Admin, 
 
 Staging `payload_json` / `before_json` / `diff_json` may hold PII (including mobiles). Hard-delete scrubs **only that voter's** staged rows and marks them `row_decision=skipped` / `voter_deleted` so they never commit; the rest of the batch stays committable and is **not** flagged scrubbed. Batch-level retention scrub sets `retention_scrubbed` (and `is_scrubbed_batch` checks that flag only). Retention age scrub never targets live `pending`/`approved` rows except via the expire path above; commit/rollback of a retention-scrubbed batch returns **409**.
 
-**Mobile visibility:** the voter API (`VoterPublic`) returns the **full mobile** to authorized roles. Import web diffs **mask mobile** (last 4) on display; stored staging JSON keeps full values until scrubbed.
+**Field visibility (verified):** role=`user` can read the full `VoterPublic` record — including caste, party, name, address, and **full mobile** — via `GET /api/voters/{id}` and the voter list/detail pages (edit locks apply to writes only). Import-detail diffs for a User therefore show those existing values; only **mobile is masked** (last 4) on import display. Managers/Admins see the same fields plus soft-delete classifications.
 
-Column widths: `voter_import_batches.status` is String(32) (fits `partially_rolled_back` / `expired`); `voter_import_rows.voter_id` and `voter_change_requests.voter_id` are String(64) (fits retention `h:` + 32-hex digests). Downgrade of `0016` aborts (never truncates) if any value exceeds the narrower width.
+Column widths: `0015` creates `voter_import_batches.status` as String(32) and `voter_import_rows.voter_id` as String(64). `0016` widens only `voter_change_requests.voter_id` to 64; its downgrade aborts (never truncates) if any value exceeds 32.
 
 ## Migrations
 
 - `0010_manager_role`: widens `users.role` to allow `manager` (SQLite rebuilds the table and copies every row; PostgreSQL replaces the named check), and adds nullable `voters.hard_deleted_at`. No existing user or voter row is changed. Downgrade refuses while a manager account exists.
 - `0014_voter_change_requests`: adds `voter_change_requests` only (see above).
-- `0015_voter_imports`: adds `voter_import_batches` and `voter_import_rows` for staged Full/Partial imports.
-- `0016_import_column_widths`: widens import batch status to 32 and retention-hashed voter_id columns to 64; downgrade refuses when max length exceeds the narrower type.
+- `0015_voter_imports`: adds `voter_import_batches` and `voter_import_rows` (status String(32), import row voter_id String(64)).
+- `0016_import_column_widths`: widens `voter_change_requests.voter_id` to 64 only; downgrade refuses when max length exceeds 32.
 - `0017_import_scrub_expired`: adds `retention_scrubbed` and allows status `expired`.
 
 ## Age bands used by reports
