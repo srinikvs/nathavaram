@@ -541,7 +541,12 @@ def _add_missing_rows(
             break
         for voter in page:
             after_id = voter.voter_id
-            if voter.voter_id in seen_in_file:
+            # Compare like-with-like: INVALID/DUPLICATE rows store hashed voter_id,
+            # while live voters and matched rows use the raw EPIC.
+            hashed = hash_voter_id_for_import(voter.voter_id)
+            if voter.voter_id in seen_in_file or (
+                hashed is not None and hashed in seen_in_file
+            ):
                 continue
             staging_rows.append(
                 VoterImportRow(
@@ -862,13 +867,15 @@ def _recover_failed_auto_commit(db: Session, batch_id: int, exc: Exception) -> N
     """
     import logging
 
+    from app.services.retention import scrub_import_batch_pii_immediate
     from app.services.voter_imports.commit import transition_batch
     from app.services.voter_imports.constants import AUTO_COMMIT_FAILED
 
-    logging.getLogger("nathavaram.voter_imports").exception(
-        "import auto-commit failed batch_id=%s exc_type=%s",
-        batch_id,
-        type(exc).__name__,
+    exc_name = type(exc).__name__
+    logging.getLogger("nathavaram.voter_imports").error(
+        "import auto-commit failed reason=%s exc_type=%s",
+        AUTO_COMMIT_FAILED,
+        exc_name,
     )
     from_status = STATUS_COMMITTED
     batch_now = db.get(VoterImportBatch, batch_id)
@@ -880,7 +887,7 @@ def _recover_failed_auto_commit(db: Session, batch_id: int, exc: Exception) -> N
         from_status=from_status,
         values={
             "status": STATUS_FAILED,
-            "review_note": f"{AUTO_COMMIT_FAILED}:{type(exc).__name__}",
+            "review_note": f"{AUTO_COMMIT_FAILED}:{exc_name}",
             "reviewed_by": None,
             "reviewed_at": None,
             "committed_at": None,
@@ -900,6 +907,9 @@ def _recover_failed_auto_commit(db: Session, batch_id: int, exc: Exception) -> N
             not in {CLASS_INVALID, CLASS_DUPLICATE, CLASS_DELETED_EXISTING}
             else row.invalid_reason
         )
+    batch_now = db.get(VoterImportBatch, batch_id)
+    if batch_now is not None:
+        scrub_import_batch_pii_immediate(db, batch_now, keep_review_note=True)
     db.commit()
 
 
@@ -907,26 +917,25 @@ def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
     from app.services.revision import advance_pull_high_water
     from app.services.voter_imports.apply import (
         _planned_missing_inactive,
+        count_commit_revisions,
         release_missing_daily_cap_reservation,
         reserve_missing_daily_cap,
     )
     from app.services.voter_imports.commit import (
-        _auto_approve_rows,
-        _count_commit_revisions,
         apply_commit_rows,
+        auto_approve_rows,
         transition_batch,
     )
     from app.services.voter_imports.util import allocate_revisions_for_apply
 
-    _auto_approve_rows(db, batch)
+    auto_approve_rows(db, batch)
     db.flush()
     rows_for_rev = list(
         db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
     )
-    # Cap reserve before transition (SQLite early-commits; reverse on CAS/apply failure).
+    # Cap reserve before transition (SQLite early-commits; reverse only if created now).
     planned = _planned_missing_inactive(rows_for_rev, batch)
-    ledger = reserve_missing_daily_cap(db, batch, user, planned)
-    reserved = ledger is not None
+    ledger, created_now = reserve_missing_daily_cap(db, batch, user, planned)
     stamp = now()
     try:
         # CAS APPROVED → COMMITTED before apply; allocate in the same txn as writes.
@@ -946,7 +955,7 @@ def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
         )
         db.refresh(batch)
         rev_pool = allocate_revisions_for_apply(
-            db, _count_commit_revisions(rows_for_rev, batch)
+            db, count_commit_revisions(rows_for_rev, batch)
         )
         apply_commit_rows(
             db,
@@ -960,7 +969,7 @@ def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
         audit("auto_commit", user, batch)
     except Exception as exc:
         db.rollback()
-        if reserved:
+        if created_now:
             try:
                 release_missing_daily_cap_reservation(db, batch.id)
             except Exception:
@@ -974,4 +983,4 @@ def _run_auto_commit(db: Session, batch: VoterImportBatch, user: User) -> None:
             "The batch was marked failed; change the file or contact an admin before retrying.",
             500,
             "auto_commit",
-        ) from exc
+        ) from None

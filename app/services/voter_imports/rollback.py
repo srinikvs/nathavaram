@@ -215,6 +215,8 @@ def rollback_batch(
         conflict_message=NOT_COMMITTED,
     )
 
+    # Only rows still carrying applied_revision need work; successful prior rollbacks
+    # clear that marker so retries do not re-CAS already-reverted voters.
     rows = list(
         db.scalars(
             select(VoterImportRow).where(
@@ -225,39 +227,62 @@ def rollback_batch(
         ).all()
     )
     by_id = load_voters_by_ids(db, [r.voter_id for r in rows if r.voter_id])
-    skipped: list[dict[str, Any]] = []
+    from app.services.voter_imports.util import loads_json
+
+    prior_skipped: list[dict[str, Any]] = []
+    raw_prior = loads_json(batch.rollback_skipped_json)
+    if isinstance(raw_prior, list):
+        prior_skipped = [e for e in raw_prior if isinstance(e, dict)]
+    prior_by_row: dict[int, dict[str, Any]] = {
+        int(e["row_id"]): e for e in prior_skipped if e.get("row_id") is not None
+    }
+    skipped_now: list[dict[str, Any]] = []
+    succeeded_ids: list[int] = []
+    remaining: list[dict[str, Any]] = []
     try:
         for row in rows:
             if not row.voter_id or row.applied_revision is None:
                 continue
+            before_len = len(skipped_now)
             voter = by_id.get(row.voter_id)
             if voter is None:
-                skipped.append(skip_entry(row.voter_id, REASON_VOTER_GONE, row_id=row.id))
-                continue
-            if voter.revision != row.applied_revision:
-                skipped.append(
+                skipped_now.append(
+                    skip_entry(row.voter_id, REASON_VOTER_GONE, row_id=row.id)
+                )
+            elif voter.revision != row.applied_revision:
+                skipped_now.append(
                     skip_entry(row.voter_id, REASON_EDITED_AFTER_COMMIT, row_id=row.id)
                 )
                 row.invalid_reason = REASON_EDITED_AFTER_COMMIT
-                continue
-            if row.classification == CLASS_NEW:
-                _rollback_new(db, batch, row, voter, skipped)
+            elif row.classification == CLASS_NEW:
+                _rollback_new(db, batch, row, voter, skipped_now)
             elif row.classification == CLASS_DELETED_EXISTING:
-                _rollback_restore(db, batch, row, voter, skipped)
+                _rollback_restore(db, batch, row, voter, skipped_now)
             elif row.classification == CLASS_MISSING:
-                _rollback_missing(db, batch, row, voter, skipped)
+                _rollback_missing(db, batch, row, voter, skipped_now)
             elif row.classification == CLASS_MATCHED_CHANGED:
-                _rollback_matched(db, batch, row, voter, skipped)
-        if skipped:
+                _rollback_matched(db, batch, row, voter, skipped_now)
+            if len(skipped_now) == before_len:
+                # Reverted (or already inert) — clear marker so retries skip this row.
+                row.applied_revision = None
+                succeeded_ids.append(row.id)
+        for entry in skipped_now:
+            rid = entry.get("row_id")
+            if rid is not None:
+                prior_by_row[int(rid)] = entry
+        for rid in succeeded_ids:
+            prior_by_row.pop(rid, None)
+        remaining = list(prior_by_row.values())
+        if remaining:
             batch.status = STATUS_PARTIALLY_ROLLED_BACK
-            batch.rollback_skipped_json = encode(skipped)
+            batch.rollback_skipped_json = encode(remaining)
+        else:
+            batch.status = STATUS_ROLLED_BACK
+            batch.rollback_skipped_json = None
         db.commit()
     except Exception:
         db.rollback()
         raise
     db.refresh(batch)
-    audit("rollback", user, batch, skipped=len(skipped))
+    audit("rollback", user, batch, skipped=len(remaining))
     return batch
-
-
-_skip_entry = skip_entry

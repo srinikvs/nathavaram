@@ -405,6 +405,54 @@ def run_import_retention_pass(
     return count
 
 
+def scrub_import_batch_pii_immediate(
+    db: Session,
+    batch: VoterImportBatch,
+    *,
+    hash_salt: str | None = None,
+    keep_review_note: bool = True,
+) -> int:
+    """Scrub staged row PII now (reject / failed auto-commit). Sets ``retention_scrubbed``.
+
+    Keeps ``review_note`` by default (rejection reason / AUTO_COMMIT_FAILED code).
+    """
+    if batch.retention_scrubbed:
+        return 0
+    if hash_salt is None:
+        from app.config import load_settings
+
+        settings = load_settings()
+        hash_salt = retention_hmac_key(
+            secret_key=settings.secret_key,
+            retention_hash_key=getattr(settings, "retention_hash_key", None),
+        )
+    scrubbed = _encode(SCRUBBED_MARKER_RETENTION)
+    count = 0
+    rows = list(
+        db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
+    )
+    for row in rows:
+        row.payload_json = scrubbed
+        row.before_json = scrubbed
+        row.diff_json = scrubbed
+        row.invalid_reason = None
+        if (
+            hash_salt
+            and row.voter_id
+            and not str(row.voter_id).startswith(HASHED_VOTER_ID_PREFIX)
+        ):
+            row.voter_id = hash_voter_id_for_retention(row.voter_id, hash_salt)
+        count += 1
+    batch.rollback_skipped_json = _scrub_rollback_skipped_json(
+        batch.rollback_skipped_json, hash_salt=hash_salt
+    )
+    batch.filename = _hash_or_clear_filename(batch.filename, hash_salt)
+    if not keep_review_note:
+        batch.review_note = None
+    batch.retention_scrubbed = True
+    return count
+
+
 def scrub_expired_import_batches(
     db: Session,
     retention_days: int,

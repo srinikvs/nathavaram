@@ -144,13 +144,15 @@ def _expand_missing_on_confirm(
     )
     staging_rows: list[VoterImportRow] = []
     counts = {CLASS_MISSING: batch.count_missing or 0}
-    seen = {
-        r.voter_id: r.row_number
-        for r in db.scalars(
-            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
-        ).all()
-        if r.voter_id
-    }
+    # Include both raw and hashed forms so INVALID/DUPLICATE hashed EPICs still
+    # count as "seen" when compared to live voter EPICs in _add_missing_rows.
+    seen: dict[str, int] = {}
+    for r in db.scalars(
+        select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+    ).all():
+        if not r.voter_id:
+            continue
+        seen[r.voter_id] = r.row_number
     _add_missing_rows(
         db,
         batch,
@@ -292,28 +294,30 @@ def reject_batch(
         )
     stamp = now()
     # Redact original filename for non-reviewer history (store hashed suffix only).
+    from app.services.retention import scrub_import_batch_pii_immediate
     from app.services.voter_imports.constants import hash_voter_id_for_import
 
     hashed = hash_voter_id_for_import(batch.filename or "upload") or "h:unknown"
     redacted_name = f"rejected-{hashed[2:10] if hashed.startswith('h:') else 'file'}"
-    batch = transition_batch(
-        db,
-        batch_id,
-        from_status=STATUS_PENDING,
-        values={
-            "status": STATUS_REJECTED,
-            "reviewed_by": user.id,
-            "reviewed_at": stamp,
-            "review_note": note,
-            "filename": redacted_name[:255],
-        },
-        conflict_message=NOT_PENDING,
-    )
-    db.commit()
+    try:
+        batch = transition_batch(
+            db,
+            batch_id,
+            from_status=STATUS_PENDING,
+            values={
+                "status": STATUS_REJECTED,
+                "reviewed_by": user.id,
+                "reviewed_at": stamp,
+                "review_note": note,
+                "filename": redacted_name[:255],
+            },
+            conflict_message=NOT_PENDING,
+        )
+        scrub_import_batch_pii_immediate(db, batch, keep_review_note=True)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(batch)
     audit("reject", user, batch)
     return batch
-
-
-# Back-compat private aliases.
-_auto_approve_rows = auto_approve_rows

@@ -504,6 +504,14 @@ async def import_commit(
     batch_id: int, request: Request, db: Session = Depends(get_db), user=Depends(web_user)
 ):
     try:
+        from app.services.voter_imports.constants import NOT_APPROVED, STATUS_APPROVED
+        from app.services.voter_imports.queries import ensure_can_review, get_batch
+
+        batch = get_batch(db, batch_id)
+        # Authz before status so non-reviewers still get a real 403.
+        ensure_can_review(user, batch)
+        if batch.status != STATUS_APPROVED:
+            raise ServiceError(NOT_APPROVED, 409, "status")
         import_svc.commit_batch(db, batch_id, user)
     except ServiceError as exc:
         return _error_redirect(

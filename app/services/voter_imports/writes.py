@@ -78,6 +78,3 @@ def create_voter_from_payload(
     return voter
 
 
-# Back-compat aliases used by older call sites / patches.
-_cas_update_voter = cas_update_voter
-_create_voter_from_payload = create_voter_from_payload

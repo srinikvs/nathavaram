@@ -92,10 +92,12 @@ def _next_revision(rev_iter: Iterator[int]) -> int:
 
 
 def release_missing_daily_cap_reservation(db: Session, batch_id: int) -> None:
-    """Undo a ledger reservation when commit CAS/apply fails (SQLite early-commit path).
+    """Undo a ledger reservation **created in this call** (SQLite early-commit path).
 
-    PostgreSQL reserves in the caller's transaction, so ``db.rollback()`` already
-    clears it; this delete is then a no-op. Safe to call after a session rollback.
+    Never call this for a ledger row that already existed before the call — that would
+    refund a prior successful commit. PostgreSQL reserves in the caller's transaction,
+    so ``db.rollback()`` already clears an uncommitted insert; this delete is then a
+    no-op. Safe to call after a session rollback.
     """
     db.execute(
         delete(ImportMissingInactiveLedger).where(
@@ -112,14 +114,15 @@ def _reserve_ledger_in_session(
     charge_user: User,
     actor: User,
     planned: int,
-) -> ImportMissingInactiveLedger | None:
+) -> tuple[ImportMissingInactiveLedger | None, bool]:
+    """Returns ``(ledger, created_now)``."""
     existing = session.scalar(
         select(ImportMissingInactiveLedger).where(
             ImportMissingInactiveLedger.batch_id == batch_id
         )
     )
     if existing is not None:
-        return existing
+        return existing, False
     settings = load_settings()
     daily_cap = int(
         getattr(settings, "import_missing_inactive_daily_cap", DEFAULT_MISSING_INACTIVE_DAILY_CAP)
@@ -152,7 +155,7 @@ def _reserve_ledger_in_session(
     )
     session.add(row)
     session.flush()
-    return row
+    return row, True
 
 
 def reserve_missing_daily_cap(
@@ -160,8 +163,11 @@ def reserve_missing_daily_cap(
     batch: VoterImportBatch,
     actor: User,
     planned: int,
-) -> ImportMissingInactiveLedger | None:
+) -> tuple[ImportMissingInactiveLedger | None, bool]:
     """Reserve against the Manager 24h mark-missing ledger (actual count later).
+
+    Returns ``(ledger, created_now)``. ``created_now`` is True only when this call
+    inserted the ledger row — callers must release only then on CAS/apply failure.
 
     Charged to the approver (``batch.reviewed_by``), falling back to the committer.
     Unique on ``batch_id``: retries must not double-charge. Rollback does not refund.
@@ -172,14 +178,14 @@ def reserve_missing_daily_cap(
     cannot both pass the sum check (SQLite ignores ``FOR UPDATE``).
     """
     if planned <= 0:
-        return None
+        return None, False
     existing = db.scalar(
         select(ImportMissingInactiveLedger).where(
             ImportMissingInactiveLedger.batch_id == batch.id
         )
     )
     if existing is not None:
-        return existing
+        return existing, False
 
     charge_user_id = batch.reviewed_by or actor.id
     charge_user = db.get(User, charge_user_id) or actor
@@ -205,6 +211,7 @@ def reserve_missing_daily_cap(
         db.commit()
     bind = db.get_bind()
     raw = bind.raw_connection()
+    created_now = False
     try:
         cur = raw.cursor()
         try:
@@ -216,10 +223,13 @@ def reserve_missing_daily_cap(
             )
             if cur.fetchone() is not None:
                 raw.commit()
-                return db.scalar(
-                    select(ImportMissingInactiveLedger).where(
-                        ImportMissingInactiveLedger.batch_id == batch.id
-                    )
+                return (
+                    db.scalar(
+                        select(ImportMissingInactiveLedger).where(
+                            ImportMissingInactiveLedger.batch_id == batch.id
+                        )
+                    ),
+                    False,
                 )
             settings = load_settings()
             daily_cap = int(
@@ -253,6 +263,7 @@ def reserve_missing_daily_cap(
                 (charge_user_id, batch.id, planned, stamp),
             )
             raw.commit()
+            created_now = True
         except ServiceError:
             raise
         except Exception:
@@ -262,10 +273,13 @@ def reserve_missing_daily_cap(
             cur.close()
     finally:
         raw.close()
-    return db.scalar(
-        select(ImportMissingInactiveLedger).where(
-            ImportMissingInactiveLedger.batch_id == batch.id
-        )
+    return (
+        db.scalar(
+            select(ImportMissingInactiveLedger).where(
+                ImportMissingInactiveLedger.batch_id == batch.id
+            )
+        ),
+        created_now,
     )
 
 
@@ -472,7 +486,7 @@ def apply_commit_rows(
     conflicts = 0
     if not skip_cap_reserve and ledger is None:
         planned_missing = _planned_missing_inactive(rows, batch)
-        ledger = reserve_missing_daily_cap(db, batch, actor, planned_missing)
+        ledger, _created_now = reserve_missing_daily_cap(db, batch, actor, planned_missing)
     marked_inactive = 0
 
     for row in rows:
@@ -502,15 +516,18 @@ def apply_commit_rows(
 def _commit_batch_once(db: Session, batch_id: int, user: User) -> VoterImportBatch:
     batch = get_batch(db, batch_id)
     ensure_can_review(user, batch)
+    if batch.status != STATUS_APPROVED:
+        raise ServiceError(NOT_APPROVED, 409, "status")
     if is_scrubbed_batch(db, batch):
         raise ServiceError(SCRUBBED_COMMIT_MESSAGE, 409, "scrubbed")
     rows = list(
         db.scalars(select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)).all()
     )
     needed = count_commit_revisions(rows, batch)
-    # Cap reserve: Postgres same txn as CAS; SQLite early-commits then reverses on failure.
+    # Cap reserve: Postgres same txn as CAS; SQLite early-commits then reverses only
+    # a reservation created in this call (never a pre-existing ledger row).
     planned_missing = _planned_missing_inactive(rows, batch)
-    ledger = reserve_missing_daily_cap(db, batch, user, planned_missing)
+    ledger, created_now = reserve_missing_daily_cap(db, batch, user, planned_missing)
     stamp = now()
     from app.services.voter_imports.decisions import transition_batch
 
@@ -518,7 +535,6 @@ def _commit_batch_once(db: Session, batch_id: int, user: User) -> VoterImportBat
 
     hashed = hash_voter_id_for_import(batch.filename or "upload") or "h:unknown"
     redacted_name = f"committed-{hashed[2:10] if hashed.startswith('h:') else 'file'}"
-    reserved = ledger is not None
     try:
         batch = transition_batch(
             db,
@@ -545,7 +561,7 @@ def _commit_batch_once(db: Session, batch_id: int, user: User) -> VoterImportBat
         db.commit()
     except Exception:
         db.rollback()
-        if reserved:
+        if created_now:
             release_missing_daily_cap_reservation(db, batch_id)
         raise
     db.refresh(batch)
@@ -575,11 +591,3 @@ def commit_batch(db: Session, batch_id: int, user: User) -> VoterImportBatch:
     if last_exc is None:  # pragma: no cover
         raise ServiceError("Import commit failed without an error", 500, "commit")
     raise last_exc
-
-
-# Back-compat aliases for patches / stage_import.
-_count_commit_revisions = count_commit_revisions
-_reserve_missing_daily_cap = reserve_missing_daily_cap
-_cas_update_voter = cas_update_voter
-_create_voter_from_payload = create_voter_from_payload
-allocate_revisions_short = allocate_revisions_for_apply

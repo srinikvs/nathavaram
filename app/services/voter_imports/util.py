@@ -102,5 +102,3 @@ def allocate_revisions_for_apply(db: Session, count: int) -> list[int]:
     return allocate_revisions(db, count)
 
 
-# Back-compat alias — does **not** commit (name kept for older call sites/tests).
-allocate_revisions_short = allocate_revisions_for_apply

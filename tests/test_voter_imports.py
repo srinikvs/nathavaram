@@ -3010,7 +3010,7 @@ def test_cookie_and_bearer_together_on_import(ctx):
 
 
 def test_partially_rolled_back_can_retry_rollback(ctx):
-    """M5: partially_rolled_back batches may retry rollback."""
+    """H3: retry finishes as rolled_back once the conflicted row is resolvable."""
     ctx.client.post(
         "/api/voters",
         headers=ctx.auth,
@@ -3037,6 +3037,14 @@ def test_partially_rolled_back_can_retry_rollback(ctx):
         )
         import_svc.approve_batch(db, batch.id, admin)
         import_svc.commit_batch(db, batch.id, admin)
+        new_row = db.scalars(
+            select(VoterImportRow).where(
+                VoterImportRow.batch_id == batch.id,
+                VoterImportRow.voter_id == "ZZZ2000941",
+            )
+        ).one()
+        applied = new_row.applied_revision
+        assert applied is not None
         # Simulate an edited-after-commit skip by bumping revision on the new voter.
         new_v = db.get(Voter, "ZZZ2000941")
         assert new_v is not None
@@ -3045,22 +3053,33 @@ def test_partially_rolled_back_can_retry_rollback(ctx):
         db.commit()
         rolled = import_svc.rollback_batch(db, batch.id, admin, review_note="first")
         assert rolled.status == "partially_rolled_back"
-        # Retry is allowed (may still be partial if the edited row remains).
+        assert rolled.rollback_skipped_json is not None
+        # Resolve the conflict so retry can finish.
+        db.refresh(new_row)
+        assert new_row.applied_revision == applied
+        new_v = db.get(Voter, "ZZZ2000941")
+        assert new_v is not None
+        new_v.revision = applied
+        db.commit()
         again = import_svc.rollback_batch(db, batch.id, admin, review_note="retry")
-        assert again.status in {"rolled_back", "partially_rolled_back"}
+        assert again.status == "rolled_back"
+        assert again.rollback_skipped_json is None
+        db.refresh(new_row)
+        assert new_row.applied_revision is None
     finally:
         db.close()
 
 
 def test_failed_batch_is_age_scrubbed(ctx):
-    """H1: failed auto-commit batches are included in IMPORT_DECIDED_STATUSES scrub."""
+    """Failed batches scrub immediately (L3) and remain in age-scrub decided statuses."""
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
     from unittest.mock import patch
 
-    from app.services.retention import scrub_expired_import_batches
+    from app.services.retention import IMPORT_DECIDED_STATUSES, scrub_expired_import_batches
     from app.validation import dump_dt
 
+    assert "failed" in IMPORT_DECIDED_STATUSES
     settings = SimpleNamespace(
         import_approval_full=False,
         import_approval_partial=False,
@@ -3091,13 +3110,6 @@ def test_failed_batch_is_age_scrubbed(ctx):
             select(VoterImportBatch).order_by(VoterImportBatch.id.desc())
         ).first()
         assert batch is not None and batch.status == "failed"
-        batch.submitted_at = dump_dt(datetime.now(timezone.utc) - timedelta(days=200))
-        if batch.reviewed_at:
-            batch.reviewed_at = batch.submitted_at
-        db.commit()
-        n = scrub_expired_import_batches(db, 180, hash_salt="test-salt")
-        assert n >= 1
-        db.refresh(batch)
         assert batch.retention_scrubbed is True
         row = db.scalars(
             select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
@@ -3105,12 +3117,29 @@ def test_failed_batch_is_age_scrubbed(ctx):
         assert row is not None
         assert "9000000950" not in (row.payload_json or "")
         assert "ZZZ2000950" not in (row.voter_id or "")
+        # Age path still selects failed batches when the scrub flag was cleared.
+        batch.retention_scrubbed = False
+        batch.submitted_at = dump_dt(datetime.now(timezone.utc) - timedelta(days=200))
+        if batch.reviewed_at:
+            batch.reviewed_at = batch.submitted_at
+        # Re-introduce a payload so the age scrub has work (immediate scrub already ran).
+        row.payload_json = '{"FirstName":"ScrubMe","Mobile":"9000000950"}'
+        row.voter_id = "ZZZ2000950"
+        db.commit()
+        n = scrub_expired_import_batches(db, 180, hash_salt="test-salt")
+        assert n >= 1
+        db.refresh(batch)
+        db.refresh(row)
+        assert batch.retention_scrubbed is True
+        assert "9000000950" not in (row.payload_json or "")
+        assert "ZZZ2000950" not in (row.voter_id or "")
     finally:
         db.close()
 
 
 def test_auto_commit_failure_review_note_has_no_pii(ctx):
-    """H2: failed auto-commit stores only AUTO_COMMIT_FAILED:ExcClass — never str(exc)."""
+    """Failed auto-commit: review_note + logs carry only AUTO_COMMIT_FAILED:ExcClass."""
+    import logging
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -3126,11 +3155,16 @@ def test_auto_commit_failure_review_note_has_no_pii(ctx):
     )
     make_user(ctx, MANAGER, MANAGER_PW, role="manager")
     db = database.SessionLocal()
+    recovery_logger = logging.getLogger("nathavaram.voter_imports")
     try:
         manager = _user(db, MANAGER)
-        with patch(
-            "app.services.voter_imports.commit.apply_commit_rows",
-            side_effect=RuntimeError(f"IntegrityError: UNIQUE {epic} mobile={mobile}"),
+        with (
+            patch.object(recovery_logger, "error") as mock_error,
+            patch.object(recovery_logger, "exception") as mock_exception,
+            patch(
+                "app.services.voter_imports.commit.apply_commit_rows",
+                side_effect=RuntimeError(f"IntegrityError: UNIQUE {epic} mobile={mobile}"),
+            ),
         ):
             with pytest.raises(ServiceError):
                 import_svc.stage_import(
@@ -3152,6 +3186,20 @@ def test_auto_commit_failure_review_note_has_no_pii(ctx):
         assert mobile not in note
         assert "Secret" not in note
         assert "IntegrityError" not in note
+        assert batch.retention_scrubbed is True
+        mock_exception.assert_not_called()
+        mock_error.assert_called_once_with(
+            "import auto-commit failed reason=%s exc_type=%s",
+            "AUTO_COMMIT_FAILED",
+            "RuntimeError",
+        )
+        rendered = mock_error.call_args[0][0] % mock_error.call_args[0][1:]
+        assert rendered == (
+            "import auto-commit failed reason=AUTO_COMMIT_FAILED exc_type=RuntimeError"
+        )
+        assert epic not in rendered
+        assert mobile not in rendered
+        assert "exc_info" not in (mock_error.call_args.kwargs or {})
     finally:
         db.close()
 
@@ -3166,10 +3214,10 @@ def test_auto_commit_failure_review_note_has_no_pii(ctx):
     )
     detail = ctx.client.get(f"/imports/{batch.id}")
     assert detail.status_code == 200
-    # Exception text must not surface; staged EPIC rows remain until retention scrub.
     assert "IntegrityError" not in detail.text
     assert f"UNIQUE {epic}" not in detail.text
     assert f"mobile={mobile}" not in detail.text
+    assert epic not in detail.text
     assert "AUTO_COMMIT_FAILED:RuntimeError" in detail.text or "failed" in detail.text.lower()
 
 
@@ -3367,3 +3415,181 @@ def test_pending_filename_redacted_for_non_reviewer(ctx):
     assert detail.status_code == 200
     assert "secret-roster.csv" not in detail.text
     assert "upload-" in detail.text
+
+
+def test_commit_double_submit_does_not_refund_ledger(ctx):
+    """H1: second commit rejects; pre-existing ledger row and count stay put."""
+    from app.models import ImportMissingInactiveLedger
+
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    for vid in ("ZZZ2001000", "ZZZ2001001"):
+        assert (
+            ctx.client.post(
+                "/api/voters",
+                headers=ctx.auth,
+                json=voter_payload(voter_id=vid, first_name="L", village="LedgKeep"),
+            ).status_code
+            in (200, 201)
+        )
+    db = database.SessionLocal()
+    try:
+        admin = _user(db, "admin")
+        manager = _user(db, MANAGER)
+        batch = import_svc.stage_import(
+            db,
+            admin,
+            import_type="full",
+            filename="ledger-keep.csv",
+            payload=_csv([_row("ZZZ2001001", FirstName="Keep", Village="LedgKeep")]),
+            source_id="test",
+            explicit_scope={"village": "LedgKeep"},
+            scope_confirmed=True,
+            settings=APPROVAL_ON,
+        )
+        assert batch.count_missing == 1
+        import_svc.approve_batch(
+            db,
+            batch.id,
+            manager,
+            mark_missing_inactive=True,
+            missing_confirm_count=1,
+        )
+        committed = import_svc.commit_batch(db, batch.id, manager)
+        assert committed.status == "committed"
+        ledger = db.scalar(
+            select(ImportMissingInactiveLedger).where(
+                ImportMissingInactiveLedger.batch_id == batch.id
+            )
+        )
+        assert ledger is not None
+        ledger_id = ledger.id
+        ledger_count = ledger.count
+        assert ledger_count == 1
+        with pytest.raises(ServiceError) as exc:
+            import_svc.commit_batch(db, batch.id, manager)
+        assert exc.value.status_code == 409
+        assert exc.value.field == "status"
+        again = db.scalar(
+            select(ImportMissingInactiveLedger).where(
+                ImportMissingInactiveLedger.batch_id == batch.id
+            )
+        )
+        assert again is not None
+        assert again.id == ledger_id
+        assert again.count == ledger_count
+    finally:
+        db.close()
+
+
+def test_confirm_scope_does_not_mark_invalid_or_duplicate_missing(ctx):
+    """H2: hashed INVALID/DUPLICATE EPICs still count as seen when confirming scope."""
+    for vid, name, mobile in (
+        ("ZZZ2001010", "InvalidMe", "9000001010"),
+        ("ZZZ2001011", "DupMe", "9000001011"),
+        ("ZZZ2001012", "TrulyMissing", "9000001012"),
+    ):
+        assert (
+            ctx.client.post(
+                "/api/voters",
+                headers=ctx.auth,
+                json=voter_payload(
+                    voter_id=vid,
+                    first_name=name,
+                    village="SeenScope",
+                    booth="1",
+                    ward="1",
+                    constituency="Const",
+                    mobile=mobile,
+                ),
+            ).status_code
+            in (200, 201)
+        )
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        admin = _user(db, "admin")
+        manager = _user(db, MANAGER)
+        batch = import_svc.stage_import(
+            db,
+            admin,
+            import_type="full",
+            filename="seen.csv",
+            payload=_csv(
+                [
+                    _row("ZZZ2001010", FirstName="Bad", Gender="Nope", Village="SeenScope"),
+                    _row("ZZZ2001011", FirstName="DupMe", Village="SeenScope"),
+                    _row("ZZZ2001011", FirstName="DupAgain", Village="SeenScope"),
+                ]
+            ),
+            source_id="test",
+            explicit_scope={
+                "village": "SeenScope",
+                "booth": "1",
+                "ward": "1",
+                "constituency": "Const",
+            },
+            scope_confirmed=False,
+            settings=APPROVAL_ON,
+        )
+        assert batch.scope_confirmed is False
+        assert batch.count_invalid >= 1
+        assert batch.count_duplicate == 1
+        assert batch.count_missing == 0
+        classes_before = {
+            r.voter_id: r.classification
+            for r in db.scalars(
+                select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+            ).all()
+            if r.voter_id
+        }
+        assert "missing" not in set(classes_before.values())
+        import_svc.approve_batch(db, batch.id, manager, confirm_scope=True)
+        db.refresh(batch)
+        assert batch.scope_confirmed is True
+        missing_ids = {
+            r.voter_id
+            for r in db.scalars(
+                select(VoterImportRow).where(
+                    VoterImportRow.batch_id == batch.id,
+                    VoterImportRow.classification == "missing",
+                )
+            ).all()
+        }
+        assert "ZZZ2001010" not in missing_ids
+        assert "ZZZ2001011" not in missing_ids
+        assert "ZZZ2001012" in missing_ids
+        assert batch.count_missing == 1
+    finally:
+        db.close()
+
+
+def test_reject_batch_scrubs_pii_immediately(ctx):
+    """L3: reject scrubs staged payloads and hashes EPICs right away."""
+    make_user(ctx, USER, USER_PW, role="user")
+    make_user(ctx, MANAGER, MANAGER_PW, role="manager")
+    db = database.SessionLocal()
+    try:
+        user = _user(db, USER)
+        manager = _user(db, MANAGER)
+        batch = import_svc.stage_import(
+            db,
+            user,
+            import_type="full",
+            filename="reject-me.csv",
+            payload=_csv([_row("ZZZ2001020", FirstName="Gone", Mobile="9000001020")]),
+            source_id="test",
+            settings=APPROVAL_ON,
+        )
+        rejected = import_svc.reject_batch(db, batch.id, manager, review_note="not wanted")
+        assert rejected.status == "rejected"
+        assert rejected.retention_scrubbed is True
+        assert rejected.review_note == "not wanted"
+        row = db.scalars(
+            select(VoterImportRow).where(VoterImportRow.batch_id == batch.id)
+        ).one()
+        assert "9000001020" not in (row.payload_json or "")
+        assert "Gone" not in (row.payload_json or "")
+        assert row.voter_id is None or str(row.voter_id).startswith("h:")
+        assert "ZZZ2001020" not in (row.voter_id or "")
+    finally:
+        db.close()

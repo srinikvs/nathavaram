@@ -49,27 +49,19 @@ from app.services.voter_imports.decisions import (
 from app.services.voter_imports.rollback import rollback_batch, skip_entry
 from app.services.voter_imports.writes import cas_update_voter, create_voter_from_payload
 
-# Private aliases used by stage_import / monkeypatches.
-_auto_approve_rows = auto_approve_rows
-_count_commit_revisions = count_commit_revisions
-_reserve_missing_daily_cap = reserve_missing_daily_cap
-_cas_update_voter = cas_update_voter
-_create_voter_from_payload = create_voter_from_payload
-_skip_entry = skip_entry
-
 __all__ = [
     "approve_batch",
     "apply_commit_rows",
+    "auto_approve_rows",
+    "cas_update_voter",
     "commit_batch",
+    "count_commit_revisions",
+    "create_voter_from_payload",
     "load_settings",
     "reject_batch",
+    "reserve_missing_daily_cap",
     "rollback_batch",
     "set_row_decision",
+    "skip_entry",
     "transition_batch",
-    "_auto_approve_rows",
-    "_cas_update_voter",
-    "_count_commit_revisions",
-    "_create_voter_from_payload",
-    "_reserve_missing_daily_cap",
-    "_skip_entry",
 ]
