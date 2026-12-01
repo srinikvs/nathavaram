@@ -71,6 +71,15 @@ class Settings(BaseSettings):
         default=None,
         validation_alias="NATHAVARAM_RETENTION_HASH_KEY",
     )
+    # Per-import-type approval gates (default required for all). No UI toggle yet.
+    import_approval_full: bool = Field(
+        default=True,
+        validation_alias="NATHAVARAM_IMPORT_APPROVAL_FULL",
+    )
+    import_approval_partial: bool = Field(
+        default=True,
+        validation_alias="NATHAVARAM_IMPORT_APPROVAL_PARTIAL",
+    )
 
 
 def normalize_database_url(url: str) -> str:

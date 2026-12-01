@@ -301,11 +301,12 @@ def test_web_bulk_pages_are_admin_only(ctx):
     page = ctx.client.get("/voters")
     assert page.status_code == 200
     assert "Export CSV" not in page.text
-    assert 'href="/import"' not in page.text
+    assert 'href="/import/legacy"' not in page.text
     token = csrf_value(page.text)
-    assert ctx.client.get("/import").status_code == 403
-    assert ctx.client.get("/sample.csv").status_code == 403
-    assert ctx.client.post("/import", data={"csrf_token": token}).status_code == 403
+    # Field users may open staged import; legacy direct import stays admin-only.
+    assert ctx.client.get("/import/legacy").status_code == 403
+    assert ctx.client.get("/sample.csv").status_code == 200
+    assert ctx.client.post("/import/legacy", data={"csrf_token": token}).status_code == 403
     assert ctx.client.post("/voters/export.csv", data={"csrf_token": token}).status_code == 403
     assert ctx.client.post("/voters/export.xlsx", data={"csrf_token": token}).status_code == 403
     assert ctx.client.get("/users").status_code == 403
@@ -323,7 +324,7 @@ def test_web_admin_can_export_and_import(ctx):
     sheet = ctx.client.post("/voters/export.xlsx", data={"csrf_token": token})
     assert sheet.status_code == 200
     imported = ctx.client.post(
-        "/import",
+        "/import/legacy",
         data={"csrf_token": token},
         files={"file": ("voters_sample.csv", SAMPLE.read_bytes(), "text/csv")},
     )

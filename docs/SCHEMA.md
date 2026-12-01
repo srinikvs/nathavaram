@@ -193,10 +193,15 @@ One **Pending Approval** per `voter_id` at a time (partial unique index). Reques
 
 Web: `/my-requests` (users, under Voters), `/approvals` (Manager / Super Admin, under Admin, with pending-count badge). JSON: `/api/change-requests` (optional repeated `ids=` to fetch specific request statuses for Android pending refresh). REST create/patch/delete by a `user` returns **HTTP 200** with body `status: "pending_approval"` (DB row status remains `pending`). Sync push by a `user` returns item status `pending_approval` and queues a request; a second push while one is pending (including a one-pending unique-index race) returns `pending_exists` so the client keeps the local draft. Temporary DB faults return `server_error` (retry; logs carry only exception class + correlation id, never voter values). Decided requests older than `NATHAVARAM_REQUEST_RETENTION_DAYS` (default 180) have payload/snapshot/`review_note` PII scrubbed on startup and daily; hard delete also scrubs and cancels pending requests. Approving a scrubbed request returns **410**. After retention scrub, payload/snapshot/`review_note` PII is cleared. Raw `voter_id` is replaced with a keyed HMAC digest (`h:` + hex) **only when that voter is soft- or hard-deleted**; active voters keep a readable `voter_id` for audit. Prefer `NATHAVARAM_RETENTION_HASH_KEY` for the HMAC key; when unset, the key is derived as `HMAC(SECRET_KEY, "retention-v1")`. This is a keyed audit digest (not reversible encryption); a short EPIC space may still be enumerable if the retention key leaks. Reject/Cancel of an update bumps the voter’s `revision` only (`updated_at` unchanged) so sync pull delivers the unchanged row to phones that cleared pending markers.
 
+## Staged voter imports
+
+`voter_import_batches` + `voter_import_rows` hold Full/Partial uploads until Manager/Admin approve and commit. Production `voters` are unchanged until commit (one transaction). Commit and rollback bump `revision` so Android sync pull delivers the rows. Rollback is admin-only and restores stored before-values (new rows from the batch are soft-deleted, never hard-deleted). Per-type approval gates: `NATHAVARAM_IMPORT_APPROVAL_FULL` / `NATHAVARAM_IMPORT_APPROVAL_PARTIAL` (default true).
+
 ## Migrations
 
 - `0010_manager_role`: widens `users.role` to allow `manager` (SQLite rebuilds the table and copies every row; PostgreSQL replaces the named check), and adds nullable `voters.hard_deleted_at`. No existing user or voter row is changed. Downgrade refuses while a manager account exists.
 - `0014_voter_change_requests`: adds `voter_change_requests` only (see above).
+- `0015_voter_imports`: adds `voter_import_batches` and `voter_import_rows` for staged Full/Partial imports.
 
 ## Age bands used by reports
 

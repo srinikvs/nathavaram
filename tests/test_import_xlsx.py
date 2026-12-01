@@ -83,9 +83,9 @@ def _web_login(ctx, username: str = "admin", password: str = "admin-pass-123") -
 
 
 def _web_upload(ctx, name: str, content: bytes, mime: str = XLSX_MIME):
-    token = csrf_from_page(ctx.client.get("/import").text)
+    token = csrf_from_page(ctx.client.get("/import/legacy").text)
     return ctx.client.post(
-        "/import", data={"csrf_token": token}, files={"file": (name, content, mime)}
+        "/import/legacy", data={"csrf_token": token}, files={"file": (name, content, mime)}
     )
 
 
@@ -384,11 +384,13 @@ def test_regular_user_gets_403_for_xlsx_import_and_sample(ctx):
     assert _api_xlsx(ctx, _xlsx([_row("ZZZ5600001")]), headers=headers).status_code == 403
     _web_login(ctx, *FIELD_USER)
     token = csrf_from_page(ctx.client.get("/voters").text)
-    assert ctx.client.get("/import").status_code == 403
-    assert ctx.client.get("/sample.xlsx").status_code == 403
-    assert ctx.client.get("/sample.csv").status_code == 403
+    # Legacy direct import stays admin-only; staged /import redirects; samples allowed for uploaders.
+    assert ctx.client.get("/import/legacy").status_code == 403
+    assert ctx.client.get("/import", follow_redirects=False).status_code == 303
+    assert ctx.client.get("/sample.xlsx").status_code == 200
+    assert ctx.client.get("/sample.csv").status_code == 200
     blocked = ctx.client.post(
-        "/import",
+        "/import/legacy",
         data={"csrf_token": token},
         files={"file": ("voters.xlsx", _xlsx([_row("ZZZ5600002")]), XLSX_MIME)},
     )
@@ -439,7 +441,7 @@ def test_sample_xlsx_imports_cleanly(ctx):
 
 def test_import_page_copy_and_sidebar(ctx):
     _web_login(ctx)
-    page = ctx.client.get("/import")
+    page = ctx.client.get("/import/legacy")
     assert page.status_code == 200
     assert "<title>Import CSV / Excel" in page.text
     assert "<h1>Import CSV / Excel</h1>" in page.text
@@ -452,4 +454,7 @@ def test_import_page_copy_and_sidebar(ctx):
     assert "removed Gender" not in page.text
     assert "Gender is optional" in page.text
     assert "Permanent address and Profession columns are ignored" in page.text
+    staged = ctx.client.get("/imports/new")
+    assert staged.status_code == 200
+    assert "New voter import" in staged.text
     assert "Import CSV / Excel" in ctx.client.get("/voters").text

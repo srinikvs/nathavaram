@@ -139,7 +139,7 @@ def test_user_on_deleted_voters_page_gets_managers_and_administrators_wording(ct
     assert ADMIN_ONLY_TEXT not in page.text
 
 
-@pytest.mark.parametrize("path", ["/users", "/import", "/master-data"])
+@pytest.mark.parametrize("path", ["/users", "/import/legacy", "/master-data"])
 @pytest.mark.parametrize("username", [USER, MANAGER])
 def test_user_and_manager_on_admin_only_pages_still_see_administrators_wording(ctx, path, username):
     _accounts(ctx)

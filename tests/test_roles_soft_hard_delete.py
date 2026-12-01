@@ -494,7 +494,9 @@ def test_manager_web_pages_for_admin_only_areas_are_403(ctx):
     _roles(ctx)
     _web_login(ctx, MANAGER, PASSWORD)
 
-    for path in ("/import", "/master-data", "/users"):
+    # Legacy direct import stays admin-only; staged /import redirects for managers.
+    assert ctx.client.get("/import", follow_redirects=False).status_code == 303
+    for path in ("/import/legacy", "/master-data", "/users"):
         assert ctx.client.get(path, follow_redirects=False).status_code == 403, path
 
 

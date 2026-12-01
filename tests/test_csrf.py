@@ -137,7 +137,7 @@ def test_html_forms_include_the_token_and_enforce_it(ctx):
 
     # Every other state-changing form carries the token too.
     assert 'name="csrf_token"' in ctx.client.get("/users").text
-    assert 'name="csrf_token"' in ctx.client.get("/import").text
+    assert 'name="csrf_token"' in ctx.client.get("/import/legacy").text
     assert 'name="csrf_token"' in ctx.client.get("/voters").text
     assert ctx.client.post("/logout", follow_redirects=False).status_code == 403
     out = ctx.client.post("/logout", data={"csrf_token": token}, follow_redirects=False)
@@ -147,12 +147,12 @@ def test_html_forms_include_the_token_and_enforce_it(ctx):
 def test_multipart_import_form_is_checked(ctx):
     ctx.client.cookies.clear()
     ctx.client.post("/login", data=ADMIN, follow_redirects=False)
-    token = csrf_from_page(ctx.client.get("/import").text)
+    token = csrf_from_page(ctx.client.get("/import/legacy").text)
     header = "Booth,2024 B.S.No,Ward,Ward S No,VoterId,FirstName,SurName,RelativeName,HouseNo,Gender,Age,Caste,Mobile,C_City,Profession,Party"
     row = "1,10,1,1,ZZZ0000400,Fake,Row,Rel,H-1,Male,40,SampleGroupA,9000000092,Nathavaram,Farmer,"
     files = {"file": ("fake.csv", f"{header}\n{row}\n".encode("utf-8"), "text/csv")}
 
-    assert ctx.client.post("/import", files=files).status_code == 403
-    ok = ctx.client.post("/import", data={"csrf_token": token}, files=files)
+    assert ctx.client.post("/import/legacy", files=files).status_code == 403
+    ok = ctx.client.post("/import/legacy", data={"csrf_token": token}, files=files)
     assert ok.status_code == 200
     assert "1 imported" in ok.text

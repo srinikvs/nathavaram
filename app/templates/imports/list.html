@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Imports · Nathavaram{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Imports</h1>
+    <p class="lede">Staged Full and Partial voter imports. Production records change only after approval and commit.</p>
+  </div>
+  <div class="actions">
+    {% if can_upload %}
+    <a class="button" href="/imports/new">New import</a>
+    {% endif %}
+  </div>
+</div>
+<form method="get" action="/imports" class="filters">
+  <label for="status">Status</label>
+  <select id="status" name="status" onchange="this.form.submit()">
+    <option value="">All</option>
+    {% for s in ['pending','approved','rejected','committed','rolled_back'] %}
+    <option value="{{ s }}" {% if status_filter == s %}selected{% endif %}>{{ s }}</option>
+    {% endfor %}
+  </select>
+</form>
+{% if not batches %}
+<p class="lede">No imports yet.</p>
+{% else %}
+<table>
+  <thead>
+    <tr>
+      <th>ID</th>
+      <th>Type</th>
+      <th>File</th>
+      <th>Status</th>
+      <th>Total</th>
+      <th>New</th>
+      <th>Changed</th>
+      <th>Unchanged</th>
+      <th>Missing</th>
+      <th>Dup</th>
+      <th>Invalid</th>
+      <th>Submitted by</th>
+      <th>When</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for b in batches %}
+    <tr>
+      <td><a href="/imports/{{ b.id }}">#{{ b.id }}</a></td>
+      <td>{{ b.import_type }}</td>
+      <td translate="no">{{ b.filename }}</td>
+      <td>{{ b.status }}</td>
+      <td>{{ b.total_rows }}</td>
+      <td>{{ b.count_new }}</td>
+      <td>{{ b.count_matched_changed }}</td>
+      <td>{{ b.count_matched_unchanged }}</td>
+      <td>{{ b.count_missing }}</td>
+      <td>{{ b.count_duplicate }}</td>
+      <td>{{ b.count_invalid }}</td>
+      <td>{{ usernames.get(b.submitted_by, b.submitted_by) }}</td>
+      <td>{{ b.submitted_at }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+<p class="lede">{{ total }} batch(es).</p>
+{% endif %}
+{% endblock %}

@@ -206,10 +206,10 @@ def test_web_pages_say_booth_and_ward_not_the_year_labels(ctx):
         "search": ctx.client.post("/voters/search", data={"csrf_token": token, "booth": "12"}).text,
         "new": ctx.client.get("/voters/new").text,
         "reports": ctx.client.get("/reports").text,
-        "import": ctx.client.get("/import").text,
+        "import": ctx.client.get("/import/legacy").text,
     }
 
-    # The import page deliberately documents the legacy headers it still accepts.
+    # The legacy import page deliberately documents the headers it still accepts.
     legacy_note = re.search(r'<p class="lede">Only VoterId.*?</p>', pages["import"], re.S)
     assert legacy_note is not None and '"2024 Booth"' in legacy_note.group(0)
     pages["import"] = pages["import"].replace(legacy_note.group(0), "")

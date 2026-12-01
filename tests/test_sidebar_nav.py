@@ -20,7 +20,8 @@ SOON_PATHS = [
     "/survey-report",
 ]
 CAMPAIGN_PATHS = ["/campaign/sms", "/campaign/whatsapp"]
-ADMIN_ONLY_PATHS = ["/master-data", "/survey-report", "/import"]
+ADMIN_ONLY_PATHS = ["/master-data", "/survey-report"]
+ADMIN_ONLY_LEGACY_IMPORT = "/import/legacy"
 
 
 def _web_login(ctx, username: str, password: str) -> None:
@@ -83,7 +84,8 @@ def test_owner_sees_all_sections_in_order_with_every_link(ctx):
         "/reports",
         "/issues",
         "/master-data",
-        "/import",
+        "/imports",
+        "/imports/new",
         "/users",
         "/change-password",
         *CAMPAIGN_PATHS,
@@ -127,7 +129,8 @@ def test_regular_user_does_not_see_admin_links(ctx):
 
     hrefs = _hrefs(sidebar)
     assert not hrefs & set(ADMIN_ONLY_PATHS + ["/users", "/approvals", "/voters/deleted"])
-    assert {"/voters", "/my-requests", "/reports", "/change-password", "/dashboard", "/slips"} <= hrefs
+    # Staged import is available to users; legacy direct import is not linked.
+    assert {"/voters", "/my-requests", "/reports", "/imports", "/imports/new", "/change-password", "/dashboard", "/slips"} <= hrefs
     assert 'action="/logout"' in sidebar
     assert _titles(sidebar) == SECTION_TITLES
 
@@ -140,7 +143,9 @@ def test_non_owner_admin_sees_admin_links_and_users(ctx):
     assert set(ADMIN_ONLY_PATHS) | {"/users", "/voters/deleted", "/approvals"} <= hrefs
 
 
-@pytest.mark.parametrize("path", ADMIN_ONLY_PATHS + ["/users", "/voters/deleted"])
+@pytest.mark.parametrize(
+    "path", ADMIN_ONLY_PATHS + ["/users", "/voters/deleted", ADMIN_ONLY_LEGACY_IMPORT]
+)
 def test_admin_routes_return_403_for_regular_user(ctx, path):
     _as_clerk(ctx)
 
@@ -162,7 +167,8 @@ def test_non_owner_admin_can_open_users_and_master_data(ctx):
 
     assert ctx.client.get("/users", follow_redirects=False).status_code == 200
     assert ctx.client.get("/master-data").status_code == 200
-    assert ctx.client.get("/import").status_code == 200
+    assert ctx.client.get("/imports/new").status_code == 200
+    assert ctx.client.get("/import/legacy").status_code == 200
 
 
 @pytest.mark.parametrize("path", SOON_PATHS)
@@ -317,7 +323,9 @@ def test_rendered_labels_are_wrapped_for_nowrap(ctx):
         ("/master-data", "/master-data"),
         ("/master-data/cities", "/master-data"),
         ("/users", "/users"),
-        ("/import", "/import"),
+        ("/imports", "/imports"),
+        ("/imports/new", "/imports/new"),
+        ("/imports/12", "/imports"),
         ("/dashboard", "/dashboard"),
         ("/campaign/sms", "/campaign/sms"),
         ("/votersX", None),
@@ -335,7 +343,7 @@ def test_voters_page_highlights_voters_list_only(ctx):
     assert _current(ctx.client.get("/voters").text) == ["/voters"]
 
 
-@pytest.mark.parametrize("path", ["/import", "/reports", "/master-data", "/users"])
+@pytest.mark.parametrize("path", ["/imports/new", "/reports", "/master-data", "/users"])
 def test_other_pages_highlight_only_their_own_item(ctx, path):
     _web_login(ctx, "admin", "admin-pass-123")
 

@@ -938,14 +938,15 @@ async def master_bulk_delete(request: Request, db: Session = Depends(get_db), us
     return RedirectResponse(f"/master-data?tab={tab}&done=unused", status_code=303)
 
 
-@router.get("/import")
+@router.get("/import/legacy")
 def import_form(request: Request, user=Depends(web_user)):
+    """Admin-only direct import (writes voters immediately). Prefer /imports/new."""
     if not is_admin(user):
         return _forbidden(request, user)
     return render(request, "import.html", {"user": user, "report": None, "error": None})
 
 
-@router.post("/import")
+@router.post("/import/legacy")
 async def import_submit(request: Request, db: Session = Depends(get_db), user=Depends(web_user)):
     if not is_admin(user):
         return _forbidden(request, user)
@@ -981,7 +982,9 @@ async def import_submit(request: Request, db: Session = Depends(get_db), user=De
 
 @router.get("/sample.csv")
 def sample_csv(request: Request, user=Depends(web_user)):
-    if not is_admin(user):
+    from app.permissions import can_upload_staged_import
+
+    if not (is_admin(user) or can_upload_staged_import(user)):
         return _forbidden(request, user)
     path = ROOT / "sample" / "voters_sample.csv"
     return FileResponse(path, media_type="text/csv; charset=utf-8", filename="voters_sample.csv")
@@ -989,7 +992,9 @@ def sample_csv(request: Request, user=Depends(web_user)):
 
 @router.get("/sample.xlsx")
 def sample_xlsx(request: Request, user=Depends(web_user)):
-    if not is_admin(user):
+    from app.permissions import can_upload_staged_import
+
+    if not (is_admin(user) or can_upload_staged_import(user)):
         return _forbidden(request, user)
     return Response(
         content=sample_xlsx_bytes(ROOT / "sample" / "voters_sample.csv"),

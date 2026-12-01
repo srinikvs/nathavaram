@@ -26,6 +26,7 @@ from app.services.campaign_scheduler import scheduler_loop
 from app.services.throttle import LoginThrottle
 from app.web.approval_routes import router as approval_web_router
 from app.web.campaign_routes import router as campaign_web_router
+from app.web.import_routes import router as import_web_router
 from app.web.issue_routes import router as issue_web_router
 from app.web.routes import LoginRequired, PasswordChangeRequired
 from app.web.routes import router as web_router
@@ -232,6 +233,7 @@ def create_app() -> FastAPI:
     app.include_router(campaigns.router)
     app.include_router(web_router)
     app.include_router(approval_web_router)
+    app.include_router(import_web_router)
     app.include_router(issue_web_router)
     app.include_router(campaign_web_router)
     app.mount("/static", StaticFiles(directory=str(ROOT / "app" / "static")), name="static")
